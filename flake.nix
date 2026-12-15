@@ -19,7 +19,6 @@
     flake-utils.lib.eachDefaultSystem (
       system: let
         pkgs = nixpkgs.legacyPackages.${system};
-        python = pkgs.python312;
         toolchain = fenix.packages.${system}.stable.withComponents ["cargo" "clippy" "rustc" "rustfmt"];
         rustPlatform = pkgs.makeRustPlatform {
           cargo = toolchain;
@@ -80,11 +79,8 @@
           '';
           meta.mainProgram = "freefall";
         };
-        testPython = python.withPackages (ps: [ps.aiohttp ps.pillow]);
         devPackages =
           [
-            testPython
-            pkgs.ruff
             pkgs.just
             pkgs.alejandra
             toolchain

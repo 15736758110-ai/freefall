@@ -29,11 +29,22 @@ jobs:
             nasm \
             patch \
             pkg-config \
+            libclang-dev \
             libopus-dev \
             libcairo2-dev \
             libpango1.0-dev \
+            libpipewire-0.3-dev \
             libwayland-dev \
-            libxkbcommon-dev
+            libxkbcommon-dev \
+            libxcb1-dev \
+            libegl-dev \
+            libgbm-dev \
+            libdrm-dev \
+            libgl-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -57,19 +68,3 @@ jobs:
 
       - name: Build release binaries
         run: cargo build --release --locked --bins
-
-  ruff:
-    name: Ruff check & format (tests)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Ruff
-        uses: astral-sh/setup-ruff@v3
-
-      - name: Check Python formatting
-        run: ruff format --check tests
-
-      - name: Lint Python test drivers
-        run: ruff check tests

@@ -7,17 +7,14 @@ prepare-deps *args:
 # Format the client, test drivers and package
 fmt:
     cargo fmt --all
-    ruff format tests
     alejandra -q flake.nix
 
 fmt-check:
     cargo fmt --all --check
-    ruff format --check tests
     alejandra --check flake.nix
 
 lint:
     cargo clippy --locked --all-targets -- -D warnings
-    ruff check tests
 
 # Run offline Rust tests, including the simulated input helpers
 test:
@@ -31,20 +28,23 @@ build-native:
 
 # Verify apps, typing and ink on a private Wayland display, without signaling
 test-headless *args: build-native
-    cargo build --release --locked --example replay
-    nix develop .#headless --command python3 tests/headless.py {{args}}
+    cargo build --release --locked --example replay --example headless
+    nix develop .#headless --command target/release/examples/headless {{args}}
 
 # Exercise browser controls, pending permissions, signaling cancellation and cleanup
 test-ui *args: build-native
-    python3 tests/ui_lifecycle.py {{args}}
+    cargo build --release --locked --example ui_lifecycle
+    target/release/examples/ui_lifecycle {{args}}
 
 # Decode real loopback Opus packets and measure the tone on a private speaker
 test-audio:
-    python3 tests/voice.py
+    cargo build --release --locked --example voice
+    target/release/examples/voice
 
 # Explicitly use the live service on an isolated display
 test-live *args: build-native
-    nix develop .#headless --command python3 tests/headless.py --live {{args}}
+    cargo build --release --locked --example headless
+    nix develop .#headless --command target/release/examples/headless --live {{args}}
 
 # Run the live two-click sandbox task
 run-sandbox: build-native

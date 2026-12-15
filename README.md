@@ -11,6 +11,20 @@ This is an unofficial client for an undocumented service. You need a signed-in C
 
 [Watch two spoken requests](https://drive.google.com/file/d/11KsSPFSgt5A0PW3ROkW3tcYDNkO2HjT8/view) · [See the browser, editor and drawing demos](https://drive.google.com/drive/folders/1OHyPtXl04xBm7VXD9hBJHuG6OQ30b1xZ)
 
+## Try the overlay without an account
+
+Test the transparent, click-through Wayland annotation layer locally without signing in or opening a network connection:
+
+```sh
+nix run . -- --mode linux --demo
+```
+
+Or launch the native floating Rust desktop control bar (no Chrome tab needed; press `Esc` twice to stop and clear):
+
+```sh
+nix run . -- --mode linux --bar
+```
+
 ## Ask by voice and get an overlay
 
 Run from the checkout on a Wayland desktop with Nix flakes enabled, or use `target/release/freefall` after following [Build without Nix](#build-without-nix). freefall uses the default PulseAudio or PipeWire-Pulse microphone. Close sensitive windows before connecting.
@@ -32,16 +46,24 @@ Install system build packages for your distribution:
 - **Ubuntu / Debian**:
   ```sh
   sudo apt-get update && sudo apt-get install -y \
-    build-essential nasm pkg-config libopus-dev libcairo2-dev libpango1.0-dev libwayland-dev libxkbcommon-dev
+    build-essential nasm pkg-config libclang-dev \
+    libopus-dev libcairo2-dev libpango1.0-dev libpipewire-0.3-dev \
+    libwayland-dev libxkbcommon-dev libxcb1-dev libegl-dev libgbm-dev libdrm-dev \
+    libgl-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev
   ```
 - **Arch Linux**:
   ```sh
-  sudo pacman -S --needed base-devel nasm pkgconf opus cairo pango wayland libxkbcommon
+  sudo pacman -S --needed base-devel nasm pkgconf clang \
+    opus cairo pango libpipewire wayland libxkbcommon libxcb libglvnd mesa libdrm \
+    libx11 libxcursor libxi libxrandr
   ```
 - **Fedora**:
   ```sh
   sudo dnf install -y \
-    gcc gcc-c++ nasm pkgconf-pkg-config opus-devel cairo-devel pango-devel wayland-devel libxkbcommon-devel
+    gcc gcc-c++ nasm pkgconf-pkg-config clang-devel \
+    opus-devel cairo-devel pango-devel pipewire-devel \
+    wayland-devel libxkbcommon-devel libxcb-devel libglvnd-devel mesa-libgbm-devel libdrm-devel \
+    libX11-devel libXcursor-devel libXi-devel libXrandr-devel
   ```
 
 Prepare the patched `webrtc-sctp` crate in `.deps/webrtc-sctp` (applying [`reserve-stream-zero.patch`](reserve-stream-zero.patch)) and compile all three Rust binaries:
@@ -74,7 +96,10 @@ Only add `--live-input` when you want Skydive to take actions on that desktop. I
 
 The same flag works with `--ui`. To draw inside a paint app with the annotation layer disabled, add `--no-overlay`.
 
-- **Linux** uses grim for capture and draws directly on a Wayland layer-shell surface. On Hyprland it targets the output focused at startup. Live control uses hyprctl, wtype, ydotool with a running ydotoold, and the DMS launcher or a fallback such as fuzzel. Sway uses a compositor-scoped Rust input helper. The Sway tests use one display.
+- **Linux** supports Wayland and X11:
+  - **Hyprland & Sway**: uses `grim` for capture and draws directly on a `wlr-layer-shell` surface. Hyprland targets the focused output at startup and uses `hyprctl`, `wtype`, `ydotool` (with `ydotoold`), and DMS or `fuzzel`. Sway uses the compositor-scoped `freefall-wayland` helper.
+  - **GNOME / KDE Wayland**: captures via PipeWire / XDG Desktop Portal (`xcap`), with optional `ydotool` input when `--live-input` is enabled.
+  - **X11**: captures the primary monitor via `xcap` and injects input via XTest (`enigo`) when `--live-input` is enabled.
 - **Sandbox** is the default mode. `nix run .` starts a real service session against a generated two-button task without sharing the desktop. With `--ui`, `--mic` or `--interactive`, the sandbox starts without task instructions and waits for your request. Disconnecting resets its buttons, text and ink.
 - **Android** uses ADB for capture, taps, swipes, printable ASCII text and basic navigation keys. It has no overlay. Live tests on a fresh Android 16 emulator verified Settings search, scrolling and a drag gesture. Physical devices remain untested.
 
@@ -86,15 +111,15 @@ ANDROID_SERIAL=emulator-5554 nix run . -- --mode android --interactive --live-in
 
 The client scales captures to a 540×1200 portrait stream and maps gestures back to the device resolution. It sends a drag as one straight swipe on release. Disconnecting cancels a pending swipe.
 
-## Diagnostics
+## Diagnostics and authentication
 
-`nix run . -- --probe` checks the installed workers, local tools, Wayland layer-shell support and account endpoints without opening a WebRTC session or capturing the screen. Signaling reads `$CODEX_HOME/auth.json` or `~/.codex/auth.json`. The Rust worker and the browser do not need the OAuth token.
+`nix run . -- --probe` (or `--doctor`) checks the installed workers, display session, local tools, Wayland layer-shell support and account endpoints without opening a WebRTC session or capturing the screen. Run `--login` to sign in via Codex and verify credentials. Signaling resolves credentials from `FREEFALL_ACCESS_TOKEN`, `$CODEX_HOME/auth.json` / `~/.codex/auth.json`, or a `codex app-server` fallback. The Rust media worker and the browser never receive the OAuth token.
 
 Add `--trace /path/to/private/session.jsonl` for timestamped events, command results and audio counts. New files use mode 0600. Traces and terminal output can include prompts, labels, typed text and session identifiers. Keep them private. See [protocol notes](docs/protocol.md) for the event formats and native transport.
 
 ## Develop and verify
 
-The package ships three Rust executables. `freefall` owns the session, commands and overlay. It embeds the optional Chrome control page. `freefall-rtc` handles native media and `freefall-wayland` handles Sway input. Keep the workers next to the client when using a local build. Python is only used by the external test drivers.
+The package ships three Rust executables. `freefall` owns the session, commands, native floating bar and overlay, and embeds the optional Chrome control page. `freefall-rtc` handles native media and `freefall-wayland` handles Sway input. Keep the workers next to the client when using a local build. Acceptance test drivers live under `examples/`.
 
 Enter the Nix development shell from the checkout root before using Cargo, or run `./scripts/prepare-deps.sh` (also available as `just prepare-deps`) to prepare the pinned SCTP dependency in `.deps/webrtc-sctp` with [`reserve-stream-zero.patch`](reserve-stream-zero.patch). To build the three executables in `target/release` and also verify the packaged Nix build, run
 
