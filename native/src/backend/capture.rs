@@ -119,6 +119,8 @@ impl Monitor {
 
 #[derive(Clone)]
 pub enum Capture {
+    #[cfg(test)]
+    Unavailable(Arc<std::sync::atomic::AtomicUsize>),
     Sandbox(Renderer),
     Linux(Monitor),
     Android(Screen, Dimensions),
@@ -127,6 +129,11 @@ pub enum Capture {
 impl Capture {
     pub async fn jpeg(&self) -> Result<Vec<u8>> {
         let (data, format, screen, dimensions) = match self {
+            #[cfg(test)]
+            Self::Unavailable(attempts) => {
+                attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                anyhow::bail!("No display")
+            }
             Self::Sandbox(renderer) => return renderer.frame().await,
             Self::Linux(monitor) => {
                 ensure!(
