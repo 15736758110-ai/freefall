@@ -11,6 +11,23 @@ use serde_json::json;
 use tokio::time::timeout;
 
 #[test]
+fn missing_display_fails_before_auth_or_signaling() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let trace = dir.path().join("trace.jsonl");
+    let output = Command::new(env!("CARGO_BIN_EXE_freefall"))
+        .args(["--mode", "linux", "--no-overlay", "--trace"])
+        .arg(&trace)
+        .env_clear()
+        .env("HOME", dir.path())
+        .output()?;
+    assert!(!output.status.success());
+    let message = String::from_utf8(output.stderr)?;
+    assert!(message.contains("Wayland display required"), "{message}");
+    assert!(fs::read_to_string(trace)?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn hyprland_input_and_cancellation() -> Result<()> {
     if env::var_os("FREEFALL_INPUT_FIXTURE").is_some() {
         return tokio::runtime::Builder::new_current_thread()

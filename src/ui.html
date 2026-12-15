@@ -59,7 +59,7 @@ const el = id => document.getElementById(id);
 const canvas = el('screen'), ctx = canvas.getContext('2d');
 const audio = el('remoteAudio');
 el('micEnabled').checked = USE_MIC;
-let current = null;
+let current = null, overlayRevision = 0;
 
 function status(text, tone = '') {
   el('statusPill').textContent = text;
@@ -237,13 +237,21 @@ async function connect(s) {
     ws.onerror = () => reject(new Error('Could not reach freefall'));
   });
   if (s !== current) return;
-  let serial = 0;
+  let serial = 0, displayed = 0, markReady;
+  const firstFrame = new Promise(resolve => {
+    markReady = resolve;
+    s.abort.signal.addEventListener('abort', resolve, {once:true});
+  });
   ws.onmessage = async ev => {
     if (s !== current) return;
     if (ev.data instanceof ArrayBuffer) {
       const frame = ++serial;
       const bitmap = await createImageBitmap(new Blob([ev.data], {type:'image/jpeg'}));
-      if (s === current && frame === serial) ctx.drawImage(bitmap, 0, 0);
+      if (s === current && frame > displayed) {
+        ctx.drawImage(bitmap, 0, 0);
+        displayed = frame;
+        markReady();
+      }
       bitmap.close();
       return;
     }
@@ -261,6 +269,8 @@ async function connect(s) {
     return;
   }
   s.tracks.push(mic);
+  await firstFrame;
+  if (s !== current) return;
   const video = canvas.captureStream(15).getVideoTracks()[0];
   s.tracks.push(video);
   const pc = s.pc = new RTCPeerConnection();
@@ -327,6 +337,7 @@ async function connect(s) {
 
 function start() {
   if (current) return;
+  ++overlayRevision;
   const id = crypto.randomUUID();
   const s = current = {
     id, ws:new WebSocket('ws://' + location.host + '/ws?id=' + id), abort:new AbortController(),
@@ -353,12 +364,22 @@ function sendPrompt() {
 }
 
 async function overlay(action) {
+  const revision = ++overlayRevision;
   try {
-    const result = await (await fetch('/overlay/' + action, {method:'POST'})).json();
-    if (!result.ok) throw new Error(result.reason);
+    const response = await fetch('/overlay/' + action, {method:'POST'});
+    if (response.headers.get('Content-Type') === 'image/jpeg') {
+      const bitmap = await createImageBitmap(await response.blob());
+      if (!current && revision === overlayRevision) ctx.drawImage(bitmap, 0, 0);
+      bitmap.close();
+    } else {
+      const result = await response.json();
+      if (!result.ok) throw new Error(result.reason);
+    }
+    if (revision !== overlayRevision) return;
     if (action === 'clear') el('reply').textContent = '';
     uiLog('[OVERLAY] ' + action + ' succeeded');
   } catch (error) {
+    if (revision !== overlayRevision) return;
     status(error.message, 'error');
     uiLog('[OVERLAY] ' + error.message);
   }

@@ -187,24 +187,44 @@ async fn browser_log(State(app): State<Shared>, Json(message): Json<Value>) -> J
     Json(json!({"ok":true}))
 }
 
-async fn overlay(app: Shared, test: bool) -> Json<Value> {
-    let result:Result<()> = async {
-        let renderer = app.renderer.as_ref().context("Overlay unavailable")?;
-        if test {
-            let (x,y) = (app.screen.width as i32/2,app.screen.height as i32/2);
-            let points = [[x-180,y-70],[x+180,y-70],[x+180,y+70],[x-180,y+70],[x-180,y-70]];
-            renderer.apply(&json!({"type":"computer.ink","tool":"pen","color":"cyan","points":points,"size":4})).await?;
-            renderer.apply(&json!({"type":"computer.ink","tool":"text1","color":"cyan","points":[[x-140,y-18]],"size":26,"text":"freefall Overlay OK"})).await?;
-        } else {
-            renderer.apply(&json!({"type":"annotations.clear"})).await?;
-            renderer.status("",Tone::Info).await?;
-        }
-        Ok(())
-    }.await;
-    Json(match result {
-        Ok(()) => json!({"ok":true}),
-        Err(e) => json!({"ok":false,"reason":e.to_string()}),
-    })
+async fn overlay(app: Shared, test: bool) -> Response {
+    match update_overlay(&app, test).await {
+        Ok(Some(jpeg)) => ([(header::CONTENT_TYPE, "image/jpeg")], jpeg).into_response(),
+        Ok(None) => Json(json!({"ok":true})).into_response(),
+        Err(e) => Json(json!({"ok":false, "reason":e.to_string()})).into_response(),
+    }
+}
+
+async fn update_overlay(app: &App, test: bool) -> Result<Option<Vec<u8>>> {
+    let renderer = app.renderer.as_ref().context("Overlay unavailable")?;
+    if test {
+        let (x, y) = (app.screen.width as i32 / 2, app.screen.height as i32 / 2);
+        let points = [
+            [x - 180, y - 70],
+            [x + 180, y - 70],
+            [x + 180, y + 70],
+            [x - 180, y + 70],
+            [x - 180, y - 70],
+        ];
+        renderer
+            .apply(&json!({
+                "type":"computer.ink", "tool":"pen", "color":"cyan", "points":points, "size":4
+            }))
+            .await?;
+        renderer
+            .apply(&json!({
+                "type":"computer.ink", "tool":"text1", "color":"cyan", "points":[[x-140,y-18]],
+                "size":26, "text":"freefall Overlay OK"
+            }))
+            .await?;
+    } else {
+        renderer.apply(&json!({"type":"annotations.clear"})).await?;
+        renderer.status("", Tone::Info).await?;
+    }
+    if app.opts.mode == Mode::Sandbox && app.active.lock().unwrap().is_none() {
+        return Ok(Some(renderer.frame().await?));
+    }
+    Ok(None)
 }
 
 async fn read(mut stream: SplitStream<WebSocket>, incoming: mpsc::Sender<Value>) -> Result<()> {

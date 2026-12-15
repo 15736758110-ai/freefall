@@ -778,7 +778,8 @@ def launch(output, args, app):
             env.pop(key, None)
         if args.live:
             env["CODEX_HOME"] = str(Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser().resolve())
-        env["PATH"] = f"{ROOT}/target/release:{env['PATH']}"
+        else:
+            env["PATH"] = f"{ROOT}/target/release:{env['PATH']}"
         env.update(
             HOME=tmp,
             XDG_RUNTIME_DIR=tmp,

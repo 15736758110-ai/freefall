@@ -25,6 +25,24 @@ async function until(ready, label) {
   throw new Error('Timed out waiting for ' + label);
 }
 const check = (ok, msg) => { if (!ok) throw new Error(msg); };
+const greenAt = (x, y) => ctx.getImageData(x, y, 1, 1).data[1];
+async function checkOverlay() {
+  const edge = () => greenAt(canvas.width/2, canvas.height/2-70);
+  await overlay('test');
+  await until(() => edge() > 155, 'cyan box');
+  await overlay('clear');
+  await until(() => edge() < 120, 'clear');
+}
+async function visibleInk() {
+  await until(() => {
+    const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    let cyan = 0;
+    for (let i = 0; i < pixels.length; i += 4) {
+      if (pixels[i] < 100 && pixels[i+1] > 150 && pixels[i+2] > 150 && ++cyan > 150) return true;
+    }
+    return false;
+  }, 'visible reply ink');
+}
 async function disconnect(s) {
   el('disconnectBtn').click();
   check(!current && !el('connectBtn').disabled && el('disconnectBtn').disabled, 'UI still connected');
@@ -34,6 +52,8 @@ async function disconnect(s) {
   await wait(150);
 }
 async function offline() {
+  await checkOverlay();
+  check(!current && el('statusPill').textContent.includes('Disconnected'), 'Overlay started a connection');
   let offers = 0, canceled = 0;
   const originalFetch = window.fetch;
   window.fetch = (url, options) => {
@@ -56,16 +76,20 @@ async function offline() {
   release({getTracks:() => [track], getAudioTracks:() => [track]});
   await until(() => track.readyState === 'ended', 'late mic cleanup');
   navigator.mediaDevices.getUserMedia = () => Promise.reject(new Error('Test denial'));
+  const capture = canvas.captureStream.bind(canvas);
+  let startedWithFrame = false;
+  canvas.captureStream = fps => {
+    startedWithFrame = greenAt(310, 330) > 145;
+    return capture(fps);
+  };
   for (let i = 0; i < 2; i++) {
     el('connectBtn').click();
     const s = current;
     await until(() => s.pc?.localDescription, 'text fallback');
+    check(startedWithFrame, 'Started streaming a placeholder');
     await until(() => s.pc.iceGatheringState === 'complete', 'ICE');
     await wait(150);
-    await overlay('test');
-    await until(() => ctx.getImageData(canvas.width/2,canvas.height/2-70,1,1).data[1]>155, 'cyan box');
-    await overlay('clear');
-    await until(() => ctx.getImageData(canvas.width/2,canvas.height/2-70,1,1).data[1]<120, 'clear');
+    await checkOverlay();
     await disconnect(s);
   }
   el('connectBtn').click();
@@ -86,11 +110,7 @@ async function live() {
     el('promptInput').value = 'Use text1 to put ' + label + ' in large cyan ink above the green button.';
     el('sendBtn').click();
     await until(() => el('reply').textContent.toUpperCase().includes(label), 'reply ' + label);
-    await wait(300);
-    const pixels=ctx.getImageData(0,0,canvas.width,canvas.height).data;
-    let cyan=0;
-    for(let i=0;i<pixels.length;i+=4) if(pixels[i]<100 && pixels[i+1]>150 && pixels[i+2]>150) cyan++;
-    check(cyan>150, 'No visible ink in canvas');
+    await visibleInk();
     await disconnect(s);
   }
 }
@@ -105,6 +125,7 @@ async function voice() {
   el('muteMicBtn').click();
   check(s.mic.enabled, 'Unmute failed');
   await until(() => el('reply').textContent.toUpperCase().includes('OCEAN'), 'spoken instruction');
+  await visibleInk();
   await stats(s);
   uiLog('[VOICE] ' + el('audioStats').textContent);
   el('clearAudioBtn').click();

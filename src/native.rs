@@ -7,7 +7,7 @@ use tokio::{io::AsyncWriteExt, process::ChildStdin, sync::mpsc, time::timeout};
 
 use crate::{
     backend::Backend,
-    options::Options,
+    options::{Mode, Options},
     process::Worker,
     protocol::{self, Trace},
     session::{self, Packet},
@@ -85,8 +85,18 @@ async fn drain(worker: &mut Worker, trace: &Trace) -> Result<()> {
 }
 
 pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<()> {
-    let mut worker = Worker::start("freefall-rtc")?;
     let limit = opts.limit().context("Missing session timeout")?;
+    let deadline = tokio::time::Instant::now() + limit;
+    if opts.mode != Mode::Sandbox {
+        tokio::select! {
+            signal = crate::interrupt() => return signal,
+            frame = tokio::time::timeout_at(deadline, backend.capture.jpeg()) => {
+                frame.context("Timed out checking screen capture")?
+                    .context("Cannot capture the screen before connecting")?;
+            }
+        }
+    }
+    let mut worker = Worker::start("freefall-rtc")?;
     let (session, events, peer) = session::pair(opts, &trace);
     let ready = peer.ready;
     let mut writer = None;
@@ -110,7 +120,7 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
         tokio::select! {
             result = exchange => result,
             signal = crate::interrupt() => {interrupted=true;signal}
-            _ = tokio::time::sleep(limit) => {
+            _ = tokio::time::sleep_until(deadline) => {
                 if *ready.borrow() {
                     println!("[TIMEOUT] Reached {}s",limit.as_secs_f64());
                     Ok(())
