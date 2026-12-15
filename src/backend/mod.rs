@@ -54,7 +54,7 @@ impl Backend {
             }
             Mode::Linux => {
                 let monitor = Monitor::detect().await?;
-                let renderer = if !opts.no_overlay {
+                let renderer = if !opts.no_overlay && monitor.compositor.is_wayland() {
                     match Renderer::wayland(monitor.screen, monitor.output.clone()).await {
                         Ok(renderer) => {
                             println!("[OVERLAY] Wayland layer ready");
@@ -259,6 +259,32 @@ mod tests {
                 .await
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn linux_x11_and_generic_wayland_default_to_dry_run_without_touching_host() -> Result<()>
+    {
+        for compositor in [
+            capture::Compositor::X11,
+            capture::Compositor::GenericWayland,
+        ] {
+            let monitor = Monitor::default_for(compositor);
+            let mut backend = Backend {
+                screen: monitor.screen,
+                capture: Capture::Linux(monitor),
+                renderer: None,
+                input: Input::Disabled,
+                step: 1,
+            };
+            backend
+                .execute(&json!({"type":"computer.click","x":100,"y":100}))
+                .await?;
+            backend
+                .execute(&json!({"type":"computer.text","text":"dry run"}))
+                .await?;
+            assert!(backend.modifiers().is_empty());
+        }
         Ok(())
     }
 }

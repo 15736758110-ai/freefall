@@ -1,11 +1,14 @@
 use std::{
     env,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU8, Ordering},
+    },
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
-use image::{ImageFormat, codecs::jpeg::JpegEncoder, imageops::FilterType};
+use anyhow::{Context, Result, bail, ensure};
+use image::{ImageFormat, RgbaImage, codecs::jpeg::JpegEncoder, imageops::FilterType};
 use serde_json::Value;
 
 use crate::{
@@ -18,11 +21,98 @@ use crate::{
 
 pub type Dimensions = Arc<RwLock<(u32, u32)>>;
 
+const WAYLAND_CAPTURE_AUTO: u8 = 0;
+const WAYLAND_CAPTURE_GRIM: u8 = 1;
+const WAYLAND_CAPTURE_XCAP: u8 = 2;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Compositor {
     Hyprland,
     Sway,
-    Other,
+    GenericWayland,
+    X11,
+    None,
+}
+
+impl Compositor {
+    pub fn is_wayland(self) -> bool {
+        matches!(self, Self::Hyprland | Self::Sway | Self::GenericWayland)
+    }
+}
+
+fn env_non_empty(key: &str) -> bool {
+    env::var_os(key).is_some_and(|v| !v.is_empty())
+}
+
+fn detect_compositor(
+    has_swaysock: bool,
+    has_hyprland_sig: bool,
+    has_hyprctl: bool,
+    has_wayland_display: bool,
+    has_x11_display: bool,
+) -> Compositor {
+    if has_swaysock {
+        Compositor::Sway
+    } else if has_hyprland_sig && has_hyprctl {
+        Compositor::Hyprland
+    } else if has_wayland_display {
+        Compositor::GenericWayland
+    } else if has_x11_display {
+        Compositor::X11
+    } else {
+        Compositor::None
+    }
+}
+
+pub(crate) fn scale_screen(width: u32, height: u32) -> Result<Screen> {
+    ensure!(
+        (1..=65536).contains(&width) && (1..=65536).contains(&height),
+        "Invalid monitor size"
+    );
+    let scaled_width = (f64::from(width) * 720.0 / f64::from(height)).round() as u32;
+    ensure!(
+        (2..=8192).contains(&scaled_width),
+        "Unsupported display aspect ratio"
+    );
+    Ok(Screen {
+        width: scaled_width.next_multiple_of(2),
+        height: 720,
+        ink: false,
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MonitorGeometry {
+    dimensions: (u32, u32),
+    offset: (i32, i32),
+    screen: Screen,
+}
+
+fn xcap_geometry(
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    scale_factor: f32,
+    scale_to_pixels: bool,
+) -> Result<MonitorGeometry> {
+    let scale = if scale_to_pixels && scale_factor.is_finite() && scale_factor > 0.0 {
+        f64::from(scale_factor)
+    } else {
+        1.0
+    };
+    let w = (f64::from(width) * scale).round() as u32;
+    let h = (f64::from(height) * scale).round() as u32;
+    let offset = (
+        (f64::from(x) * scale).round() as i32,
+        (f64::from(y) * scale).round() as i32,
+    );
+    let screen = scale_screen(w, h)?;
+    Ok(MonitorGeometry {
+        dimensions: (w, h),
+        offset,
+        screen,
+    })
 }
 
 #[derive(Clone)]
@@ -32,24 +122,13 @@ pub struct Monitor {
     pub offset: (i32, i32),
     pub dimensions: Dimensions,
     pub screen: Screen,
+    xcap: Option<xcap::Monitor>,
+    wayland_capture: Arc<AtomicU8>,
 }
 
 impl Monitor {
-    pub async fn detect() -> Result<Self> {
-        let compositor = if env::var_os("SWAYSOCK").is_some() {
-            Compositor::Sway
-        } else if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some()
-            && executable("hyprctl").is_some()
-        {
-            Compositor::Hyprland
-        } else {
-            Compositor::Other
-        };
-        if compositor == Compositor::Hyprland {
-            let data = run("hyprctl", &["monitors", "-j"]).await?;
-            return Self::hyprland(&serde_json::from_str(&data)?);
-        }
-        Ok(Self {
+    pub(crate) fn default_for(compositor: Compositor) -> Self {
+        Self {
             compositor,
             output: None,
             offset: (0, 0),
@@ -59,6 +138,86 @@ impl Monitor {
                 height: 720,
                 ink: false,
             },
+            xcap: None,
+            wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
+        }
+    }
+
+    pub async fn detect() -> Result<Self> {
+        let compositor = detect_compositor(
+            env_non_empty("SWAYSOCK"),
+            env_non_empty("HYPRLAND_INSTANCE_SIGNATURE"),
+            executable("hyprctl").is_some(),
+            env_non_empty("WAYLAND_DISPLAY"),
+            env_non_empty("DISPLAY"),
+        );
+        match compositor {
+            Compositor::Hyprland => {
+                let data = run("hyprctl", &["monitors", "-j"]).await?;
+                Self::hyprland(&serde_json::from_str(&data)?)
+            }
+            Compositor::X11 => {
+                tokio::task::spawn_blocking(move || Self::detect_xcap_sync(Compositor::X11))
+                    .await
+                    .context("X11 monitor detection task failed")?
+            }
+            Compositor::GenericWayland => {
+                match tokio::task::spawn_blocking(move || {
+                    Self::detect_xcap_sync(Compositor::GenericWayland)
+                })
+                .await
+                {
+                    Ok(Ok(monitor)) => Ok(monitor),
+                    _ => Ok(Self::default_for(Compositor::GenericWayland)),
+                }
+            }
+            Compositor::Sway | Compositor::None => Ok(Self::default_for(compositor)),
+        }
+    }
+
+    fn detect_xcap_sync(compositor: Compositor) -> Result<Self> {
+        let monitors = xcap::Monitor::all().context("Failed to enumerate monitors via xcap")?;
+        let target = monitors
+            .iter()
+            .find(|m| m.is_primary().unwrap_or(false))
+            .or_else(|| monitors.first())
+            .context("No monitor reported by xcap")?
+            .clone();
+        let name = target.name().unwrap_or_else(|_| "unknown".to_owned());
+        let width = target.width().context("Missing xcap monitor width")?;
+        let height = target.height().context("Missing xcap monitor height")?;
+        let x = target.x().unwrap_or(0);
+        let y = target.y().unwrap_or(0);
+        let scale_factor = target.scale_factor().unwrap_or(1.0);
+        let MonitorGeometry {
+            dimensions: (w, h),
+            offset,
+            screen,
+        } = xcap_geometry(
+            width,
+            height,
+            x,
+            y,
+            scale_factor,
+            compositor == Compositor::X11,
+        )?;
+        let label = if compositor == Compositor::X11 {
+            "X11"
+        } else {
+            "Wayland"
+        };
+        println!(
+            "[LINUX] {label} monitor {name}: {w}x{h} at {offset:?} -> {}x{}",
+            screen.width, screen.height
+        );
+        Ok(Self {
+            compositor,
+            output: None,
+            offset,
+            dimensions: Arc::new(RwLock::new((w, h))),
+            screen,
+            xcap: Some(target),
+            wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
         })
     }
 
@@ -85,16 +244,7 @@ impl Monitor {
             target["x"].as_i64().unwrap_or(0) as i32,
             target["y"].as_i64().unwrap_or(0) as i32,
         );
-        let width = (w as f64 * 720.0 / h as f64).round() as u32;
-        ensure!(
-            (2..=8192).contains(&width),
-            "Unsupported display aspect ratio"
-        );
-        let screen = Screen {
-            width: width.next_multiple_of(2),
-            height: 720,
-            ink: false,
-        };
+        let screen = scale_screen(w, h)?;
         println!(
             "[LINUX] Hyprland monitor {name}: {w}x{h} at {offset:?} -> {}x{}",
             screen.width, screen.height
@@ -105,6 +255,8 @@ impl Monitor {
             offset,
             dimensions: Arc::new(RwLock::new((w, h))),
             screen,
+            xcap: None,
+            wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_GRIM)),
         })
     }
 
@@ -135,26 +287,14 @@ impl Capture {
                 anyhow::bail!("No display")
             }
             Self::Sandbox(renderer) => return renderer.frame().await,
-            Self::Linux(monitor) => {
-                ensure!(
-                    env::var_os("WAYLAND_DISPLAY").is_some(),
-                    "Wayland display required for Linux capture"
-                );
-                let mut cmd = command("grim");
-                cmd.args(["-c", "-t", "jpeg", "-q", "75"]);
-                if let Some(output) = &monitor.output {
-                    let scale =
-                        monitor.screen.height as f64 / monitor.dimensions.read().unwrap().1 as f64;
-                    cmd.arg("-o").arg(output).arg("-s").arg(scale.to_string());
+            Self::Linux(monitor) => match monitor.compositor {
+                Compositor::None => {
+                    bail!("Wayland display required (or X11 DISPLAY) for Linux capture");
                 }
-                let bytes = output(cmd.arg("-"), Duration::from_millis(1500)).await?;
-                (
-                    bytes,
-                    ImageFormat::Jpeg,
-                    monitor.screen,
-                    monitor.output.is_none().then(|| monitor.dimensions.clone()),
-                )
-            }
+                Compositor::Sway | Compositor::Hyprland => return capture_grim(monitor).await,
+                Compositor::X11 => return capture_xcap(monitor).await,
+                Compositor::GenericWayland => return capture_generic_wayland(monitor).await,
+            },
             Self::Android(screen, dimensions) => {
                 let bytes = output(
                     command("adb").args(["exec-out", "screencap", "-p"]),
@@ -166,6 +306,120 @@ impl Capture {
         };
         tokio::task::spawn_blocking(move || convert(data, format, screen, dimensions)).await?
     }
+}
+
+async fn capture_grim(monitor: &Monitor) -> Result<Vec<u8>> {
+    ensure!(
+        env_non_empty("WAYLAND_DISPLAY"),
+        "Wayland display required for Linux capture"
+    );
+    let mut cmd = command("grim");
+    cmd.args(["-c", "-t", "jpeg", "-q", "75"]);
+    if let Some(output) = &monitor.output {
+        let scale = monitor.screen.height as f64 / monitor.dimensions.read().unwrap().1 as f64;
+        cmd.arg("-o").arg(output).arg("-s").arg(scale.to_string());
+    }
+    let bytes = output(cmd.arg("-"), Duration::from_millis(1500)).await?;
+    let screen = monitor.screen;
+    let dimensions = monitor.output.is_none().then(|| monitor.dimensions.clone());
+    tokio::task::spawn_blocking(move || convert(bytes, ImageFormat::Jpeg, screen, dimensions))
+        .await?
+}
+
+async fn capture_xcap(monitor: &Monitor) -> Result<Vec<u8>> {
+    let xcap_monitor = monitor
+        .xcap
+        .clone()
+        .context("No xcap monitor available for screen capture")?;
+    let screen = monitor.screen;
+    let dimensions = monitor.dimensions.clone();
+    tokio::task::spawn_blocking(move || {
+        let image = xcap_monitor
+            .capture_image()
+            .context("xcap monitor capture failed")?;
+        encode_rgba(image, screen, Some(dimensions))
+    })
+    .await?
+}
+
+async fn capture_generic_wayland(monitor: &Monitor) -> Result<Vec<u8>> {
+    ensure!(
+        env_non_empty("WAYLAND_DISPLAY"),
+        "Wayland display required for Linux capture"
+    );
+    match monitor.wayland_capture.load(Ordering::Relaxed) {
+        WAYLAND_CAPTURE_GRIM => capture_grim(monitor).await,
+        WAYLAND_CAPTURE_XCAP => capture_xcap(monitor).await,
+        _ => {
+            if executable("grim").is_some() {
+                match capture_grim(monitor).await {
+                    Ok(frame) => {
+                        monitor
+                            .wayland_capture
+                            .store(WAYLAND_CAPTURE_GRIM, Ordering::Relaxed);
+                        return Ok(frame);
+                    }
+                    Err(grim_err) => {
+                        if monitor.xcap.is_some() {
+                            match capture_xcap(monitor).await {
+                                Ok(frame) => {
+                                    monitor
+                                        .wayland_capture
+                                        .store(WAYLAND_CAPTURE_XCAP, Ordering::Relaxed);
+                                    return Ok(frame);
+                                }
+                                Err(xcap_err) => {
+                                    bail!(
+                                        "Wayland capture failed via grim ({grim_err:#}) and xcap ({xcap_err:#})"
+                                    );
+                                }
+                            }
+                        }
+                        return Err(grim_err);
+                    }
+                }
+            }
+            if monitor.xcap.is_some() {
+                let frame = capture_xcap(monitor).await?;
+                monitor
+                    .wayland_capture
+                    .store(WAYLAND_CAPTURE_XCAP, Ordering::Relaxed);
+                Ok(frame)
+            } else {
+                bail!(
+                    "Wayland capture unavailable: install grim (wlroots) or run with XDG Desktop Portal / xcap support"
+                );
+            }
+        }
+    }
+}
+
+fn encode_rgba(
+    image: RgbaImage,
+    screen: Screen,
+    dimensions: Option<Dimensions>,
+) -> Result<Vec<u8>> {
+    let source = image.dimensions();
+    ensure!(
+        source.0 > 0
+            && source.1 > 0
+            && u64::from(source.0) * u64::from(source.1) <= 64 * 1024 * 1024,
+        "Invalid capture dimensions"
+    );
+    let dynamic = image::DynamicImage::ImageRgba8(image);
+    let rgb = if source == (screen.width, screen.height) {
+        dynamic.into_rgb8()
+    } else {
+        dynamic
+            .resize_exact(screen.width, screen.height, FilterType::Triangle)
+            .into_rgb8()
+    };
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg, 80).encode_image(&rgb)?;
+    if let Some(size) = dimensions {
+        *size.write().unwrap() = source;
+    }
+    Ok(jpeg)
 }
 
 fn convert(
@@ -241,5 +495,80 @@ mod tests {
         );
         assert!(convert(vec![], ImageFormat::Png, screen, Some(dims)).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn compositor_detection_prioritizes_sway_hyprland_wayland_x11_and_none() {
+        assert_eq!(
+            detect_compositor(true, true, true, true, true),
+            Compositor::Sway
+        );
+        assert_eq!(
+            detect_compositor(false, true, true, true, true),
+            Compositor::Hyprland
+        );
+        assert_eq!(
+            detect_compositor(false, true, false, true, true),
+            Compositor::GenericWayland
+        );
+        assert_eq!(
+            detect_compositor(false, false, false, true, false),
+            Compositor::GenericWayland
+        );
+        assert_eq!(
+            detect_compositor(false, false, false, false, true),
+            Compositor::X11
+        );
+        assert_eq!(
+            detect_compositor(false, false, false, false, false),
+            Compositor::None
+        );
+        assert!(Compositor::Sway.is_wayland());
+        assert!(Compositor::Hyprland.is_wayland());
+        assert!(Compositor::GenericWayland.is_wayland());
+        assert!(!Compositor::X11.is_wayland());
+        assert!(!Compositor::None.is_wayland());
+    }
+
+    #[test]
+    fn xcap_geometry_scales_aspect_ratio_even_widths_and_signed_offsets() -> Result<()> {
+        let geom = xcap_geometry(1366, 768, -1366, -120, 1.0, true)?;
+        assert_eq!(geom.dimensions, (1366, 768));
+        assert_eq!(geom.offset, (-1366, -120));
+        assert_eq!((geom.screen.width, geom.screen.height), (1282, 720));
+        assert_eq!(geom.screen.width % 2, 0);
+
+        let hidpi = xcap_geometry(1920, 1080, -1920, 0, 2.0, true)?;
+        assert_eq!(hidpi.dimensions, (3840, 2160));
+        assert_eq!(hidpi.offset, (-3840, 0));
+        assert_eq!((hidpi.screen.width, hidpi.screen.height), (1280, 720));
+
+        let wayland = xcap_geometry(2560, 1600, -2560, 40, 1.5, false)?;
+        assert_eq!(wayland.dimensions, (2560, 1600));
+        assert_eq!(wayland.offset, (-2560, 40));
+        assert_eq!((wayland.screen.width, wayland.screen.height), (1152, 720));
+
+        assert!(xcap_geometry(0, 720, 0, 0, 1.0, true).is_err());
+        assert!(xcap_geometry(1, 65536, 0, 0, 1.0, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn encode_rgba_produces_rgb_jpeg_and_updates_dimensions() -> Result<()> {
+        let dims = Arc::new(RwLock::new((0, 0)));
+        let screen = scale_screen(1920, 1080)?;
+        let image = RgbaImage::from_pixel(320, 180, image::Rgba([40, 160, 220, 255]));
+        let jpeg = encode_rgba(image, screen, Some(dims.clone()))?;
+        assert_eq!(*dims.read().unwrap(), (320, 180));
+        let decoded = image::load_from_memory(&jpeg)?.to_rgb8();
+        assert_eq!(decoded.dimensions(), (1280, 720));
+        Ok(())
+    }
+
+    #[test]
+    fn capture_remains_clone_send_sync() {
+        fn assert_traits<T: Clone + Send + Sync>() {}
+        assert_traits::<Capture>();
+        assert_traits::<Monitor>();
     }
 }

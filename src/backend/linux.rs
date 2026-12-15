@@ -1,6 +1,12 @@
-use std::{collections::BTreeSet, process::Stdio, time::Duration};
+use std::{
+    collections::BTreeSet,
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use enigo::{Axis, Coordinate, Direction, Enigo, Key as EnigoKey, Keyboard, Mouse, Settings};
 use serde_json::{Value, json};
 use tokio::{
     process::Child,
@@ -17,16 +23,47 @@ use crate::{
     process::{Worker, command, output, run},
 };
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum InputBackend {
+    Sway,
+    Hyprland,
+    X11Enigo,
+    GenericWaylandYdotool,
+    Unavailable,
+}
+
+pub(crate) fn select_input_backend(
+    compositor: Compositor,
+    has_ydotool: bool,
+    has_ydotool_socket: bool,
+) -> InputBackend {
+    match compositor {
+        Compositor::Sway => InputBackend::Sway,
+        Compositor::Hyprland => InputBackend::Hyprland,
+        Compositor::X11 => InputBackend::X11Enigo,
+        Compositor::GenericWayland => {
+            if has_ydotool && has_ydotool_socket {
+                InputBackend::GenericWaylandYdotool
+            } else {
+                InputBackend::Unavailable
+            }
+        }
+        Compositor::None => InputBackend::Unavailable,
+    }
+}
+
 pub struct Linux {
     monitor: Monitor,
     cursor: Cursor,
     devices: Option<Worker>,
+    enigo: Option<Arc<Mutex<Enigo>>>,
     launcher: Option<Child>,
     dms: bool,
     legacy_dispatch: bool,
     buttons: BTreeSet<String>,
     pub modifiers: Vec<String>,
     pending_keys: Vec<u32>,
+    pending_enigo_keys: Vec<EnigoKey>,
 }
 
 impl Linux {
@@ -35,12 +72,14 @@ impl Linux {
             cursor: Cursor::center(monitor.screen),
             monitor,
             devices: None,
+            enigo: None,
             launcher: None,
             dms: false,
             legacy_dispatch: false,
             buttons: BTreeSet::new(),
             modifiers: vec![],
             pending_keys: vec![],
+            pending_enigo_keys: vec![],
         }
     }
 
@@ -49,6 +88,64 @@ impl Linux {
     }
     fn hyprland(&self) -> bool {
         self.monitor.compositor == Compositor::Hyprland
+    }
+    fn x11(&self) -> bool {
+        self.monitor.compositor == Compositor::X11
+    }
+    fn generic_wayland(&self) -> bool {
+        self.monitor.compositor == Compositor::GenericWayland
+    }
+
+    fn input_backend(&self) -> InputBackend {
+        select_input_backend(
+            self.monitor.compositor,
+            executable("ydotool").is_some(),
+            ydotool_socket().is_some(),
+        )
+    }
+
+    fn ydotool_available(&self) -> bool {
+        self.input_backend() == InputBackend::GenericWaylandYdotool
+    }
+
+    fn generic_wayland_unavailable_error() -> anyhow::Error {
+        anyhow!(
+            "Wayland input on this compositor requires ydotool with a running ydotoold daemon \
+             (start ydotoold or set YDOTOOL_SOCKET), or run under X11 (enigo), Sway, or Hyprland"
+        )
+    }
+
+    async fn with_enigo<F>(&mut self, op: F) -> Result<()>
+    where
+        F: FnOnce(&mut Enigo) -> Result<()> + Send + 'static,
+    {
+        let enigo = if let Some(existing) = &self.enigo {
+            existing.clone()
+        } else {
+            let created = timeout(
+                Duration::from_secs(3),
+                tokio::task::spawn_blocking(|| {
+                    Enigo::new(&Settings::default())
+                        .map_err(|e| anyhow!("Failed to initialize X11 input via enigo: {e}"))
+                }),
+            )
+            .await
+            .context("Initializing X11 input timed out")??;
+            let shared = Arc::new(Mutex::new(created?));
+            self.enigo = Some(shared.clone());
+            shared
+        };
+        timeout(
+            Duration::from_secs(3),
+            tokio::task::spawn_blocking(move || {
+                let mut guard = enigo
+                    .lock()
+                    .map_err(|_| anyhow!("X11 input lock poisoned"))?;
+                op(&mut guard)
+            }),
+        )
+        .await
+        .context("X11 input timed out")??
     }
 
     async fn devices(&mut self) -> Result<&mut Worker> {
@@ -73,6 +170,13 @@ impl Linux {
 
     async fn ydotool(&self, args: &[&str]) -> Result<()> {
         ensure!(!self.sway(), "Global input is disabled for Sway");
+        ensure!(
+            self.monitor.compositor != Compositor::None,
+            "No display server detected (set WAYLAND_DISPLAY or DISPLAY)"
+        );
+        if self.generic_wayland() && !self.ydotool_available() {
+            return Err(Self::generic_wayland_unavailable_error());
+        }
         let mut cmd = command("ydotool");
         if let Some(socket) = ydotool_socket() {
             cmd.env("YDOTOOL_SOCKET", socket);
@@ -95,6 +199,13 @@ impl Linux {
                 &format!("hl.dsp.cursor.move({{x={sx},y={sy}}})"),
                 &["movecursor", &sx.to_string(), &sy.to_string()],
             )
+            .await?;
+        } else if self.x11() {
+            self.with_enigo(move |enigo| {
+                enigo
+                    .move_mouse(sx, sy, Coordinate::Abs)
+                    .map_err(|e| anyhow!("X11 pointer move failed: {e}"))
+            })
             .await?;
         } else {
             self.ydotool(&[
@@ -122,6 +233,19 @@ impl Linux {
                 .await?
                 .input(json!({"op":"button","code":code,"down":down}))
                 .await?;
+        } else if self.x11() {
+            let enigo_button = keys::enigo_button(button)?;
+            let dir = if down {
+                Direction::Press
+            } else {
+                Direction::Release
+            };
+            self.with_enigo(move |enigo| {
+                enigo
+                    .button(enigo_button, dir)
+                    .map_err(|e| anyhow!("X11 mouse button failed: {e}"))
+            })
+            .await?;
         } else {
             let action = if down { 0x40 } else { 0x80 };
             self.ydotool(&["click", &format!("{:#x}", action + code - 272)])
@@ -147,14 +271,49 @@ impl Linux {
     }
 
     async fn release_pending_keys(&mut self) -> Result<()> {
-        self.send_keys(self.pending_keys.iter().rev().map(|&k| (k, false)))
-            .await?;
-        self.pending_keys.clear();
+        if !self.pending_enigo_keys.is_empty() {
+            let keys: Vec<EnigoKey> = self.pending_enigo_keys.drain(..).rev().collect();
+            if self.enigo.is_some() {
+                self.with_enigo(move |enigo| {
+                    for key in keys {
+                        enigo
+                            .key(key, Direction::Release)
+                            .map_err(|e| anyhow!("X11 key release failed: {e}"))?;
+                    }
+                    Ok(())
+                })
+                .await?;
+            }
+        }
+        if !self.pending_keys.is_empty() {
+            self.send_keys(self.pending_keys.iter().rev().map(|&k| (k, false)))
+                .await?;
+            self.pending_keys.clear();
+        }
         Ok(())
     }
 
     async fn start_pointer_modifiers(&mut self) -> Result<()> {
-        if !self.sway() && !self.modifiers.is_empty() {
+        if self.sway() || self.modifiers.is_empty() {
+            return Ok(());
+        }
+        if self.x11() {
+            let mods: Vec<EnigoKey> = self
+                .modifiers
+                .iter()
+                .map(|m| keys::enigo_modifier(m))
+                .collect::<Result<_>>()?;
+            self.pending_enigo_keys = mods.clone();
+            self.with_enigo(move |enigo| {
+                for key in mods {
+                    enigo
+                        .key(key, Direction::Press)
+                        .map_err(|e| anyhow!("X11 modifier press failed: {e}"))?;
+                }
+                Ok(())
+            })
+            .await?;
+        } else {
             self.pending_keys = keys::codes(&self.modifiers)?;
             self.send_keys(self.pending_keys.iter().map(|&k| (k, true)))
                 .await?;
@@ -162,7 +321,61 @@ impl Linux {
         Ok(())
     }
 
+    async fn press_x11(&mut self, key: &str, mods: &[String]) -> Result<()> {
+        let mut enigo_mods: Vec<EnigoKey> = mods
+            .iter()
+            .map(|m| keys::enigo_modifier(m))
+            .collect::<Result<_>>()?;
+        if enigo_mods.is_empty() && key.chars().count() == 1 && !key.contains(['\n', '\r', '\t']) {
+            return self.type_part(key).await;
+        }
+        let target =
+            if !enigo_mods.is_empty() && key.len() == 1 && key.as_bytes()[0].is_ascii_uppercase() {
+                if !enigo_mods.contains(&EnigoKey::Shift) && !enigo_mods.contains(&EnigoKey::RShift)
+                {
+                    enigo_mods.push(EnigoKey::Shift);
+                }
+                EnigoKey::Unicode(key.as_bytes()[0].to_ascii_lowercase() as char)
+            } else {
+                keys::enigo_key(key)?
+            };
+        self.pending_enigo_keys = enigo_mods.clone();
+        self.with_enigo(move |enigo| {
+            for &m in &enigo_mods {
+                enigo
+                    .key(m, Direction::Press)
+                    .map_err(|e| anyhow!("X11 modifier press failed: {e}"))?;
+            }
+            let click_result = enigo
+                .key(target, Direction::Click)
+                .map_err(|e| anyhow!("X11 key press failed: {e}"));
+            let mut release_err = None;
+            for &m in enigo_mods.iter().rev() {
+                if let Err(e) = enigo.key(m, Direction::Release)
+                    && release_err.is_none()
+                {
+                    release_err = Some(anyhow!("X11 modifier release failed: {e}"));
+                }
+            }
+            click_result?;
+            if let Some(err) = release_err {
+                return Err(err);
+            }
+            Ok(())
+        })
+        .await?;
+        self.pending_enigo_keys.clear();
+        Ok(())
+    }
+
     async fn press(&mut self, key: &str, mods: &[String]) -> Result<()> {
+        if self.x11() {
+            return self.press_x11(key, mods).await;
+        }
+        ensure!(
+            self.monitor.compositor != Compositor::None,
+            "No display server detected (set WAYLAND_DISPLAY or DISPLAY)"
+        );
         let lower = key.to_ascii_lowercase();
         if self.dms && matches!(lower.as_str(), "enter" | "return" | "escape" | "esc") {
             if matches!(lower.as_str(), "enter" | "return") {
@@ -179,8 +392,12 @@ impl Linux {
                     .input(json!({"op":"press","code":code,"mods":mask|u32::from(shifted)}))
                     .await;
             }
-            if (!mods.is_empty() || key.len() > 1 || key == " ") && executable("ydotool").is_some()
-            {
+            let can_ydotool = if self.generic_wayland() {
+                self.ydotool_available()
+            } else {
+                executable("ydotool").is_some()
+            };
+            if (!mods.is_empty() || key.len() > 1 || key == " ") && can_ydotool {
                 let mut codes = keys::codes(mods)?;
                 if shifted && mask & 1 == 0 {
                     codes.push(42);
@@ -208,11 +425,44 @@ impl Linux {
             args.extend(["-M", keys::modifier(m)?.0]);
         }
         args.extend(["-k", &name]);
+        if self.generic_wayland() {
+            if executable("wtype").is_some() && run("wtype", &args).await.is_ok() {
+                return Ok(());
+            }
+            return Err(Self::generic_wayland_unavailable_error());
+        }
         run("wtype", &args).await?;
         Ok(())
     }
 
-    async fn type_part(&self, text: &str) -> Result<()> {
+    async fn type_part(&mut self, text: &str) -> Result<()> {
+        if self.x11() {
+            let owned = text.to_owned();
+            return self
+                .with_enigo(move |enigo| {
+                    enigo
+                        .text(&owned)
+                        .map_err(|e| anyhow!("X11 text input failed: {e}"))
+                })
+                .await;
+        }
+        ensure!(
+            self.monitor.compositor != Compositor::None,
+            "No display server detected (set WAYLAND_DISPLAY or DISPLAY)"
+        );
+        if self.generic_wayland() {
+            if executable("wtype").is_some()
+                && run("wtype", &["-s", "45", "--", text]).await.is_ok()
+            {
+                return Ok(());
+            }
+            if self.ydotool_available() {
+                return self
+                    .ydotool(&["type", "--key-delay", "1", "--", text])
+                    .await;
+            }
+            return Err(Self::generic_wayland_unavailable_error());
+        }
         if self.sway() || executable("wtype").is_some() {
             run("wtype", &["-s", "45", "--", text]).await?;
         } else {
@@ -278,18 +528,31 @@ impl Linux {
             self.dms = true;
             return self.wait_for_launcher(false).await;
         }
-        for (program, args) in [
-            (
-                "fuzzel",
-                ["--prompt=Open app: ", "--no-exit-on-keyboard-focus-loss"],
-            ),
-            ("rofi", ["-show", "drun"]),
-            ("wofi", ["--show", "drun"]),
-        ] {
+        let candidates: &[(&str, &[&str])] = if self.x11() {
+            &[
+                ("rofi", &["-show", "drun"]),
+                (
+                    "fuzzel",
+                    &["--prompt=Open app: ", "--no-exit-on-keyboard-focus-loss"],
+                ),
+                ("dmenu_run", &[]),
+                ("dmenu", &[]),
+            ]
+        } else {
+            &[
+                (
+                    "fuzzel",
+                    &["--prompt=Open app: ", "--no-exit-on-keyboard-focus-loss"],
+                ),
+                ("rofi", &["-show", "drun"]),
+                ("wofi", &["--show", "drun"]),
+            ]
+        };
+        for (program, args) in candidates {
             if executable(program).is_none() {
                 continue;
             }
-            let mut launcher = command(program).args(args).stdout(Stdio::null()).spawn()?;
+            let mut launcher = command(program).args(*args).stdout(Stdio::null()).spawn()?;
             if timeout(Duration::from_millis(200), launcher.wait())
                 .await
                 .is_err()
@@ -297,6 +560,9 @@ impl Linux {
                 self.launcher = Some(launcher);
                 return Ok(());
             }
+        }
+        if self.x11() || (self.generic_wayland() && self.ydotool_available()) {
+            return self.press("super", &[]).await;
         }
         bail!("No application launcher started")
     }
@@ -428,6 +694,26 @@ impl Linux {
                         .await?
                         .input(json!({"op":"scroll","dx":-dx,"dy":-dy}))
                         .await?;
+                } else if self.x11() {
+                    self.start_pointer_modifiers().await?;
+                    let scroll_result = self
+                        .with_enigo(move |enigo| {
+                            if dy != 0 {
+                                enigo
+                                    .scroll(-dy, Axis::Vertical)
+                                    .map_err(|e| anyhow!("X11 vertical scroll failed: {e}"))?;
+                            }
+                            if dx != 0 {
+                                enigo
+                                    .scroll(-dx, Axis::Horizontal)
+                                    .map_err(|e| anyhow!("X11 horizontal scroll failed: {e}"))?;
+                            }
+                            Ok(())
+                        })
+                        .await;
+                    let release_result = self.release_pending_keys().await;
+                    scroll_result?;
+                    release_result?;
                 } else {
                     self.start_pointer_modifiers().await?;
                     self.ydotool(&["mousemove", "-w", "--", &dx.to_string(), &dy.to_string()])
@@ -487,6 +773,9 @@ impl Linux {
         }
         self.modifiers.clear();
         self.dms = false;
+        if let Some(enigo) = self.enigo.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(enigo)).await;
+        }
         if let Some(mut worker) = self.devices.take() {
             drop(worker.writer.take());
             let _ = timeout(Duration::from_secs(1), worker.child.wait()).await;
@@ -494,5 +783,73 @@ impl Linux {
         if let Some(mut launcher) = self.launcher.take() {
             let _ = launcher.kill().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_backend_selection_preserves_sway_hyprland_x11_and_generic_wayland() {
+        assert_eq!(
+            select_input_backend(Compositor::Sway, true, true),
+            InputBackend::Sway
+        );
+        assert_eq!(
+            select_input_backend(Compositor::Sway, false, false),
+            InputBackend::Sway
+        );
+        assert_eq!(
+            select_input_backend(Compositor::Hyprland, true, true),
+            InputBackend::Hyprland
+        );
+        assert_eq!(
+            select_input_backend(Compositor::X11, false, false),
+            InputBackend::X11Enigo
+        );
+        assert_eq!(
+            select_input_backend(Compositor::GenericWayland, true, true),
+            InputBackend::GenericWaylandYdotool
+        );
+        assert_eq!(
+            select_input_backend(Compositor::GenericWayland, true, false),
+            InputBackend::Unavailable
+        );
+        assert_eq!(
+            select_input_backend(Compositor::GenericWayland, false, true),
+            InputBackend::Unavailable
+        );
+        assert_eq!(
+            select_input_backend(Compositor::None, true, true),
+            InputBackend::Unavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn sway_refuses_global_ydotool_and_x11_init_is_lazy() -> Result<()> {
+        let sway = Linux::new(Monitor::default_for(Compositor::Sway));
+        let err = sway.ydotool(&["click", "0x40"]).await.unwrap_err();
+        assert!(err.to_string().contains("disabled for Sway"), "{err:#}");
+
+        let none = Linux::new(Monitor::default_for(Compositor::None));
+        let err = none.ydotool(&["click", "0x40"]).await.unwrap_err();
+        assert!(
+            err.to_string().contains("No display server detected"),
+            "{err:#}"
+        );
+
+        let mut x11 = Linux::new(Monitor::default_for(Compositor::X11));
+        assert_eq!(x11.input_backend(), InputBackend::X11Enigo);
+        assert!(x11.enigo.is_none());
+        x11.execute("computer.hold", &json!({"key": "ctrl"}))
+            .await?;
+        assert_eq!(x11.modifiers, ["ctrl"]);
+        assert!(x11.enigo.is_none());
+        x11.reset().await;
+        assert!(x11.modifiers.is_empty());
+        assert!(x11.buttons.is_empty());
+        assert!(x11.pending_enigo_keys.is_empty());
+        Ok(())
     }
 }

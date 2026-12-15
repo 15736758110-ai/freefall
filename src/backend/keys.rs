@@ -1,5 +1,6 @@
 //! Key names in computer commands refer to the advertised US keyboard.
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
+use enigo::{Button as EnigoButton, Key as EnigoKey};
 
 pub fn button(name: &str) -> Result<u32> {
     match name {
@@ -8,6 +9,82 @@ pub fn button(name: &str) -> Result<u32> {
         "middle" => Ok(274),
         _ => bail!("Unknown pointer button: {name}"),
     }
+}
+
+pub fn enigo_button(name: &str) -> Result<EnigoButton> {
+    match name {
+        "left" => Ok(EnigoButton::Left),
+        "right" => Ok(EnigoButton::Right),
+        "middle" => Ok(EnigoButton::Middle),
+        _ => bail!("Unknown pointer button: {name}"),
+    }
+}
+
+pub fn enigo_modifier(name: &str) -> Result<EnigoKey> {
+    Ok(match name {
+        "shift" => EnigoKey::Shift,
+        "right_shift" => EnigoKey::RShift,
+        "ctrl" | "control" | "cmd" | "command" => EnigoKey::Control,
+        "right_ctrl" | "right_control" => EnigoKey::RControl,
+        "alt" | "option" | "right_alt" | "right_option" => EnigoKey::Alt,
+        "super" | "meta" | "logo" => EnigoKey::Meta,
+        _ => bail!("Unknown modifier: {name}"),
+    })
+}
+
+pub fn enigo_key(name: &str) -> Result<EnigoKey> {
+    let lower = name.to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "escape" | "esc" => Some(EnigoKey::Escape),
+        "minus" => Some(EnigoKey::Unicode('-')),
+        "equal" => Some(EnigoKey::Unicode('=')),
+        "backspace" => Some(EnigoKey::Backspace),
+        "tab" | "\t" => Some(EnigoKey::Tab),
+        "left_bracket" => Some(EnigoKey::Unicode('[')),
+        "right_bracket" => Some(EnigoKey::Unicode(']')),
+        "enter" | "return" | "\r" | "\n" => Some(EnigoKey::Return),
+        "semicolon" => Some(EnigoKey::Unicode(';')),
+        "apostrophe" => Some(EnigoKey::Unicode('\'')),
+        "grave" => Some(EnigoKey::Unicode('`')),
+        "backslash" => Some(EnigoKey::Unicode('\\')),
+        "comma" => Some(EnigoKey::Unicode(',')),
+        "period" => Some(EnigoKey::Unicode('.')),
+        "slash" => Some(EnigoKey::Unicode('/')),
+        "space" | " " => Some(EnigoKey::Space),
+        "home" => Some(EnigoKey::Home),
+        "up" => Some(EnigoKey::UpArrow),
+        "pageup" | "page_up" => Some(EnigoKey::PageUp),
+        "left" => Some(EnigoKey::LeftArrow),
+        "right" => Some(EnigoKey::RightArrow),
+        "end" => Some(EnigoKey::End),
+        "down" => Some(EnigoKey::DownArrow),
+        "pagedown" | "page_down" => Some(EnigoKey::PageDown),
+        "delete" => Some(EnigoKey::Delete),
+        "insert" => Some(EnigoKey::Insert),
+        "caps_lock" | "capslock" => Some(EnigoKey::CapsLock),
+        "f1" => Some(EnigoKey::F1),
+        "f2" => Some(EnigoKey::F2),
+        "f3" => Some(EnigoKey::F3),
+        "f4" => Some(EnigoKey::F4),
+        "f5" => Some(EnigoKey::F5),
+        "f6" => Some(EnigoKey::F6),
+        "f7" => Some(EnigoKey::F7),
+        "f8" => Some(EnigoKey::F8),
+        "f9" => Some(EnigoKey::F9),
+        "f10" => Some(EnigoKey::F10),
+        "f11" => Some(EnigoKey::F11),
+        "f12" => Some(EnigoKey::F12),
+        _ => enigo_modifier(&lower).ok(),
+    };
+    if let Some(key) = mapped {
+        return Ok(key);
+    }
+    let mut chars = name.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next()) {
+        ensure!(ch != '\0', "Invalid key");
+        return Ok(EnigoKey::Unicode(ch));
+    }
+    bail!("Unknown key: {name}")
 }
 
 pub fn modifier(name: &str) -> Result<(&'static str, u32, u32)> {
@@ -133,6 +210,31 @@ mod tests {
         assert_eq!(codes(&["command".into(), "option".into()])?, [29, 56]);
         assert!(mask(&["delete".into()]).is_err());
         assert_eq!((ticks(-240.0), ticks(0.0), ticks(480.0)), (-6, 0, 10));
+        Ok(())
+    }
+
+    #[test]
+    fn enigo_key_and_modifier_mapping_matches_protocol_names() -> Result<()> {
+        assert_eq!(enigo_button("left")?, EnigoButton::Left);
+        assert_eq!(enigo_button("right")?, EnigoButton::Right);
+        assert_eq!(enigo_button("middle")?, EnigoButton::Middle);
+        assert!(enigo_button("extra").is_err());
+
+        assert_eq!(enigo_modifier("ctrl")?, EnigoKey::Control);
+        assert_eq!(enigo_modifier("cmd")?, EnigoKey::Control);
+        assert_eq!(enigo_modifier("option")?, EnigoKey::Alt);
+        assert_eq!(enigo_modifier("super")?, EnigoKey::Meta);
+        assert_eq!(enigo_modifier("right_shift")?, EnigoKey::RShift);
+        assert!(enigo_modifier("delete").is_err());
+
+        assert_eq!(enigo_key("enter")?, EnigoKey::Return);
+        assert_eq!(enigo_key("esc")?, EnigoKey::Escape);
+        assert_eq!(enigo_key("page_up")?, EnigoKey::PageUp);
+        assert_eq!(enigo_key("F12")?, EnigoKey::F12);
+        assert_eq!(enigo_key("é")?, EnigoKey::Unicode('é'));
+        assert_eq!(enigo_key("slash")?, EnigoKey::Unicode('/'));
+        assert!(enigo_key("\0").is_err());
+        assert!(enigo_key("nonexistent_key").is_err());
         Ok(())
     }
 }

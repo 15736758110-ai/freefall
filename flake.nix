@@ -40,7 +40,7 @@
           ln -sfn ${sctp} .deps/webrtc-sctp
         '';
         runtimeTools = with pkgs; [grim wtype fuzzel pulseaudio espeak-ng];
-        buildDeps = with pkgs; [libopus cairo pango];
+        buildDeps = with pkgs; [libopus cairo pango pipewire libxcb libxkbcommon wayland libglvnd libgbm libdrm];
         freefall = rustPlatform.buildRustPackage {
           pname = manifest.name;
           inherit (manifest) version;
@@ -56,7 +56,12 @@
           };
           postPatch = prepareSctp;
           cargoLock.lockFile = ./Cargo.lock;
-          nativeBuildInputs = [pkgs.nasm pkgs.pkg-config pkgs.makeBinaryWrapper];
+          nativeBuildInputs = [
+            pkgs.nasm
+            pkgs.pkg-config
+            pkgs.makeBinaryWrapper
+            pkgs.rustPlatform.bindgenHook
+          ];
           buildInputs = buildDeps;
           FONTCONFIG_FILE = pkgs.makeFontsConf {fontDirectories = [pkgs.dejavu_fonts];};
           postFixup = ''
@@ -74,6 +79,7 @@
             toolchain
             pkgs.nasm
             pkgs.pkg-config
+            pkgs.rustPlatform.bindgenHook
           ]
           ++ buildDeps
           ++ runtimeTools;
