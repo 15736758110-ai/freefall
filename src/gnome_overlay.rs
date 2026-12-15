@@ -25,7 +25,7 @@ use tiny_skia::Pixmap;
 use tokio::{sync::mpsc, time::timeout};
 
 #[cfg(target_os = "linux")]
-use crate::{ink::Ink, options::executable, protocol::Screen, renderer::Request};
+use crate::{ink::Ink, protocol::Screen, renderer::Request};
 
 pub const EXTENSION_UUID: &str = "freefall-overlay@freefall.local";
 #[cfg(target_os = "linux")]
@@ -79,29 +79,116 @@ pub(crate) fn install_extension_into(extensions_dir: &Path) -> Result<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-pub async fn install_extension() -> Result<()> {
-    let base = extension_base_dir()?;
-    let target = install_extension_into(&base)?;
-    println!("Installed GNOME Shell extension to {}", target.display());
-    if executable("gnome-extensions").is_some() {
-        let status = tokio::process::Command::new("gnome-extensions")
-            .args(["enable", EXTENSION_UUID])
-            .status()
-            .await;
-        match status {
-            Ok(s) if s.success() => {
-                println!("Enabled {EXTENSION_UUID}.");
-                println!(
-                    "If GNOME Shell has not loaded it yet, log out and back in, then verify with `freefall --probe`."
-                );
-                return Ok(());
+#[derive(Debug, PartialEq)]
+enum ExtensionState {
+    Undiscovered,
+    Inactive,
+    Active,
+    Failed(String),
+    OutOfDate,
+}
+
+#[cfg(target_os = "linux")]
+async fn extension_state(proxy: &ashpd::zbus::Proxy<'_>) -> Result<ExtensionState> {
+    use ashpd::zbus::OwnedVariant;
+    use std::collections::HashMap;
+
+    let info: HashMap<String, OwnedVariant> =
+        proxy.call("GetExtensionInfo", &(EXTENSION_UUID,)).await?;
+    // org.gnome.Shell.Extensions encodes the state as a double and returns
+    // an empty dictionary for an extension it hasn't discovered.
+    Ok(match info.get("state").map(f64::try_from).transpose()? {
+        None | Some(99.0) => ExtensionState::Undiscovered,
+        Some(1.0) => ExtensionState::Active,
+        Some(3.0) => ExtensionState::Failed(
+            info.get("error")
+                .and_then(|v| <&str>::try_from(v).ok())
+                .unwrap_or_default()
+                .to_owned(),
+        ),
+        Some(4.0) => ExtensionState::OutOfDate,
+        _ => ExtensionState::Inactive,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn activation_message(
+    shell: &str,
+    state: ExtensionState,
+    user_extensions: bool,
+    was_active: bool,
+) -> Result<String> {
+    #[derive(serde::Deserialize)]
+    struct Metadata {
+        #[serde(rename = "shell-version")]
+        versions: Vec<String>,
+    }
+    let Metadata { versions } = serde_json::from_str(EXTENSION_METADATA)?;
+    let major = shell.split('.').next().unwrap_or_default();
+
+    Ok(match state {
+        ExtensionState::Active if was_active =>
+            "The overlay was already active. Log out and back in to load any updated code.".into(),
+        ExtensionState::Active => "The overlay is active. Try it with `freefall --demo`.".into(),
+        ExtensionState::Failed(error) => format!(
+            "GNOME Shell failed to load the overlay. {error}\nRun `gnome-extensions info {EXTENSION_UUID}` for details."
+        ),
+        _ if !versions.iter().any(|v| v == major) => format!(
+            "The overlay is inactive. This extension does not support GNOME Shell {shell}.\nSupported Shell versions are {}. Install a compatible Freefall release.",
+            versions.join(", ")
+        ),
+        ExtensionState::OutOfDate => format!(
+            "GNOME Shell {shell} still marks the overlay as incompatible. The installed files support this version.\nLog out and back in so GNOME Shell reads the new metadata."
+        ),
+        _ if !user_extensions =>
+            "GNOME Shell has user extensions turned off. Turn them on in Extensions, then run `freefall --install-gnome-extension` again.".into(),
+        ExtensionState::Undiscovered => format!(
+            "GNOME Shell {shell} has not discovered the overlay yet.\nLog out and back in, then run `gnome-extensions enable {EXTENSION_UUID}`."
+        ),
+        ExtensionState::Inactive => format!(
+            "The overlay is not active. Check `gnome-extensions info {EXTENSION_UUID}` for details."
+        ),
+    })
+}
+
+#[cfg(target_os = "linux")]
+async fn enable_extension() -> Result<String> {
+    let conn = Connection::session().await?;
+    let service = "org.gnome.Shell.Extensions";
+    let proxy =
+        ashpd::zbus::Proxy::new(&conn, service, "/org/gnome/Shell/Extensions", service).await?;
+    let shell: String = proxy.get_property("ShellVersion").await?;
+    let user_extensions: bool = proxy.get_property("UserExtensionsEnabled").await?;
+    let mut state = extension_state(&proxy).await?;
+    let was_active = state == ExtensionState::Active;
+    let enabled: bool = proxy.call("EnableExtension", &(EXTENSION_UUID,)).await?;
+
+    // EnableExtension acknowledges the preference change before loading finishes.
+    if enabled && user_extensions && !was_active {
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            state = extension_state(&proxy).await?;
+            if state != ExtensionState::Inactive {
+                break;
             }
-            _ => {}
         }
     }
-    println!(
-        "Log out and back in so GNOME Shell discovers the extension, then run:\n  gnome-extensions enable {EXTENSION_UUID}"
-    );
+    activation_message(&shell, state, user_extensions, was_active)
+}
+
+#[cfg(target_os = "linux")]
+pub async fn install_extension() -> Result<()> {
+    let target = install_extension_into(&extension_base_dir()?)?;
+    println!("Installed GNOME Shell extension to {}", target.display());
+    match timeout(Duration::from_secs(5), enable_extension()).await {
+        Ok(Ok(message)) => println!("{message}"),
+        Ok(Err(err)) => eprintln!(
+            "Could not confirm activation with GNOME Shell ({err}).\nRun `gnome-extensions enable {EXTENSION_UUID}` in your GNOME session."
+        ),
+        Err(_) => eprintln!(
+            "GNOME Shell did not respond in time. Check `gnome-extensions info {EXTENSION_UUID}`."
+        ),
+    }
     Ok(())
 }
 
@@ -296,6 +383,38 @@ mod tests {
         assert!(js.contains("reactive: false"));
         assert!(js.contains("org.freefall.Overlay"));
         assert!(js.contains("cr.$dispose()"));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn installer_distinguishes_discovery_from_shell_version_mismatches() -> Result<()> {
+        use ExtensionState::*;
+        let fresh = activation_message("51.2", Undiscovered, true, false)?;
+        assert!(fresh.contains("not discovered"));
+        assert!(fresh.contains(&format!("gnome-extensions enable {EXTENSION_UUID}")));
+
+        let stale = activation_message("51.2", OutOfDate, true, false)?;
+        assert!(stale.contains("new metadata"));
+        for state in [Undiscovered, OutOfDate] {
+            let unsupported = activation_message("44.1", state, true, false)?;
+            assert!(unsupported.contains("GNOME Shell 44.1"));
+            assert!(unsupported.contains("45, 46"));
+            assert!(!unsupported.contains("Log out"));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn installer_reports_live_state_instead_of_the_enable_preference() -> Result<()> {
+        use ExtensionState::*;
+        assert!(activation_message("51", Inactive, false, false)?.contains("turned off"));
+        assert!(activation_message("51", Inactive, true, false)?.contains("not active"));
+        assert!(activation_message("51", Active, true, false)?.contains("is active"));
+        assert!(activation_message("51", Active, true, true)?.contains("already active"));
+        let error = Failed("TypeError in enable()".into());
+        assert!(activation_message("51", error, true, false)?.contains("TypeError in enable()"));
         Ok(())
     }
 
