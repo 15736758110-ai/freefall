@@ -82,8 +82,10 @@ fn peak(pcm: &[i16]) -> u64 {
 }
 
 #[cfg(not(windows))]
+#[derive(Clone, Copy, Debug)]
 enum PulseStream {
     Microphone,
+    #[cfg(target_os = "linux")]
     Monitor,
     Playback,
 }
@@ -101,6 +103,7 @@ fn pulse(stream: PulseStream) -> Result<Child> {
             "--client-name=freefall",
         ])
         .kill_on_drop(true);
+    #[cfg(target_os = "linux")]
     if matches!(stream, PulseStream::Monitor) {
         command.arg("--device=@DEFAULT_MONITOR@");
     }
@@ -466,14 +469,49 @@ mod wasapi {
 }
 
 #[cfg(not(windows))]
-async fn read_frame(child: &mut Child, pcm: &mut [i16; FRAME]) -> Result<()> {
-    let mut raw = [0u8; FRAME * 2];
-    let stdout = child.stdout.as_mut().context("audio capture pipe closed")?;
-    time::timeout(Duration::from_secs(4), stdout.read_exact(&mut raw)).await??;
-    for (sample, pair) in pcm.iter_mut().zip(raw.as_chunks::<2>().0) {
-        *sample = i16::from_le_bytes(*pair);
+struct PulseCapture(tokio::sync::broadcast::Receiver<Result<[i16; FRAME], String>>);
+
+#[cfg(not(windows))]
+impl PulseCapture {
+    fn start(stream: PulseStream, readers: &mut JoinSet<()>) -> Result<Self> {
+        let mut child = pulse(stream).with_context(|| format!("Opening {stream:?}"))?;
+        let mut stdout = child.stdout.take().context("Missing audio capture pipe")?;
+        // Pulse sources have independent clocks. Keep up to 160 ms per source
+        // and drop the oldest frames when capture runs ahead of the Opus clock.
+        let (tx, rx) = tokio::sync::broadcast::channel(8);
+        readers.spawn(async move {
+            // Keep the kill-on-drop process alive for the lifetime of this reader.
+            let _child = child;
+            let mut raw = [0; FRAME * 2];
+            loop {
+                if let Err(e) = stdout.read_exact(&mut raw).await {
+                    let _ = tx.send(Err(format!("pacat {stream:?} capture stopped: {e}")));
+                    break;
+                }
+                let mut pcm = [0; FRAME];
+                for (sample, pair) in pcm.iter_mut().zip(raw.as_chunks::<2>().0) {
+                    *sample = i16::from_le_bytes(*pair);
+                }
+                if tx.send(Ok(pcm)).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self(rx))
     }
-    Ok(())
+
+    fn frame(&mut self) -> Result<[i16; FRAME]> {
+        use tokio::sync::broadcast::error::TryRecvError;
+        loop {
+            match self.0.try_recv() {
+                Ok(frame) => return frame.map_err(anyhow::Error::msg),
+                Err(TryRecvError::Lagged(_)) => continue,
+                // A suspended output monitor can remain silent indefinitely.
+                Err(TryRecvError::Empty) => return Ok([0; FRAME]),
+                Err(TryRecvError::Closed) => bail!("Audio capture reader stopped"),
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -520,8 +558,8 @@ impl MicPriority {
         };
         if speech {
             self.hold = Self::HOLD_FRAMES;
-        }
-        if self.hold > 0 {
+            delayed
+        } else if self.hold > 0 {
             self.hold -= 1;
             delayed
         } else {
@@ -578,17 +616,22 @@ impl Source {
         stats: Arc<Stats>,
     ) -> Result<()> {
         #[cfg(not(windows))]
+        let mut readers = JoinSet::new();
+        #[cfg(not(windows))]
         let mut input = match self {
-            Self::Mic => Some(pulse(PulseStream::Microphone)?),
+            Self::Mic => Some(PulseCapture::start(PulseStream::Microphone, &mut readers)?),
             #[cfg(target_os = "linux")]
-            Self::Monitor => Some(pulse(PulseStream::Monitor)?),
+            Self::Monitor => Some(PulseCapture::start(PulseStream::Monitor, &mut readers)?),
             #[cfg(target_os = "linux")]
-            Self::MicPriority => Some(pulse(PulseStream::Microphone)?),
+            Self::MicPriority => Some(PulseCapture::start(PulseStream::Microphone, &mut readers)?),
             _ => None,
         };
         #[cfg(target_os = "linux")]
         let mut priority = if matches!(self, Self::MicPriority) {
-            Some((pulse(PulseStream::Monitor)?, MicPriority::default()))
+            Some((
+                PulseCapture::start(PulseStream::Monitor, &mut readers)?,
+                MicPriority::default(),
+            ))
         } else {
             None
         };
@@ -628,12 +671,10 @@ impl Source {
                 #[cfg(not(windows))]
                 _ => {
                     let capture = input.as_mut().context("Missing audio capture process")?;
-                    read_frame(capture, &mut pcm).await?;
+                    pcm = capture.frame()?;
                     #[cfg(target_os = "linux")]
                     if let Some((monitor, selector)) = &mut priority {
-                        let mut desktop = [0; FRAME];
-                        read_frame(monitor, &mut desktop).await?;
-                        pcm = selector.select(pcm, desktop);
+                        pcm = selector.select(pcm, monitor.frame()?);
                     }
                 }
             }
@@ -819,22 +860,30 @@ impl Audio {
         mut tracks: Vec<Arc<TrackLocalStaticSample>>,
         answer: &RTCSessionDescription,
     ) -> Result<Vec<Arc<TrackLocalStaticSample>>> {
-        if tracks.len() == 2 {
+        if tracks.len() == 2 || matches!(self.sources.as_slice(), [Source::Monitor]) {
             let sdp = answer.unmarshal()?;
+            let directions = ["sendrecv", "recvonly", "sendonly", "inactive"];
+            let session_direction = directions.iter().find(|d| sdp.has_attribute(d));
             let accepted: Vec<_> = sdp
                 .media_descriptions
                 .iter()
                 .filter(|m| m.media_name.media == "audio")
-                .take(2)
+                .take(tracks.len())
                 .enumerate()
                 .filter(|(_, m)| {
-                    m.media_name.port.value != 0
-                        && (m.has_attribute("sendrecv") || m.has_attribute("recvonly"))
+                    let direction = directions
+                        .iter()
+                        .find(|d| m.has_attribute(d))
+                        .or(session_direction)
+                        .copied()
+                        .unwrap_or("sendrecv");
+                    m.media_name.port.value != 0 && matches!(direction, "sendrecv" | "recvonly")
                 })
                 .map(|(index, _)| index)
                 .collect();
             match accepted.as_slice() {
-                [] => bail!("Server declined both audio inputs"),
+                [] => bail!("Server declined all offered audio inputs"),
+                [_] if tracks.len() == 1 => return Ok(tracks),
                 [index] => {
                     log("[AUDIO] One track accepted. Speech takes priority over system audio.");
                     self.sources = vec![Source::MicPriority];
@@ -926,15 +975,19 @@ mod tests {
                 &pacat,
                 r#"#!/bin/sh
 case "$*" in
-    *--device=@DEFAULT_MONITOR@*) exec "$CAT" speaker.pcm ;;
-    *--record*) exec "$CAT" mic.pcm ;;
+    *--device=@DEFAULT_MONITOR@*) source=speaker ;;
+    *--record*) source=mic ;;
     *) exit 1 ;;
 esac
+if test -e "stop-$source"; then exit 1; fi
+if test -e "idle-$source"; then exec "$SLEEP" 10; fi
+while "$CAT" "$source.pcm"; do "$SLEEP" 0.095; done
 "#,
             )?;
             std::fs::set_permissions(pacat, std::fs::Permissions::from_mode(0o700))?;
-            for (name, hz) in [("mic.pcm", 440.0), ("speaker.pcm", 1320.0)] {
-                let samples: Vec<u8> = (0..48_000)
+            // Use whole cycles per Opus frame so scheduler jitter cannot shift phase.
+            for (name, hz) in [("mic.pcm", 450.0), ("speaker.pcm", 1350.0)] {
+                let samples: Vec<u8> = (0..4_800)
                     .flat_map(|i| {
                         let phase = std::f64::consts::TAU * hz * f64::from(i) / 48_000.0;
                         ((phase.sin() * 12_000.0) as i16).to_le_bytes()
@@ -954,6 +1007,10 @@ esac
                     "CAT",
                     freefall::options::executable("cat").context("missing cat")?,
                 )
+                .env(
+                    "SLEEP",
+                    freefall::options::executable("sleep").context("missing sleep")?,
+                )
                 .current_dir(dir.path())
                 .status()
                 .await?;
@@ -964,30 +1021,103 @@ esac
             std::env::var("PATH")?,
             std::env::var("FREEFALL_FAKE_PACAT")?
         );
-        for (mic, system) in [(false, false), (true, false), (false, true), (true, true)] {
+        for (mic, system) in [(false, false), (true, false), (false, true)] {
             let opts: Options = serde_json::from_value(json!({"mic":mic, "system_audio":system}))?;
-            let sources = Source::open(&opts)?;
-            assert_eq!(sources.len(), if mic && system { 2 } else { 1 });
-            for (i, source) in sources.into_iter().enumerate() {
-                let file = PathBuf::from(format!("received-{mic}-{system}-{i}.wav"));
-                let pcm = time::timeout(Duration::from_secs(8), round_trip(source, file)).await??;
-                for (hz, present) in [(440.0, mic && i == 0), (1320.0, system && (!mic || i == 1))]
-                {
-                    let (mut x, mut y) = (0.0, 0.0);
-                    for (i, &v) in pcm.iter().enumerate() {
-                        let angle = std::f64::consts::TAU * hz * i as f64 / 48_000.0;
-                        x += f64::from(v) * angle.cos();
-                        y += f64::from(v) * angle.sin();
-                    }
-                    let amplitude = 2.0 * x.hypot(y) / pcm.len() as f64;
-                    let expected = if present { 8500.0..15000.0 } else { 0.0..500.0 };
-                    assert!(
-                        expected.contains(&amplitude),
-                        "{hz} Hz amplitude {amplitude}, mic={mic}, system={system}, track={i}"
-                    );
-                }
-            }
+            let mut sources = Source::open(&opts)?;
+            assert_eq!(sources.len(), 1);
+            let file = PathBuf::from(format!("received-{mic}-{system}.wav"));
+            let pcm = time::timeout(Duration::from_secs(8), round_trip(sources.remove(0), file))
+                .await??;
+            check_tones(&pcm, mic, system);
         }
+        time::timeout(Duration::from_secs(8), simultaneous_inputs()).await??;
+        std::fs::write("idle-mic", "")?;
+        let pcm = time::timeout(
+            Duration::from_secs(3),
+            round_trip(Source::MicPriority, "idle-mic.wav".into()),
+        )
+        .await??;
+        assert!(peak(&pcm) > 5000, "idle microphone blocked playback");
+        std::fs::write("idle-speaker", "")?;
+        let pcm = time::timeout(
+            Duration::from_secs(3),
+            round_trip(Source::Monitor, "idle-monitor.wav".into()),
+        )
+        .await??;
+        assert!(peak(&pcm) < 100, "idle monitor should send silence");
+        std::fs::write("stop-speaker", "")?;
+        let error = time::timeout(
+            Duration::from_secs(3),
+            round_trip(Source::Monitor, "stopped-monitor.wav".into()),
+        )
+        .await?
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("Monitor capture stopped"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_tones(pcm: &[i16], mic: bool, system: bool) {
+        for (hz, present) in [(450.0, mic), (1350.0, system)] {
+            let (mut x, mut y) = (0.0, 0.0);
+            for (i, &v) in pcm.iter().enumerate() {
+                let angle = std::f64::consts::TAU * hz * i as f64 / 48_000.0;
+                x += f64::from(v) * angle.cos();
+                y += f64::from(v) * angle.sin();
+            }
+            let amplitude = 2.0 * x.hypot(y) / pcm.len() as f64;
+            let expected = if present { 8500.0..15000.0 } else { 0.0..500.0 };
+            assert!(
+                expected.contains(&amplitude),
+                "{hz} Hz amplitude {amplitude}, mic={mic}, system={system}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn simultaneous_inputs() -> Result<()> {
+        let mut sound = Audio::open(&Options {
+            mic: true,
+            system_audio: true,
+            ..Default::default()
+        })?;
+        let (sender, receiver, opus) = loopback_peers().await?;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        receiver.on_track(Box::new(move |track, _, _| {
+            let tx = tx.clone();
+            Box::pin(async move {
+                let _ = tx.send(track).await;
+            })
+        }));
+        let tracks = sound.add_tracks(&sender, opus).await?;
+        let answer = connect(&sender, &receiver).await?;
+        let tracks = sound.negotiate(tracks, &answer)?;
+        assert_eq!(tracks.len(), 2);
+        let mut tasks = JoinSet::new();
+        for (source, track) in sound.sources.drain(..).zip(tracks) {
+            tasks.spawn(source.transmit(track, Arc::default()));
+        }
+        let mut received = std::collections::HashSet::new();
+        for _ in 0..2 {
+            let track = rx.recv().await.context("Missing audio track")?;
+            let id = track.id();
+            assert!(received.insert(id.clone()));
+            let mut decoder = Decoder::new(48_000, Channels::Mono)?;
+            let mut pcm = Vec::new();
+            while pcm.len() < 16_000 {
+                let (packet, _) = track.read_rtp().await?;
+                let mut frame = [0; FRAME];
+                let len = decoder.decode(&packet.payload, &mut frame, false)?;
+                pcm.extend_from_slice(&frame[..len]);
+            }
+            check_tones(&pcm, id == "audio", id == "system-audio");
+        }
+        tasks.shutdown().await;
+        sender.close().await?;
+        receiver.close().await?;
         Ok(())
     }
 
@@ -1008,7 +1138,7 @@ esac
             assert_eq!(selector.route(false, mic, desktop), mic);
         }
         assert_eq!(selector.route(true, mic, desktop), mic);
-        for _ in 1..MicPriority::HOLD_FRAMES {
+        for _ in 0..MicPriority::HOLD_FRAMES {
             assert_eq!(selector.route(false, mic, desktop), mic);
         }
         assert_eq!(selector.route(false, mic, desktop), desktop);
@@ -1028,24 +1158,76 @@ esac
         let tracks = audio.add_tracks(&pc, opus).await?;
         assert_eq!(tracks[0].id(), "audio");
         assert_eq!(tracks[1].id(), "system-audio");
-        let answer = |second: &str| {
+        let answer = |session: &str, first: &str, second: &str| {
             RTCSessionDescription::answer(format!(
-                "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\nm=audio {second}\r\n"
+                "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n{session}m=audio {first}\r\nm=audio {second}\r\n"
             ))
         };
-        let both = answer("9 UDP/TLS/RTP/SAVPF 111\r\na=recvonly")?;
-        assert_eq!(audio.negotiate(tracks.clone(), &both)?.len(), 2);
+        let default = "9 UDP/TLS/RTP/SAVPF 111";
+        let receive = "9 UDP/TLS/RTP/SAVPF 111\r\na=recvonly";
+        let disabled = "0 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv";
+        for both in [
+            answer("", default, default)?,
+            answer("a=recvonly\r\n", default, default)?,
+            answer("a=inactive\r\n", receive, receive)?,
+        ] {
+            assert_eq!(audio.negotiate(tracks.clone(), &both)?.len(), 2);
+        }
         assert!(matches!(
             audio.sources.as_slice(),
             [Source::Mic, Source::Monitor]
         ));
-        let one = answer("9 UDP/TLS/RTP/SAVPF 111\r\na=inactive")?;
+        let neither = answer("a=sendonly\r\n", default, disabled)?;
+        assert!(audio.negotiate(tracks.clone(), &neither).is_err());
+        let mut monitor = Audio::open(&Options {
+            system_audio: true,
+            ..Default::default()
+        })?;
+        assert!(
+            monitor
+                .negotiate(vec![tracks[0].clone()], &neither)
+                .is_err()
+        );
+        assert!(matches!(monitor.sources.as_slice(), [Source::Monitor]));
+        let second = answer("", disabled, receive)?;
+        let selected = audio.negotiate(tracks.clone(), &second)?;
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id(), "system-audio");
+        assert!(matches!(audio.sources.as_slice(), [Source::MicPriority]));
+        let one = answer("", receive, "9 UDP/TLS/RTP/SAVPF 111\r\na=inactive")?;
         let selected = audio.negotiate(tracks, &one)?;
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].id(), "audio");
         assert!(matches!(audio.sources.as_slice(), [Source::MicPriority]));
         pc.close().await?;
         Ok(())
+    }
+
+    async fn loopback_peers()
+    -> Result<(RTCPeerConnection, RTCPeerConnection, RTCRtpCodecCapability)> {
+        let mut settings = SettingEngine::default();
+        settings.set_include_loopback_candidate(true);
+        settings.set_ip_filter(Box::new(|ip| ip.is_loopback()));
+        let (api, opus, _) = rtc_api(settings)?;
+        let sender = api.new_peer_connection(Default::default()).await?;
+        let receiver = api.new_peer_connection(Default::default()).await?;
+        Ok((sender, receiver, opus))
+    }
+
+    async fn connect(
+        sender: &RTCPeerConnection,
+        receiver: &RTCPeerConnection,
+    ) -> Result<RTCSessionDescription> {
+        let offer = gather(sender, sender.create_offer(None).await?).await?;
+        receiver.set_remote_description(offer).await?;
+        let answer = gather(receiver, receiver.create_answer(None).await?).await?;
+        sender.set_remote_description(answer.clone()).await?;
+        while sender.connection_state()
+            != webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::Connected
+        {
+            time::sleep(PERIOD).await;
+        }
+        Ok(answer)
     }
 
     async fn round_trip(source: Source, output: PathBuf) -> Result<Vec<i16>> {
@@ -1058,25 +1240,16 @@ esac
             }),
             ..Default::default()
         })?;
-        let mut settings = SettingEngine::default();
-        settings.set_include_loopback_candidate(true);
-        settings.set_ip_filter(Box::new(|ip| ip.is_loopback()));
-        let (api, opus, _) = rtc_api(settings)?;
-        let sender = api.new_peer_connection(Default::default()).await?;
-        let receiver = api.new_peer_connection(Default::default()).await?;
+        let (sender, receiver, opus) = loopback_peers().await?;
         sound.receive(&receiver);
         let track = add_track(&sender, opus, "audio", RTCRtpTransceiverDirection::Sendrecv).await?;
-        let offer = gather(&sender, sender.create_offer(None).await?).await?;
-        receiver.set_remote_description(offer).await?;
-        let answer = gather(&receiver, receiver.create_answer(None).await?).await?;
-        sender.set_remote_description(answer).await?;
-        while sender.connection_state()
-            != webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState::Connected
-        {
-            time::sleep(PERIOD).await;
-        }
+        connect(&sender, &receiver).await?;
         let tx = tokio::spawn(source.transmit(track, Arc::default()));
         while sound.stats.rx_samples.load(Relaxed) < 16_000 {
+            if tx.is_finished() {
+                tx.await??;
+                anyhow::bail!("Audio sender ended before the test received enough packets");
+            }
             time::sleep(PERIOD).await;
         }
         tx.abort();
