@@ -121,7 +121,13 @@ Launch the bar with shortcut discovery, enable **Live input** and connect. Ask t
 nix run . -- --mode linux --bar --hyprland-bindings
 ```
 
-With live Linux input on Hyprland, this reads `hyprctl -j binds` on each connection. Freefall sends a bounded list of Super shortcuts and their descriptions to Skydive. Descriptions can reveal which apps you use. It leaves out command arguments, Lua callbacks, submaps, mouse bindings and shortcuts without descriptions. Set descriptions on your bindings to help the model choose the right one.
+With live Linux input on Hyprland, this reads `hyprctl -j binds` on each connection. Freefall sends up to 16 KiB of Super shortcuts and their descriptions to Skydive, preferring simpler combinations. Descriptions can reveal which apps you use. It leaves out command arguments, Lua callbacks, submaps, mouse bindings and shortcuts without descriptions. Set descriptions on your bindings to help the model choose the right one.
+
+To review the instructions locally, add `--print-context`. This command exits before authentication, screen streaming or keyboard input.
+
+```sh
+nix run . -- --mode linux --live-input --hyprland-bindings --print-context
+```
 
 `--context 'Keep answers brief.'` adds instructions to the session. Use `--prompt` for the first user request. To reuse settings, save JSON in `$XDG_CONFIG_HOME/freefall/session.json` (default `~/.config/freefall/session.json`) or pass `--session-config FILE`. An explicit `--context` overrides the file. Live input still requires the flag or the bar toggle.
 

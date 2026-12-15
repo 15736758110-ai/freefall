@@ -88,6 +88,9 @@ pub struct Options {
     /// Extra session instructions, separate from the initial user message.
     #[arg(long, value_name = "TEXT")]
     pub context: Option<String>,
+    /// Show the session instructions locally without signaling or sending input.
+    #[arg(long, conflicts_with_all = ["login", "probe", "demo"])]
+    pub print_context: bool,
     /// Share described Hyprland Super shortcuts with live Linux input.
     #[arg(long)]
     pub hyprland_bindings: bool,

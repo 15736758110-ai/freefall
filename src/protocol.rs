@@ -23,6 +23,16 @@ pub struct Screen {
 }
 
 impl Screen {
+    pub async fn prepare_session(self, opts: &Options) -> Value {
+        let bindings = crate::backend::bindings::discover(opts)
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("[BINDINGS] Could not read Hyprland shortcuts: {e:#}");
+                String::new()
+            });
+        self.session_with_bindings(opts, &bindings)
+    }
+
     pub fn session(self, opts: &Options) -> Value {
         self.session_with_bindings(opts, "")
     }
@@ -348,13 +358,7 @@ pub async fn signal(
 ) -> Result<(StatusCode, String)> {
     let creds = auth::resolve().await?;
     let http = creds.client()?;
-    let bindings = crate::backend::bindings::discover(opts)
-        .await
-        .unwrap_or_else(|e| {
-            eprintln!("[BINDINGS] Could not read Hyprland shortcuts: {e:#}");
-            String::new()
-        });
-    let session = screen.session_with_bindings(opts, &bindings);
+    let session = screen.prepare_session(opts).await;
     trace.record("start", &json!({"mode":opts.mode, "transport":opts.transport(), "prompt":opts.prompt(), "ink":screen.ink}));
     let reply = http
         .post("https://chatgpt.com/realtime/sd")

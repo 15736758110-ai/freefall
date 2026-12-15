@@ -7,7 +7,7 @@ use crate::{
     process::run,
 };
 
-const MAX_BYTES: usize = 6144;
+const MAX_BYTES: usize = 16 * 1024;
 
 pub(crate) async fn discover(opts: &Options) -> Result<String> {
     if !opts.hyprland_bindings
@@ -102,7 +102,7 @@ mod tests {
 
     #[test]
     fn long_keymaps_preserve_complete_lines_and_simple_shortcuts() {
-        let mut binds: Vec<_> = (0..200)
+        let mut binds: Vec<_> = (0..500)
             .map(|i| json!({"modmask":77,"key":"A","description":format!("Switch to window number {i}")}))
             .collect();
         binds.push(json!({"modmask":64,"key":"1","description":"Focus workspace 1"}));

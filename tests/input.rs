@@ -45,6 +45,7 @@ echo "${0##*/} $*" >> calls
 case "$*" in
     'exec-out screencap -p') exec "$CAT" screen.png ;;
     'monitors -j') echo '[{"focused":true,"name":"DP-1","width":3440,"height":1440}]' ;;
+    '-j binds') echo '[{"key":"T","modmask":72,"description":"Toggle scratchpad","arg":"private"}]' ;;
     'dispatch hl.dsp.cursor.move({x=50,y=80})') exit 1 ;;
     'ipc call island status')
         if test -e empty; then echo '{"launcherInputFocused":true,"launcherResultCount":0}'
@@ -129,6 +130,44 @@ fn android_capture_and_swipe() -> Result<()> {
         );
         Ok(())
     })
+}
+
+#[test]
+fn preview_reads_shortcuts_only_with_live_input_and_opt_in() -> Result<()> {
+    isolated(
+        "preview_reads_shortcuts_only_with_live_input_and_opt_in",
+        async {
+            let print_context = |args: &[&str]| -> Result<String> {
+                let output = Command::new(env!("CARGO_BIN_EXE_freefall"))
+                    .args([
+                        "--mode",
+                        "linux",
+                        "--no-overlay",
+                        "--print-context",
+                        "--trace",
+                        "trace",
+                    ])
+                    .args(args)
+                    .output()?;
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(!std::path::Path::new("trace").exists());
+                Ok(String::from_utf8(output.stdout)?)
+            };
+            for flags in [&["--live-input"][..], &["--hyprland-bindings"]] {
+                assert!(!print_context(flags)?.contains("Toggle scratchpad"));
+            }
+            assert!(!fs::read_to_string("calls")?.contains("binds"));
+            let preview = print_context(&["--live-input", "--hyprland-bindings"])?;
+            assert!(preview.contains("cmd+option+t = Toggle scratchpad"));
+            assert!(!preview.contains("private"));
+            assert!(fs::read_to_string("calls")?.ends_with("hyprctl -j binds\n"));
+            Ok(())
+        },
+    )
 }
 
 #[test]

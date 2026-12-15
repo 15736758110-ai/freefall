@@ -33,7 +33,12 @@ fn run(mut opts: Options) -> Result<()> {
         .worker_threads(3)
         .enable_all()
         .build()?;
-    if opts.bar {
+    if opts.print_context {
+        let backend = runtime.block_on(Backend::open(&opts))?;
+        let session = runtime.block_on(backend.screen.prepare_session(&opts));
+        println!("{}", session["context"].as_str().unwrap_or_default());
+        Ok(())
+    } else if opts.bar {
         freefall::bar::run(opts, runtime.handle().clone())
     } else {
         runtime.block_on(run_async(opts))
