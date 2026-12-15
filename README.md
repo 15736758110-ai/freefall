@@ -37,7 +37,7 @@ nix run . -- --mode linux --live-input --mic --interactive --timeout 300
 Only add `--live-input` when you want Skydive to take actions on that desktop. It can interact with other windows and signed-in apps. The same flag works with `--ui`. To draw inside a paint app with the annotation layer disabled, add `--no-overlay`.
 
 - **Linux** uses grim for capture and draws directly on a Wayland layer-shell surface. On Hyprland it targets the output focused at startup. Live control uses hyprctl, wtype, ydotool with a running ydotoold, and the DMS launcher or a fallback such as fuzzel. Sway uses a compositor-scoped Rust input helper. The Sway tests use one display.
-- **Sandbox** is the default mode. `nix run .` starts a real service session against a generated two-button task without sharing the desktop.
+- **Sandbox** is the default mode. `nix run .` starts a real service session against a generated two-button task without sharing the desktop. With `--ui`, `--mic` or `--interactive`, the sandbox starts without task instructions and waits for your request. Disconnecting resets its buttons, text and ink.
 - **Android** uses ADB for capture, taps, swipes, printable ASCII text and basic navigation keys. It has no overlay. Live tests on a fresh Android 16 emulator verified Settings search, scrolling and a drag gesture. Physical devices remain untested.
 
 For Android, run `adb devices` and set `ANDROID_SERIAL` to the intended authorized device before starting freefall. For example, on a disposable emulator named `emulator-5554`, run

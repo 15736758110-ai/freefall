@@ -152,7 +152,7 @@ impl Options {
             .or_else(|| (!self.ui).then_some(Duration::from_secs(35)))
     }
 
-    fn default_prompt(&self) -> bool {
+    pub(crate) fn demo(&self) -> bool {
         self.prompt.is_none()
             && self.mode == Mode::Sandbox
             && !self.ui
@@ -162,11 +162,11 @@ impl Options {
     }
 
     pub fn sandbox_task(&self) -> bool {
-        self.default_prompt() && self.steer_on_step2.is_empty()
+        self.demo() && self.steer_on_step2.is_empty()
     }
 
     pub fn prompt(&self) -> &str {
-        if self.default_prompt() {
+        if self.demo() {
             "Complete the on-screen task steps in order. Wait after ALL STEPS COMPLETE."
         } else {
             self.prompt.as_deref().unwrap_or_default()

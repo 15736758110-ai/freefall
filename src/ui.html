@@ -211,9 +211,11 @@ async function stats(s) {
   if (current !== s) return;
   const report = await s.pc.getStats();
   if (current !== s) return;
-  let rx = 0, energy = 0, tx = 0, frames = 0;
+  let rx = 0, energy = 0, tx = 0, frames = 0, micEnergy = 0;
   report.forEach(r => {
-    if (r.type === 'inbound-rtp' && r.kind === 'audio') {
+    if (r.type === 'media-source' && r.kind === 'audio') {
+      micEnergy += r.totalAudioEnergy || 0;
+    } else if (r.type === 'inbound-rtp' && r.kind === 'audio') {
       rx += r.packetsReceived || 0;
       energy += r.totalAudioEnergy || 0;
     } else if (r.type === 'outbound-rtp' && r.kind === 'audio') {
@@ -222,7 +224,9 @@ async function stats(s) {
       frames += r.framesSent || 0;
     }
   });
-  const summary = 'audio tx: ' + tx + ' | skydive rx: ' + rx + ' (e=' + energy.toFixed(3) +
+  s.micEnergy = micEnergy;
+  const input = s.mic ? ' (mic energy ' + micEnergy.toFixed(3) + ')' : '';
+  const summary = 'audio tx: ' + tx + input + ' | skydive rx: ' + rx + ' (e=' + energy.toFixed(3) +
     ') | vid tx: ' + frames + ' | last event: ' + Math.round((Date.now()-s.lastEvent)/1000) + 's';
   el('audioStats').textContent = summary;
   if (s.statsTick++ % 5 === 0) uiLog('[STATS] ' + summary);

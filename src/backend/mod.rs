@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::time::sleep;
 
 use crate::{
@@ -44,7 +44,7 @@ impl Backend {
     pub async fn open(opts: &Options) -> Result<Self> {
         let (mut screen, capture, renderer, input) = match opts.mode {
             Mode::Sandbox => {
-                let renderer = Renderer::sandbox()?;
+                let renderer = Renderer::sandbox(opts.demo() || !opts.steer_on_step2.is_empty())?;
                 (
                     sandbox::SCREEN,
                     Capture::Sandbox(renderer.clone()),
@@ -183,11 +183,11 @@ impl Backend {
         if let Input::Linux(linux) = &mut self.input {
             linux.reset().await;
         }
-        if let Some(renderer) = &self.renderer {
-            if let Err(e) = renderer.apply(&json!({"type":"annotations.clear"})).await {
-                eprintln!("[OVERLAY] Clear failed: {e:#}");
-            }
-            self.status("", Tone::Info).await;
+        self.step = 1;
+        if let Some(renderer) = &self.renderer
+            && let Err(e) = renderer.reset().await
+        {
+            eprintln!("[OVERLAY] Reset failed: {e:#}");
         }
     }
 }
@@ -196,6 +196,26 @@ impl Backend {
 mod tests {
     use super::*;
     use clap::Parser;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn manual_sandbox_starts_neutral_and_discards_previous_session_content() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--ui"]);
+        let mut desktop = Backend::open(&opts).await?;
+        let initial = desktop.capture.jpeg().await?;
+        desktop
+            .execute(&json!({"type":"computer.click","x":310,"y":360}))
+            .await?;
+        desktop
+            .execute(&json!({"type":"computer.text","text":"first connection"}))
+            .await?;
+        desktop.status("Old reply", Tone::Info).await;
+        assert!(desktop.capture.jpeg().await? != initial);
+        desktop.reset().await;
+        assert_eq!(desktop.step, 1);
+        assert!(desktop.capture.jpeg().await? == initial);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn disabled_input_accepts_ink_but_cannot_advance_the_fake_desktop() -> Result<()> {

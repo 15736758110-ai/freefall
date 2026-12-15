@@ -15,6 +15,7 @@ use crate::{ink::Tone, overlay, protocol::Screen, sandbox::Sandbox};
 pub(crate) enum Request {
     Apply(Value, oneshot::Sender<Result<u8>>),
     Status(String, Tone, oneshot::Sender<Result<()>>),
+    Reset(oneshot::Sender<Result<()>>),
     Frame(oneshot::Sender<Result<Vec<u8>>>),
 }
 
@@ -22,12 +23,12 @@ pub(crate) enum Request {
 pub struct Renderer(mpsc::Sender<Request>);
 
 impl Renderer {
-    pub fn sandbox() -> Result<Self> {
+    pub fn sandbox(demo: bool) -> Result<Self> {
         let (send, mut requests) = mpsc::channel(8);
         thread::Builder::new()
             .name("sandbox".into())
             .spawn(move || {
-                let mut sandbox = Sandbox::default();
+                let mut sandbox = Sandbox::new(demo);
                 while let Some(request) = requests.blocking_recv() {
                     match request {
                         Request::Apply(cmd, reply) => {
@@ -38,6 +39,10 @@ impl Renderer {
                         }
                         Request::Status(text, tone, reply) => {
                             sandbox.ink.set_status(text, tone);
+                            let _ = reply.send(Ok(()));
+                        }
+                        Request::Reset(reply) => {
+                            sandbox = Sandbox::new(demo);
                             let _ = reply.send(Ok(()));
                         }
                     }
@@ -97,5 +102,9 @@ impl Renderer {
 
     pub async fn frame(&self) -> Result<Vec<u8>> {
         self.request(Request::Frame).await
+    }
+
+    pub async fn reset(&self) -> Result<()> {
+        self.request(Request::Reset).await
     }
 }

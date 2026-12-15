@@ -17,12 +17,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 DRIVER = """
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
-async function until(ready, label) {
-  for (let attempt = 0; attempt < 250; attempt++) {
+async function until(ready, label, seconds = 10) {
+  const end = performance.now() + seconds * 1000;
+  while (performance.now() < end) {
     if (ready()) return;
     await wait(40);
   }
-  throw new Error('Timed out waiting for ' + label);
+  const detail = ['statusPill', 'audioStats', 'reply'].map(id => el(id).textContent).join(' | ');
+  throw new Error('Timed out waiting for ' + label + ' (' + detail + ')');
 }
 const check = (ok, msg) => { if (!ok) throw new Error(msg); };
 const greenAt = (x, y) => ctx.getImageData(x, y, 1, 1).data[1];
@@ -124,10 +126,11 @@ async function voice() {
   check(!s.mic.enabled, 'Mute failed');
   el('muteMicBtn').click();
   check(s.mic.enabled, 'Unmute failed');
-  await until(() => el('reply').textContent.toUpperCase().includes('OCEAN'), 'spoken instruction');
+  await until(() => el('reply').textContent.toUpperCase().includes('OCEAN'), 'spoken instruction', 18);
   await visibleInk();
   await stats(s);
   uiLog('[VOICE] ' + el('audioStats').textContent);
+  check(s.micEnergy > 0, 'No microphone signal measured');
   el('clearAudioBtn').click();
   await wait(500);
   await disconnect(s);
@@ -156,7 +159,8 @@ def synthetic_mic(tmp):
         samples = source.readframes(source.getnframes())
     with wave.open(str(path), "wb") as dest:
         dest.setparams(params)
-        dest.writeframes(bytes(4 * params.framerate) + samples + bytes(4 * params.framerate))
+        silence = bytes(4 * params.framerate * params.nchannels * params.sampwidth)
+        dest.writeframes(silence + samples + silence)
     return [
         "--use-fake-device-for-media-stream",
         "--use-fake-ui-for-media-stream",
@@ -242,6 +246,16 @@ def check_trace(trace, live, voice):
             print(message)
     if voice and any(e["event"].get("type") == "input.text.append" for e in events):
         raise RuntimeError("Unexpected text steering in voice test")
+    if live:
+        commands = [
+            update["command"]["type"]
+            for entry in events
+            if entry["event"].get("type") == "computer.commands"
+            for update in entry["event"]["updates"]
+            if update["op"] == "ready"
+        ]
+        if any(kind in ("computer.click", "computer.text", "computer.press") for kind in commands):
+            raise RuntimeError(f"Unrequested input during annotation task: {commands}")
     if live and not voice and sum(e["event"].get("type") == "input.accepted" for e in events) != 2:
         raise RuntimeError("Text steering not acknowledged")
     if not live and any(e["dir"] == "start" for e in events):

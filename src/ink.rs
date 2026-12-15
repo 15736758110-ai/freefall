@@ -207,6 +207,10 @@ impl Ink {
         }
     }
 
+    pub fn reset(&mut self) {
+        *self = Self::new(self.width as u32, self.height as u32);
+    }
+
     pub fn set_status(&mut self, text: String, tone: Tone) {
         self.status = (!text.trim().is_empty() && !text.contains('\0'))
             .then(|| (text.chars().take(500).collect(), tone));

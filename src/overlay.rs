@@ -264,6 +264,10 @@ impl Overlay {
                             self.ink.set_status(text,tone);
                             let _ = reply.send(self.redraw());
                         }
+                        Some(Request::Reset(reply)) => {
+                            self.ink.reset();
+                            let _ = reply.send(self.redraw());
+                        }
                         Some(Request::Frame(reply)) => {
                             let _ = reply.send(Err(anyhow!("Use grim for Wayland capture")));
                         }

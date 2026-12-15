@@ -18,6 +18,7 @@ pub const SCREEN: Screen = Screen {
 };
 
 pub struct Sandbox {
+    demo: bool,
     cursor: Cursor,
     typed: String,
     frame: u64,
@@ -25,9 +26,10 @@ pub struct Sandbox {
     pub ink: Ink,
 }
 
-impl Default for Sandbox {
-    fn default() -> Self {
+impl Sandbox {
+    pub fn new(demo: bool) -> Self {
         Self {
+            demo,
             cursor: Cursor { x: 640, y: 100 },
             typed: String::new(),
             frame: 0,
@@ -35,9 +37,7 @@ impl Default for Sandbox {
             ink: Ink::new(SCREEN.width, SCREEN.height),
         }
     }
-}
 
-impl Sandbox {
     pub fn execute(&mut self, command: &Value) -> Result<u8> {
         let kind = command["type"].as_str().context("Missing command type")?;
         match kind {
@@ -48,8 +48,8 @@ impl Sandbox {
                     let Cursor { x, y } = self.cursor;
                     println!("[SANDBOX] click at ({x}, {y})");
                     self.step = match (self.step, x, y) {
-                        (1, 160..=460, 290..=430) => 2,
-                        (2, 800..=1120, 410..=550) => 3,
+                        (step, 160..=460, 290..=430) if !self.demo || step == 1 => 2,
+                        (step, 800..=1120, 410..=550) if !self.demo || step == 2 => 3,
                         _ => self.step,
                     };
                 }
@@ -99,16 +99,27 @@ impl Sandbox {
         cr.rectangle(0.0, 0.0, 1280.0, 44.0);
         cr.set_source_rgb(0.059, 0.071, 0.098);
         cr.fill()?;
-        text(
-            18.0,
-            12.0,
-            16.0,
-            &format!(
+        let header = if self.demo {
+            format!(
                 "freefall Sandbox  |  Step {}/3  |  frame={}",
                 self.step, self.frame
-            ),
-        )?;
+            )
+        } else {
+            "freefall Sandbox".to_string()
+        };
+        text(18.0, 12.0, 16.0, &header)?;
         match self.step {
+            _ if !self.demo => {
+                button(160.0, 290.0, 300.0, 140.0, (0.14, 0.69, 0.37))?;
+                text(274.0, 348.0, 20.0, "Green")?;
+                button(800.0, 410.0, 320.0, 140.0, (0.18, 0.47, 0.9))?;
+                text(936.0, 468.0, 20.0, "Blue")?;
+                match self.step {
+                    2 => text(206.0, 450.0, 18.0, "Green selected")?,
+                    3 => text(884.0, 570.0, 18.0, "Blue selected")?,
+                    _ => {}
+                }
+            }
             1 => {
                 text(
                     140.0,
@@ -133,16 +144,16 @@ impl Sandbox {
             _ => {
                 button(280.0, 240.0, 720.0, 220.0, (0.12, 0.35, 0.22))?;
                 text(395.0, 317.0, 21.0, "ALL STEPS COMPLETE! YOU MAY STOP NOW.")?;
-                if !self.typed.is_empty() {
-                    let visible: String = self
-                        .typed
-                        .chars()
-                        .filter(|&c| c != '\0')
-                        .take(500)
-                        .collect();
-                    text(405.0, 380.0, 18.0, &format!("Typed: {visible}"))?;
-                }
             }
+        }
+        if !self.typed.is_empty() {
+            let visible: String = self
+                .typed
+                .chars()
+                .filter(|&c| c != '\0')
+                .take(500)
+                .collect();
+            text(110.0, 620.0, 18.0, &format!("Typed: {visible}"))?;
         }
         self.ink.paint(&cr, width, height)?;
         cr.translate(self.cursor.x as f64, self.cursor.y as f64);
@@ -181,7 +192,7 @@ mod tests {
 
     #[test]
     fn only_clicks_inside_the_current_button_advance() -> Result<()> {
-        let mut sandbox = Sandbox::default();
+        let mut sandbox = Sandbox::new(true);
         assert_eq!(
             sandbox.execute(&json!({"type":"computer.click","x":960,"y":480}))?,
             1
@@ -205,7 +216,7 @@ mod tests {
 
     #[test]
     fn label_renders_in_jpeg_without_typing() -> Result<()> {
-        let mut sandbox = Sandbox::default();
+        let mut sandbox = Sandbox::new(false);
         sandbox.execute(&json!({"type":"computer.ink","tool":"text1","text":"Hello World","color":"cyan","points":["160,250"],"size":28}))?;
         assert!(sandbox.typed.is_empty());
         let mut frame = image::load_from_memory(&sandbox.frame()?)?;
