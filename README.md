@@ -70,6 +70,7 @@ freefall.exe --mode windows --bar
 
 - **Test overlay** works offline before connecting.
 - **Connect** starts a live session; the button turns into **Cancel** while connecting and **Stop** once connected.
+- **Wake** toggles offline hands-free voice triggering on or off (off by default): say **“hey freefall”** to start a voice session and **“stop freefall”** to immediately stop it locally, release held input, and clear the overlay.
 - Pressing `Esc` twice while the bar is focused immediately stops the session, releases any held input, and clears the overlay.
 - Uses a light theme by default; pass `--bar-theme dark` for dark mode.
 
@@ -198,9 +199,36 @@ Pass `--context 'Keep answers brief.'` for extra instructions, `--prompt '...'` 
 ```json
 {
   "hyprland_bindings": true,
+  "wake_word": false,
   "context": "Use my terminal binding for a new terminal. Ask before closing windows."
 }
 ```
+
+### Hands-free wake word (`--wake-word` and **Wake** toggle)
+
+Freefall includes an optional pure-Rust offline keyword spotter (streaming Zipformer KWS via `tract-onnx`, no external C++ runtime) so you can start and stop live voice sessions completely hands-free:
+
+- **Default state:** Off by default. Enable live from the **Wake** toggle on `--bar`, from the CLI with `--wake-word`, or make it the default in `$XDG_CONFIG_HOME/freefall/session.json` (or `%APPDATA%\freefall\session.json` on Windows):
+  ```json
+  {
+    "wake_word": true
+  }
+  ```
+  Or customize the phrases, threshold, chimes, or offline model path:
+  ```json
+  {
+    "wake_word": {
+      "enabled": true,
+      "start_phrases": ["hey freefall"],
+      "stop_phrases": ["stop freefall"],
+      "threshold": 0.25,
+      "chimes": true
+    }
+  }
+  ```
+- **Standby vs. live:** In standby, microphone audio is processed strictly locally (no video capture or network session). Saying **“hey freefall”** plays a wake chime and connects a live `--mic` session (followed by a ready chime on `session.created`). Saying **“stop freefall”** at any time immediately stops the session locally (same emergency teardown as `Esc Esc`), plays a stop chime, and returns to standby. You can also ask Skydive to hang up (`computer.hangup`).
+- **Headless standby mode:** Run `freefall --mode linux --wake-word` (or `--no-wake-word` to override `session.json`). Override phrases on the CLI with `--wake-phrase`, `--stop-phrase`, `--wake-threshold`, `--no-wake-chimes`, or `--wake-model-dir`.
+- **Offline model cache:** The first time wake-word mode is enabled, freefall downloads and SHA-256 verifies the ~17 MB `sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01` model into `$XDG_DATA_HOME/freefall/models/` (`%LOCALAPPDATA%\freefall\models\` on Windows). Pass `--wake-model-dir` or `FREEFALL_WAKE_MODEL_DIR` for pre-staged offline installs.
 
 Inspect the exact generated instructions locally without authenticating or streaming:
 

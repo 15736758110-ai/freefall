@@ -21,6 +21,9 @@ async fn run_async(opts: Options) -> Result<()> {
     if opts.demo {
         return freefall::demo::run(&opts).await;
     }
+    if opts.wake_word_enabled() {
+        return freefall::wake::run_headless(opts).await;
+    }
     let trace = Trace::open(opts.trace.as_deref())?;
     let backend = Backend::open(&opts).await?;
     match opts.transport() {

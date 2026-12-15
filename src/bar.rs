@@ -24,10 +24,11 @@ use crate::{
     protocol::{Screen, Trace},
     renderer::Renderer,
     session::{ConnectionState, ControlCommand, SessionEvent},
+    wake::{Chime, WakeEvent, WakeHandle, WakeKind, WakePhase, play_chime},
 };
 
 pub const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(800);
-const BAR_WIDTH: f32 = 560.0;
+const BAR_WIDTH: f32 = 624.0;
 const BAR_HEIGHT_INITIAL: f32 = 163.0;
 const LOG_HEIGHT: f32 = 132.0;
 
@@ -106,11 +107,23 @@ pub enum BarAction {
     SendText(String),
     Disconnect,
     EmergencyStop,
+    SetWakeWord(bool),
+    UpdatePrefs {
+        overlay: bool,
+        hyprland_bindings: bool,
+    },
     TestOverlay {
         overlay: bool,
     },
     ClearOverlay,
     Shutdown,
+}
+
+#[derive(Clone, Debug)]
+enum BarEvent {
+    Session(SessionEvent),
+    WakeStatus { listening: bool, text: String },
+    WakeError(String),
 }
 
 /// Pure, UI-independent state machine for the floating control bar.
@@ -120,6 +133,8 @@ pub struct BarState {
     pub connection: ConnectionState,
     pub prompt_draft: String,
     pub mic: bool,
+    pub wake_word: bool,
+    pub wake_ready: bool,
     pub overlay: bool,
     pub hyprland_bindings: bool,
     pub status_line: String,
@@ -132,22 +147,50 @@ pub struct BarState {
 impl BarState {
     pub fn new(opts: Options) -> Self {
         let mic = opts.mic;
+        let wake_word = opts.wake_word_enabled();
         let overlay = !opts.no_overlay && opts.mode != Mode::Android;
         let hyprland_bindings = opts.share_hyprland_bindings();
         let prompt_draft = opts.prompt().to_owned();
+        let status_line = if wake_word {
+            "Starting wake-word listener…".into()
+        } else {
+            String::new()
+        };
         Self {
             base_opts: opts,
             connection: ConnectionState::Disconnected,
             prompt_draft,
             mic,
+            wake_word,
+            wake_ready: false,
             overlay,
             hyprland_bindings,
-            status_line: String::new(),
+            status_line,
             status_tone: Tone::Info,
             log_open: false,
             logs: VecDeque::new(),
             double_escape: DoubleEscape::new(),
         }
+    }
+
+    pub fn wake_standby_status(&self) -> String {
+        let cfg = self.base_opts.wake_config();
+        format!("Listening locally for “{}”", cfg.primary_start_phrase())
+    }
+
+    pub fn toggle_wake_word(&mut self, enabled: bool) -> BarAction {
+        self.wake_word = enabled;
+        self.wake_ready = false;
+        if enabled {
+            if !self.is_active() {
+                self.status_line = "Starting wake-word listener…".into();
+                self.status_tone = Tone::Info;
+            }
+        } else if !self.is_active() {
+            self.status_line = "Wake-word listening off".into();
+            self.status_tone = Tone::Info;
+        }
+        BarAction::SetWakeWord(enabled)
     }
 
     pub fn is_active(&self) -> bool {
@@ -268,7 +311,11 @@ impl BarState {
                         if self.status_line == "Connecting to Skydive…"
                             || self.status_line == "Connected to Skydive"
                         {
-                            self.status_line = "Disconnected".into();
+                            self.status_line = if self.wake_word && self.wake_ready {
+                                self.wake_standby_status()
+                            } else {
+                                "Disconnected".into()
+                            };
                             self.status_tone = Tone::Info;
                         }
                     }
@@ -315,6 +362,28 @@ impl BarState {
             }
         }
     }
+
+    fn apply_bar_event(&mut self, event: BarEvent) {
+        match event {
+            BarEvent::Session(ev) => self.apply_event(ev),
+            BarEvent::WakeStatus { listening, text } => {
+                self.wake_ready = listening;
+                if !self.is_active() {
+                    self.status_line = text.clone();
+                    self.status_tone = Tone::Info;
+                }
+                self.push_log(LogKind::Status, text);
+            }
+            BarEvent::WakeError(err) => {
+                self.wake_word = false;
+                self.wake_ready = false;
+                let msg = format!("Wake-word error: {err}");
+                self.status_line = msg.clone();
+                self.status_tone = Tone::Error;
+                self.push_log(LogKind::Error, msg);
+            }
+        }
+    }
 }
 
 struct ActiveSession {
@@ -345,14 +414,22 @@ async fn drop_preview(preview: &mut Option<PreviewOverlay>) {
 }
 
 fn emit(
-    tx: &mpsc::UnboundedSender<SessionEvent>,
+    tx: &mpsc::UnboundedSender<BarEvent>,
     repaint: &Arc<Mutex<Option<egui::Context>>>,
-    event: SessionEvent,
+    event: BarEvent,
 ) {
     let _ = tx.send(event);
     if let Some(ctx) = repaint.lock().unwrap().as_ref() {
         ctx.request_repaint();
     }
+}
+
+fn emit_session(
+    tx: &mpsc::UnboundedSender<BarEvent>,
+    repaint: &Arc<Mutex<Option<egui::Context>>>,
+    event: SessionEvent,
+) {
+    emit(tx, repaint, BarEvent::Session(event));
 }
 
 async fn stop_active(active: &mut Option<ActiveSession>) {
@@ -363,228 +440,449 @@ async fn stop_active(active: &mut Option<ActiveSession>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn start_session(
+    base_opts: &Options,
+    trace: &Trace,
+    prompt: Option<String>,
+    mic: bool,
+    overlay: bool,
+    hyprland_bindings: bool,
+    events: &mpsc::UnboundedSender<BarEvent>,
+    repaint: &Arc<Mutex<Option<egui::Context>>>,
+    state_notify: &mpsc::UnboundedSender<ConnectionState>,
+) -> Option<ActiveSession> {
+    let mut session_opts = base_opts.clone();
+    session_opts.mic = mic;
+    session_opts.no_overlay = !overlay;
+    session_opts.set_share_hyprland_bindings(hyprland_bindings);
+    session_opts.set_prompt(prompt);
+
+    #[cfg(not(windows))]
+    if session_opts.mic && crate::options::executable("pacat").is_none() {
+        emit_session(
+            events,
+            repaint,
+            SessionEvent::Log("Microphone error: install pacat for microphone access".into()),
+        );
+        emit_session(
+            events,
+            repaint,
+            SessionEvent::State(ConnectionState::Disconnected),
+        );
+        let _ = state_notify.send(ConnectionState::Disconnected);
+        return None;
+    }
+
+    let (ctrl_tx, ctrl_rx) = mpsc::channel(32);
+    let cancel = CancellationToken::new();
+    let cancel_child = cancel.clone();
+    let trace_clone = trace.clone();
+    let events_clone = events.clone();
+    let repaint_clone = repaint.clone();
+    let state_notify_open = state_notify.clone();
+
+    // Forward SessionEvents while waking the egui viewport immediately.
+    let (inner_tx, mut inner_rx) = mpsc::unbounded_channel();
+    let forward_events = events.clone();
+    let forward_repaint = repaint.clone();
+    let state_notify_fwd = state_notify.clone();
+    tokio::spawn(async move {
+        while let Some(ev) = inner_rx.recv().await {
+            if let SessionEvent::State(state) = ev {
+                let _ = state_notify_fwd.send(state);
+            }
+            emit_session(&forward_events, &forward_repaint, ev);
+        }
+    });
+
+    let task = tokio::spawn(async move {
+        emit_session(
+            &events_clone,
+            &repaint_clone,
+            SessionEvent::State(ConnectionState::Connecting),
+        );
+        let opened = tokio::select! {
+            biased;
+            _ = cancel_child.cancelled() => return,
+            opened = Backend::open(&session_opts) => opened,
+        };
+        let backend = match opened {
+            Ok(backend) => backend,
+            Err(e) => {
+                emit_session(
+                    &events_clone,
+                    &repaint_clone,
+                    SessionEvent::Log(format!("Backend error: {e:#}")),
+                );
+                emit_session(
+                    &events_clone,
+                    &repaint_clone,
+                    SessionEvent::State(ConnectionState::Disconnected),
+                );
+                let _ = state_notify_open.send(ConnectionState::Disconnected);
+                return;
+            }
+        };
+        if let Err(e) = crate::native::run_controlled(
+            &session_opts,
+            backend,
+            trace_clone,
+            ctrl_rx,
+            inner_tx,
+            cancel_child,
+        )
+        .await
+        {
+            eprintln!("[BAR] Session ended with error: {e:#}");
+        }
+    });
+
+    Some(ActiveSession {
+        control: ctrl_tx,
+        cancel,
+        task,
+    })
+}
+
 fn spawn_driver(
     runtime: &Handle,
     base_opts: Options,
     trace: Trace,
     mut actions: mpsc::UnboundedReceiver<BarAction>,
-    events: mpsc::UnboundedSender<SessionEvent>,
+    events: mpsc::UnboundedSender<BarEvent>,
     repaint: Arc<Mutex<Option<egui::Context>>>,
 ) -> tokio::task::JoinHandle<()> {
     runtime.spawn(async move {
         let mut active: Option<ActiveSession> = None;
         let mut preview: Option<PreviewOverlay> = None;
+        let wake_cfg = base_opts.wake_config();
+        let mut wake: Option<WakeHandle> = None;
+        let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<WakeEvent>();
+        let (state_tx, mut state_rx) = mpsc::unbounded_channel::<ConnectionState>();
+        let mut pref_overlay = !base_opts.no_overlay && base_opts.mode != Mode::Android;
+        let mut pref_hyprland_bindings = base_opts.share_hyprland_bindings();
 
-        while let Some(action) = actions.recv().await {
+        if base_opts.wake_word_enabled() {
+            wake = Some(WakeHandle::start(
+                wake_cfg.clone(),
+                WakePhase::Standby,
+                wake_tx.clone(),
+            ));
+        }
+
+        loop {
             if active.as_ref().is_some_and(|s| s.task.is_finished()) {
                 active = None;
+                if let Some(w) = &wake {
+                    w.set_phase(WakePhase::Standby);
+                }
             }
-            match action {
-                BarAction::Connect {
-                    prompt,
-                    mic,
-                    overlay,
-                    hyprland_bindings,
-                } => {
-                    stop_active(&mut active).await;
-                    drop_preview(&mut preview).await;
 
-                    let mut session_opts = base_opts.clone();
-                    session_opts.mic = mic;
-                    session_opts.no_overlay = !overlay;
-                    session_opts.set_share_hyprland_bindings(hyprland_bindings);
-                    session_opts.set_prompt(prompt);
-
-                    #[cfg(not(windows))]
-                    if session_opts.mic && crate::options::executable("pacat").is_none() {
-                        emit(
-                            &events,
-                            &repaint,
-                            SessionEvent::Log(
-                                "Microphone error: install pacat for microphone access".into(),
-                            ),
-                        );
-                        emit(
-                            &events,
-                            &repaint,
-                            SessionEvent::State(ConnectionState::Disconnected),
-                        );
-                        continue;
-                    }
-
-                    let (ctrl_tx, ctrl_rx) = mpsc::channel(32);
-                    let cancel = CancellationToken::new();
-                    let cancel_child = cancel.clone();
-                    let trace_clone = trace.clone();
-                    let events_clone = events.clone();
-                    let repaint_clone = repaint.clone();
-
-                    // Forward SessionEvents while waking the egui viewport immediately.
-                    let (inner_tx, mut inner_rx) = mpsc::unbounded_channel();
-                    let forward_events = events.clone();
-                    let forward_repaint = repaint.clone();
-                    tokio::spawn(async move {
-                        while let Some(ev) = inner_rx.recv().await {
-                            emit(&forward_events, &forward_repaint, ev);
-                        }
-                    });
-
-                    let task = tokio::spawn(async move {
-                        emit(
-                            &events_clone,
-                            &repaint_clone,
-                            SessionEvent::State(ConnectionState::Connecting),
-                        );
-                        let opened = tokio::select! {
-                            biased;
-                            _ = cancel_child.cancelled() => return,
-                            opened = Backend::open(&session_opts) => opened,
-                        };
-                        let backend = match opened {
-                            Ok(backend) => backend,
-                            Err(e) => {
-                                emit(
-                                    &events_clone,
-                                    &repaint_clone,
-                                    SessionEvent::Log(format!("Backend error: {e:#}")),
-                                );
-                                emit(
-                                    &events_clone,
-                                    &repaint_clone,
-                                    SessionEvent::State(ConnectionState::Disconnected),
-                                );
-                                return;
+            tokio::select! {
+                state = state_rx.recv() => {
+                    if let Some(state) = state {
+                        match state {
+                            ConnectionState::Connected => {
+                                if let Some(w) = &wake {
+                                    w.set_phase(WakePhase::Active);
+                                    if wake_cfg.chimes {
+                                        play_chime(Chime::Ready);
+                                    }
+                                }
                             }
-                        };
-                        if let Err(e) = crate::native::run_controlled(
-                            &session_opts,
-                            backend,
-                            trace_clone,
-                            ctrl_rx,
-                            inner_tx,
-                            cancel_child,
-                        )
-                        .await
-                        {
-                            eprintln!("[BAR] Session ended with error: {e:#}");
-                        }
-                    });
-
-                    active = Some(ActiveSession {
-                        control: ctrl_tx,
-                        cancel,
-                        task,
-                    });
-                }
-                BarAction::SendText(text) => {
-                    if let Some(session) = &active
-                        && session
-                            .control
-                            .send(ControlCommand::SubmitText(text))
-                            .await
-                            .is_err()
-                    {
-                        emit(
-                            &events,
-                            &repaint,
-                            SessionEvent::Log("Session is no longer accepting input".into()),
-                        );
-                    }
-                }
-                BarAction::Disconnect | BarAction::EmergencyStop => {
-                    stop_active(&mut active).await;
-                    drop_preview(&mut preview).await;
-                    emit(
-                        &events,
-                        &repaint,
-                        SessionEvent::State(ConnectionState::Disconnected),
-                    );
-                }
-                BarAction::TestOverlay { overlay } => {
-                    if !overlay {
-                        emit(
-                            &events,
-                            &repaint,
-                            SessionEvent::Log("Enable Overlay toggle to test ink".into()),
-                        );
-                        continue;
-                    }
-                    if let Some(session) = &active {
-                        let _ = session.control.send(ControlCommand::TestOverlay).await;
-                        emit(
-                            &events,
-                            &repaint,
-                            SessionEvent::Log("Drew test overlay on active session".into()),
-                        );
-                        continue;
-                    }
-                    if preview.is_none() {
-                        match demo::open_preview_renderer(&base_opts).await {
-                            Ok((renderer, screen, is_desktop_overlay)) => {
-                                let label = if is_desktop_overlay {
-                                    "Desktop overlay ready"
-                                } else {
-                                    "Sandbox overlay ready (no desktop overlay available)"
-                                };
-                                emit(&events, &repaint, SessionEvent::Log(label.into()));
-                                preview = Some(PreviewOverlay { renderer, screen });
+                            ConnectionState::Disconnected => {
+                                if let Some(session) = active.take() {
+                                    let _ =
+                                        tokio::time::timeout(Duration::from_secs(2), session.task)
+                                            .await;
+                                }
+                                if let Some(w) = &wake {
+                                    w.set_phase(WakePhase::Standby);
+                                }
                             }
-                            Err(e) => {
-                                emit(
+                            ConnectionState::Connecting => {
+                                if let Some(w) = &wake {
+                                    w.set_phase(WakePhase::Active);
+                                }
+                            }
+                            ConnectionState::Demo => {}
+                        }
+                    }
+                }
+                wake_ev = wake_rx.recv() => {
+                    let Some(wake_ev) = wake_ev else {
+                        continue;
+                    };
+                    if wake.is_none() {
+                        continue;
+                    }
+                    match wake_ev {
+                        WakeEvent::Status(text) => {
+                            emit(&events, &repaint, BarEvent::WakeStatus { listening: false, text });
+                        }
+                        WakeEvent::Listening => {
+                            let text = format!(
+                                "Listening locally for “{}”",
+                                wake_cfg.primary_start_phrase()
+                            );
+                            emit(&events, &repaint, BarEvent::WakeStatus { listening: true, text });
+                        }
+                        WakeEvent::Error(err) => {
+                            if let Some(w) = wake.take() {
+                                w.stop().await;
+                            }
+                            emit(&events, &repaint, BarEvent::WakeError(err));
+                        }
+                        WakeEvent::Triggered(det) => match det.kind {
+                            WakeKind::Start if active.is_none() => {
+                                drop_preview(&mut preview).await;
+                                if wake_cfg.chimes {
+                                    play_chime(Chime::Wake);
+                                }
+                                if let Some(w) = &wake {
+                                    w.set_phase(WakePhase::Active);
+                                }
+                                emit_session(
                                     &events,
                                     &repaint,
-                                    SessionEvent::Log(format!("Overlay error: {e:#}")),
+                                    SessionEvent::Status {
+                                        text: format!("Heard “{}” — connecting…", det.phrase),
+                                        tone: Tone::Info,
+                                    },
+                                );
+                                active = start_session(
+                                    &base_opts,
+                                    &trace,
+                                    None,
+                                    true,
+                                    pref_overlay,
+                                    pref_hyprland_bindings,
+                                    &events,
+                                    &repaint,
+                                    &state_tx,
+                                );
+                                if active.is_none()
+                                    && let Some(w) = &wake
+                                {
+                                    w.set_phase(WakePhase::Standby);
+                                }
+                            }
+                            WakeKind::Stop if active.is_some() => {
+                                if wake_cfg.chimes {
+                                    play_chime(Chime::Stop);
+                                }
+                                stop_active(&mut active).await;
+                                drop_preview(&mut preview).await;
+                                if let Some(w) = &wake {
+                                    w.set_phase(WakePhase::Standby);
+                                }
+                                emit_session(
+                                    &events,
+                                    &repaint,
+                                    SessionEvent::State(ConnectionState::Disconnected),
+                                );
+                                emit_session(
+                                    &events,
+                                    &repaint,
+                                    SessionEvent::Status {
+                                        text: format!(
+                                            "Heard “{}” — session stopped, input released, overlay cleared",
+                                            det.phrase
+                                        ),
+                                        tone: Tone::Warning,
+                                    },
+                                );
+                            }
+                            _ => {}
+                        },
+                    }
+                }
+                action = actions.recv() => {
+                    let Some(action) = action else {
+                        break;
+                    };
+                    match action {
+                        BarAction::Connect {
+                            prompt,
+                            mic,
+                            overlay,
+                            hyprland_bindings,
+                        } => {
+                            pref_overlay = overlay;
+                            pref_hyprland_bindings = hyprland_bindings;
+                            stop_active(&mut active).await;
+                            drop_preview(&mut preview).await;
+                            if let Some(w) = &wake {
+                                w.set_phase(WakePhase::Active);
+                            }
+                            active = start_session(
+                                &base_opts,
+                                &trace,
+                                prompt,
+                                mic,
+                                overlay,
+                                hyprland_bindings,
+                                &events,
+                                &repaint,
+                                &state_tx,
+                            );
+                            if active.is_none()
+                                && let Some(w) = &wake
+                            {
+                                w.set_phase(WakePhase::Standby);
+                            }
+                        }
+                        BarAction::SendText(text) => {
+                            if let Some(session) = &active
+                                && session
+                                    .control
+                                    .send(ControlCommand::SubmitText(text))
+                                    .await
+                                    .is_err()
+                            {
+                                emit_session(
+                                    &events,
+                                    &repaint,
+                                    SessionEvent::Log("Session is no longer accepting input".into()),
+                                );
+                            }
+                        }
+                        BarAction::Disconnect | BarAction::EmergencyStop => {
+                            stop_active(&mut active).await;
+                            drop_preview(&mut preview).await;
+                            if let Some(w) = &wake {
+                                w.set_phase(WakePhase::Standby);
+                            }
+                            emit_session(
+                                &events,
+                                &repaint,
+                                SessionEvent::State(ConnectionState::Disconnected),
+                            );
+                        }
+                        BarAction::SetWakeWord(enabled) => {
+                            if enabled {
+                                if wake.is_none() {
+                                    let phase = if active.is_some() {
+                                        WakePhase::Active
+                                    } else {
+                                        WakePhase::Standby
+                                    };
+                                    wake = Some(WakeHandle::start(
+                                        wake_cfg.clone(),
+                                        phase,
+                                        wake_tx.clone(),
+                                    ));
+                                }
+                            } else if let Some(w) = wake.take() {
+                                w.stop().await;
+                                emit_session(
+                                    &events,
+                                    &repaint,
+                                    SessionEvent::Log("Wake-word listener stopped".into()),
+                                );
+                            }
+                        }
+                        BarAction::UpdatePrefs {
+                            overlay,
+                            hyprland_bindings,
+                        } => {
+                            pref_overlay = overlay;
+                            pref_hyprland_bindings = hyprland_bindings;
+                        }
+                        BarAction::TestOverlay { overlay } => {
+                            if !overlay {
+                                emit_session(
+                                    &events,
+                                    &repaint,
+                                    SessionEvent::Log("Enable Overlay toggle to test ink".into()),
                                 );
                                 continue;
                             }
-                        }
-                    }
-                    if let Some(p) = preview.as_ref() {
-                        let _ = p
-                            .renderer
-                            .status("freefall Overlay Test — click right through", Tone::Info)
-                            .await;
-                        let mut ok = true;
-                        for cmd in demo::sample_overlay_commands(p.screen) {
-                            if let Err(e) = p.renderer.apply(&cmd).await {
-                                emit(
+                            if let Some(session) = &active {
+                                let _ = session.control.send(ControlCommand::TestOverlay).await;
+                                emit_session(
                                     &events,
                                     &repaint,
-                                    SessionEvent::Log(format!("Test overlay error: {e:#}")),
+                                    SessionEvent::Log("Drew test overlay on active session".into()),
                                 );
-                                ok = false;
-                                break;
+                                continue;
+                            }
+                            if preview.is_none() {
+                                match demo::open_preview_renderer(&base_opts).await {
+                                    Ok((renderer, screen, is_desktop_overlay)) => {
+                                        let label = if is_desktop_overlay {
+                                            "Desktop overlay ready"
+                                        } else {
+                                            "Sandbox overlay ready (no desktop overlay available)"
+                                        };
+                                        emit_session(&events, &repaint, SessionEvent::Log(label.into()));
+                                        preview = Some(PreviewOverlay { renderer, screen });
+                                    }
+                                    Err(e) => {
+                                        emit_session(
+                                            &events,
+                                            &repaint,
+                                            SessionEvent::Log(format!("Overlay error: {e:#}")),
+                                        );
+                                        continue;
+                                    }
+                                }
+                            }
+                            if let Some(p) = preview.as_ref() {
+                                let _ = p
+                                    .renderer
+                                    .status("freefall Overlay Test — click right through", Tone::Info)
+                                    .await;
+                                let mut ok = true;
+                                for cmd in demo::sample_overlay_commands(p.screen) {
+                                    if let Err(e) = p.renderer.apply(&cmd).await {
+                                        emit_session(
+                                            &events,
+                                            &repaint,
+                                            SessionEvent::Log(format!("Test overlay error: {e:#}")),
+                                        );
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if ok {
+                                    emit_session(
+                                        &events,
+                                        &repaint,
+                                        SessionEvent::State(ConnectionState::Demo),
+                                    );
+                                    emit_session(
+                                        &events,
+                                        &repaint,
+                                        SessionEvent::Log(
+                                            "Rendered sample click-through ink overlay".into(),
+                                        ),
+                                    );
+                                }
                             }
                         }
-                        if ok {
-                            emit(
-                                &events,
-                                &repaint,
-                                SessionEvent::State(ConnectionState::Demo),
-                            );
-                            emit(
-                                &events,
-                                &repaint,
-                                SessionEvent::Log(
-                                    "Rendered sample click-through ink overlay".into(),
-                                ),
-                            );
+                        BarAction::ClearOverlay => {
+                            if let Some(session) = &active {
+                                let _ = session.control.send(ControlCommand::ClearOverlay).await;
+                            }
+                            clear_preview(&mut preview).await;
+                            emit_session(&events, &repaint, SessionEvent::Cleared);
+                        }
+                        BarAction::Shutdown => {
+                            if let Some(w) = wake.take() {
+                                w.stop().await;
+                            }
+                            stop_active(&mut active).await;
+                            drop_preview(&mut preview).await;
+                            break;
                         }
                     }
                 }
-                BarAction::ClearOverlay => {
-                    if let Some(session) = &active {
-                        let _ = session.control.send(ControlCommand::ClearOverlay).await;
-                    }
-                    clear_preview(&mut preview).await;
-                    emit(&events, &repaint, SessionEvent::Cleared);
-                }
-                BarAction::Shutdown => {
-                    stop_active(&mut active).await;
-                    drop_preview(&mut preview).await;
-                    break;
-                }
             }
+        }
+        if let Some(w) = wake.take() {
+            w.stop().await;
         }
         stop_active(&mut active).await;
         drop_preview(&mut preview).await;
@@ -596,7 +894,7 @@ struct BarApp {
     palette: Palette,
     wordmark: egui::TextureHandle,
     actions: mpsc::UnboundedSender<BarAction>,
-    events: mpsc::UnboundedReceiver<SessionEvent>,
+    events: mpsc::UnboundedReceiver<BarEvent>,
     repaint: Arc<Mutex<Option<egui::Context>>>,
     requested_height: f32,
 }
@@ -606,7 +904,7 @@ impl BarApp {
         opts: Options,
         wordmark: egui::TextureHandle,
         actions: mpsc::UnboundedSender<BarAction>,
-        events: mpsc::UnboundedReceiver<SessionEvent>,
+        events: mpsc::UnboundedReceiver<BarEvent>,
         repaint: Arc<Mutex<Option<egui::Context>>>,
     ) -> Self {
         Self {
@@ -626,7 +924,7 @@ impl BarApp {
 
     fn drain_events(&mut self) {
         while let Ok(event) = self.events.try_recv() {
-            self.state.apply_event(event);
+            self.state.apply_bar_event(event);
         }
     }
 
@@ -1197,15 +1495,36 @@ impl eframe::App for BarApp {
                 });
 
                 let session_running = self.state.is_active();
+                let wake_cfg = self.state.base_opts.wake_config();
+                let wake_hint = format!(
+                    "Listen locally for “{}” to start and “{}” to stop (default configurable in session.json)",
+                    wake_cfg.primary_start_phrase(),
+                    wake_cfg.primary_stop_phrase()
+                );
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
                     toggle_chip(ui, &p, &mut self.state.mic, "Mic", !session_running, false)
                         .on_hover_text("Stream microphone (applies on next Connect)");
 
+                    let mut wake_selected = self.state.wake_word;
+                    let wake_btn = toggle_chip(
+                        ui,
+                        &p,
+                        &mut wake_selected,
+                        "Wake",
+                        true,
+                        self.state.wake_word && !self.state.wake_ready,
+                    )
+                    .on_hover_text(&wake_hint);
+                    if wake_btn.clicked() {
+                        let action = self.state.toggle_wake_word(wake_selected);
+                        self.dispatch(action);
+                    }
+
                     let overlay_supported = self.state.base_opts.mode != Mode::Android;
                     let actions = self.state.base_opts.has_local_actions() && self.state.overlay;
-                    toggle_chip(
+                    let overlay_btn = toggle_chip(
                         ui,
                         &p,
                         &mut self.state.overlay,
@@ -1218,12 +1537,18 @@ impl eframe::App for BarApp {
                     } else {
                         "Click-through desktop ink overlay"
                     });
+                    if overlay_btn.clicked() {
+                        self.dispatch(BarAction::UpdatePrefs {
+                            overlay: self.state.overlay,
+                            hyprland_bindings: self.state.hyprland_bindings,
+                        });
+                    }
 
                     if self.state.base_opts.mode == Mode::Linux
                         && crate::backend::capture::current_compositor()
                             == crate::backend::capture::Compositor::Hyprland
                     {
-                        toggle_chip(
+                        let shortcuts_btn = toggle_chip(
                             ui,
                             &p,
                             &mut self.state.hyprland_bindings,
@@ -1234,6 +1559,12 @@ impl eframe::App for BarApp {
                         .on_hover_text(
                             "Share described Hyprland Super shortcuts in session context (applies on next Connect)",
                         );
+                        if shortcuts_btn.clicked() {
+                            self.dispatch(BarAction::UpdatePrefs {
+                                overlay: self.state.overlay,
+                                hyprland_bindings: self.state.hyprland_bindings,
+                            });
+                        }
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1289,7 +1620,12 @@ impl eframe::App for BarApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new("Esc Esc stops").size(11.0).color(p.faint));
+                        let stop_hint = if self.state.wake_word {
+                            format!("Esc Esc or “{}”", wake_cfg.primary_stop_phrase())
+                        } else {
+                            "Esc Esc stops".to_owned()
+                        };
+                        ui.label(RichText::new(stop_hint).size(11.0).color(p.faint));
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             let status_color = match self.state.status_tone {
                                 Tone::Info => p.muted,
@@ -1601,5 +1937,58 @@ mod tests {
         assert_eq!(state.logs.front().unwrap().text, "Click the settings gear.");
         assert_eq!(state.logs[122].text, "entry-119");
         assert_eq!(state.logs[123].text, "entry-119");
+    }
+
+    #[test]
+    fn bar_wake_word_toggle_updates_state_and_recovers_on_error() {
+        let mut state = BarState::new(Options::parse_from(["freefall", "--bar"]));
+        assert!(!state.wake_word);
+        assert!(!state.wake_ready);
+
+        assert_eq!(state.toggle_wake_word(true), BarAction::SetWakeWord(true));
+        assert!(state.wake_word);
+        assert!(!state.wake_ready);
+        assert!(state.status_line.contains("Starting wake-word"));
+
+        state.apply_bar_event(BarEvent::WakeStatus {
+            listening: true,
+            text: "Listening locally for “hey freefall”".into(),
+        });
+        assert!(state.wake_ready);
+        assert_eq!(state.status_line, "Listening locally for “hey freefall”");
+
+        // Connecting and disconnecting restores standby status while wake_word stays enabled.
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        assert_eq!(state.status_line, "Connected to Skydive");
+        state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+        assert_eq!(state.status_line, "Listening locally for “hey freefall”");
+
+        // Listener failure resets the toggle off cleanly and surfaces the error.
+        state.apply_bar_event(BarEvent::WakeError("missing pacat".into()));
+        assert!(!state.wake_word);
+        assert!(!state.wake_ready);
+        assert!(matches!(state.status_tone, Tone::Error));
+        assert!(state.status_line.contains("missing pacat"));
+
+        assert_eq!(state.toggle_wake_word(false), BarAction::SetWakeWord(false));
+        assert!(!state.wake_word);
+    }
+
+    #[test]
+    fn bar_initializes_wake_word_from_cli_or_session_config() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        std::fs::write(&path, r#"{"wake_word": true}"#)?;
+        let mut opts = Options::parse_from([
+            "freefall",
+            "--bar",
+            "--session-config",
+            path.to_str().unwrap(),
+        ]);
+        opts.load_session_config()?;
+        let state = BarState::new(opts);
+        assert!(state.wake_word);
+        assert!(state.status_line.contains("Starting wake-word"));
+        Ok(())
     }
 }

@@ -10,11 +10,98 @@ use serde::{Deserialize, Serialize};
 
 use crate::actions::Actions;
 
+pub const DEFAULT_WAKE_PHRASE: &str = "hey freefall";
+pub const DEFAULT_STOP_PHRASE: &str = "stop freefall";
+pub const DEFAULT_WAKE_THRESHOLD: f32 = 0.25;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WakeConfig {
+    pub enabled: bool,
+    pub start_phrases: Vec<String>,
+    pub stop_phrases: Vec<String>,
+    pub threshold: f32,
+    pub chimes: bool,
+    pub model_dir: Option<PathBuf>,
+}
+
+impl Default for WakeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_phrases: vec![DEFAULT_WAKE_PHRASE.to_owned()],
+            stop_phrases: vec![DEFAULT_STOP_PHRASE.to_owned()],
+            threshold: DEFAULT_WAKE_THRESHOLD,
+            chimes: true,
+            model_dir: None,
+        }
+    }
+}
+
+impl WakeConfig {
+    pub fn primary_start_phrase(&self) -> &str {
+        self.start_phrases
+            .first()
+            .map(String::as_str)
+            .unwrap_or(DEFAULT_WAKE_PHRASE)
+    }
+
+    pub fn primary_stop_phrase(&self) -> &str {
+        self.stop_phrases
+            .first()
+            .map(String::as_str)
+            .unwrap_or(DEFAULT_STOP_PHRASE)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.threshold.is_finite() && (0.05..=0.95).contains(&self.threshold),
+            "Use a wake-word threshold between 0.05 and 0.95"
+        );
+        ensure!(
+            !self.start_phrases.is_empty() && self.start_phrases.len() <= 16,
+            "Configure between 1 and 16 wake start phrases"
+        );
+        ensure!(
+            self.stop_phrases.len() <= 16,
+            "Configure at most 16 wake stop phrases"
+        );
+        for phrase in self.start_phrases.iter().chain(&self.stop_phrases) {
+            let trimmed = phrase.trim();
+            ensure!(
+                !trimmed.is_empty()
+                    && trimmed.len() <= 120
+                    && !trimmed.chars().any(char::is_control),
+                "Wake phrases must be non-empty single-line text up to 120 characters"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct WakeWordTable {
+    enabled: Option<bool>,
+    start_phrases: Option<Vec<String>>,
+    stop_phrases: Option<Vec<String>>,
+    threshold: Option<f32>,
+    chimes: Option<bool>,
+    model_dir: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum WakeWordSetting {
+    Flag(bool),
+    Table(WakeWordTable),
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct SessionConfig {
     context: Option<String>,
     hyprland_bindings: Option<bool>,
+    wake_word: Option<WakeWordSetting>,
     actions: Actions,
 }
 
@@ -93,6 +180,30 @@ pub struct Options {
     /// Read ink labels locally (eSpeak NG on Linux, Windows Speech API on Windows).
     #[arg(long)]
     pub speak_labels: bool,
+    /// Listen locally on the microphone for a wake word (default: "hey freefall") to start
+    /// sessions and a stop phrase (default: "stop freefall") to end them hands-free.
+    #[arg(long, conflicts_with_all = ["no_wake_word", "audio_input"])]
+    pub wake_word: bool,
+    /// Disable always-listening wake-word mode (overrides session.json).
+    #[arg(long, conflicts_with = "wake_word")]
+    pub no_wake_word: bool,
+    /// Spoken phrase(s) that start a session when wake-word mode is active (repeatable).
+    #[arg(long, value_name = "PHRASE")]
+    pub wake_phrase: Vec<String>,
+    /// Spoken phrase(s) that immediately stop an active session locally (repeatable).
+    #[arg(long, value_name = "PHRASE")]
+    pub stop_phrase: Vec<String>,
+    /// Detection threshold (0.05..=0.95) for local wake/stop-word spotting (default: 0.25).
+    #[arg(long, value_name = "SCORE")]
+    pub wake_threshold: Option<f32>,
+    /// Directory containing the offline Zipformer KWS ONNX model files.
+    #[arg(long, value_name = "DIR")]
+    pub wake_model_dir: Option<PathBuf>,
+    /// Disable local audio chimes when wake-word triggers start, connect, or stop a session.
+    #[arg(long)]
+    pub no_wake_chimes: bool,
+    #[arg(skip)]
+    config_wake_word: WakeConfig,
     /// Capture target.
     #[arg(long, value_enum, default_value = "sandbox")]
     pub mode: Mode,
@@ -166,6 +277,55 @@ impl Options {
         self.no_hyprland_bindings = !enabled;
     }
 
+    pub fn wake_word_enabled(&self) -> bool {
+        if self.no_wake_word {
+            false
+        } else if self.wake_word {
+            true
+        } else if self.ui
+            || self.interactive
+            || self.audio_input.is_some()
+            || self.transport() == Transport::Chrome
+            || self.demo
+            || self.probe
+            || self.login
+            || self.install_gnome_extension
+        {
+            false
+        } else {
+            self.config_wake_word.enabled
+        }
+    }
+
+    pub fn wake_config(&self) -> WakeConfig {
+        let mut cfg = self.config_wake_word.clone();
+        cfg.enabled = self.wake_word_enabled();
+        if !self.wake_phrase.is_empty() {
+            cfg.start_phrases = self
+                .wake_phrase
+                .iter()
+                .map(|p| p.trim().to_owned())
+                .collect();
+        }
+        if !self.stop_phrase.is_empty() {
+            cfg.stop_phrases = self
+                .stop_phrase
+                .iter()
+                .map(|p| p.trim().to_owned())
+                .collect();
+        }
+        if let Some(threshold) = self.wake_threshold {
+            cfg.threshold = threshold;
+        }
+        if let Some(dir) = &self.wake_model_dir {
+            cfg.model_dir = Some(dir.clone());
+        }
+        if self.no_wake_chimes {
+            cfg.chimes = false;
+        }
+        cfg
+    }
+
     pub fn load_session_config(&mut self) -> Result<()> {
         if self.login || self.probe || self.demo || self.install_gnome_extension {
             return Ok(());
@@ -186,6 +346,36 @@ impl Options {
         self.actions = config.actions;
         self.context = self.context.take().or(config.context);
         self.config_hyprland_bindings = config.hyprland_bindings;
+        if let Some(setting) = config.wake_word {
+            let mut wake = WakeConfig::default();
+            match setting {
+                WakeWordSetting::Flag(enabled) => wake.enabled = enabled,
+                WakeWordSetting::Table(table) => {
+                    if let Some(enabled) = table.enabled {
+                        wake.enabled = enabled;
+                    }
+                    if let Some(phrases) = table.start_phrases {
+                        wake.start_phrases =
+                            phrases.into_iter().map(|p| p.trim().to_owned()).collect();
+                    }
+                    if let Some(phrases) = table.stop_phrases {
+                        wake.stop_phrases =
+                            phrases.into_iter().map(|p| p.trim().to_owned()).collect();
+                    }
+                    if let Some(threshold) = table.threshold {
+                        wake.threshold = threshold;
+                    }
+                    if let Some(chimes) = table.chimes {
+                        wake.chimes = chimes;
+                    }
+                    if let Some(model_dir) = table.model_dir {
+                        wake.model_dir = Some(model_dir);
+                    }
+                }
+            }
+            wake.validate()?;
+            self.config_wake_word = wake;
+        }
         Ok(())
     }
 
@@ -217,6 +407,31 @@ impl Options {
             !self.bar || self.transport() == Transport::Rust,
             "--bar requires --transport rust"
         );
+        self.wake_config().validate()?;
+        if self.wake_word {
+            ensure!(
+                !self.probe && !self.login && !self.demo && !self.install_gnome_extension,
+                "--wake-word cannot be combined with --probe, --login, --demo, or --install-gnome-extension"
+            );
+            ensure!(
+                !self.ui && !self.interactive,
+                "--wake-word cannot be combined with --ui or --interactive"
+            );
+            ensure!(
+                self.transport() == Transport::Rust,
+                "--wake-word requires --transport rust"
+            );
+        }
+        if self.wake_word_enabled() && !self.bar && !self.print_context {
+            ensure!(
+                !self.ui && !self.interactive && self.transport() == Transport::Rust,
+                "Wake-word mode requires --transport rust without --ui or --interactive"
+            );
+            ensure!(
+                self.audio_input.is_none(),
+                "Wake-word mode cannot be combined with --audio-input"
+            );
+        }
         ensure!(
             !self.ui || self.transport() == Transport::Chrome,
             "--ui requires --transport chrome"
@@ -225,6 +440,7 @@ impl Options {
             ensure!(!self.interactive, "--interactive requires --transport rust");
             ensure!(
                 !self.mic
+                    && !self.wake_word
                     && self.audio_input.is_none()
                     && self.audio_output.is_none()
                     && !self.play_audio,
@@ -247,7 +463,11 @@ impl Options {
             );
         }
         #[cfg(not(windows))]
-        if self.mic || self.play_audio || self.speak_labels {
+        if self.mic
+            || self.play_audio
+            || self.speak_labels
+            || (self.wake_word_enabled() && !self.bar && !self.print_context)
+        {
             ensure!(
                 executable("pacat").is_some(),
                 "Install pacat for microphone or speaker access"
@@ -265,9 +485,9 @@ impl Options {
     }
 
     pub fn limit(&self) -> Option<Duration> {
-        self.timeout
-            .map(Duration::from_secs_f64)
-            .or_else(|| (!self.ui && !self.bar).then_some(Duration::from_secs(35)))
+        self.timeout.map(Duration::from_secs_f64).or_else(|| {
+            (!self.ui && !self.bar && !self.wake_word_enabled()).then_some(Duration::from_secs(35))
+        })
     }
 
     pub(crate) fn demo(&self) -> bool {
@@ -278,6 +498,7 @@ impl Options {
             && !self.ui
             && !self.interactive
             && !self.mic
+            && !self.wake_word_enabled()
             && self.audio_input.is_none()
     }
 
@@ -316,6 +537,27 @@ fn default_config_dir() -> Option<PathBuf> {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    }
+}
+
+pub(crate) fn default_data_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                env::var_os("USERPROFILE")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".local").join("share"))
+            })
+    }
+    #[cfg(not(windows))]
+    {
+        env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
     }
 }
 
@@ -562,6 +804,14 @@ mod tests {
             &["--bar", "--interactive"],
             &["--bar", "--probe"],
             &["--bar", "--transport", "chrome"],
+            &["--wake-word", "--demo"],
+            &["--wake-word", "--ui"],
+            &["--wake-word", "--interactive"],
+            &["--wake-word", "--probe"],
+            &["--wake-word", "--transport", "chrome"],
+            &["--wake-threshold", "0.01"],
+            &["--wake-threshold", "1.5"],
+            &["--wake-phrase", "   "],
         ] {
             assert!(
                 Options::parse_from(std::iter::once("freefall").chain(args.iter().copied()))
@@ -570,5 +820,103 @@ mod tests {
                 "expected error for {args:?}"
             );
         }
+    }
+
+    #[test]
+    fn wake_word_defaults_off_and_respects_session_config_and_cli_overrides() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+
+        // Off by default when omitted from CLI and config.
+        let plain = Options::parse_from(["freefall", "--bar"]);
+        assert!(!plain.wake_word_enabled());
+        assert_eq!(
+            plain.wake_config().start_phrases,
+            vec![DEFAULT_WAKE_PHRASE.to_owned()]
+        );
+        assert_eq!(
+            plain.wake_config().stop_phrases,
+            vec![DEFAULT_STOP_PHRASE.to_owned()]
+        );
+        assert!(plain.wake_config().chimes);
+
+        // Boolean shorthand in session.json turns it on by default.
+        std::fs::write(&path, r#"{"wake_word": true}"#)?;
+        let mut from_bool = Options::parse_from([
+            "freefall",
+            "--bar",
+            "--session-config",
+            path.to_str().unwrap(),
+        ]);
+        from_bool.load_session_config()?;
+        assert!(from_bool.wake_word_enabled());
+
+        // --no-wake-word overrides session.json.
+        let mut forced_off = Options::parse_from([
+            "freefall",
+            "--bar",
+            "--session-config",
+            path.to_str().unwrap(),
+            "--no-wake-word",
+        ]);
+        forced_off.load_session_config()?;
+        assert!(!forced_off.wake_word_enabled());
+
+        // Config-level wake_word: true does not break incompatible modes like --ui or --interactive.
+        let mut ui_with_cfg = Options::parse_from([
+            "freefall",
+            "--ui",
+            "--session-config",
+            path.to_str().unwrap(),
+        ]);
+        ui_with_cfg.load_session_config()?;
+        assert!(!ui_with_cfg.wake_word_enabled());
+        ui_with_cfg.validate()?;
+
+        // Full object form in session.json with CLI phrase/chime overrides.
+        std::fs::write(
+            &path,
+            r#"{
+              "wake_word": {
+                "enabled": true,
+                "start_phrases": ["wake computer"],
+                "stop_phrases": ["sleep computer"],
+                "threshold": 0.35,
+                "chimes": false,
+                "model_dir": "/tmp/custom-kws"
+              }
+            }"#,
+        )?;
+        let mut from_table =
+            Options::parse_from(["freefall", "--session-config", path.to_str().unwrap()]);
+        from_table.load_session_config()?;
+        assert!(from_table.wake_word_enabled());
+        assert!(!from_table.sandbox_task());
+        assert_eq!(from_table.limit(), None);
+        let cfg = from_table.wake_config();
+        assert_eq!(cfg.start_phrases, vec!["wake computer"]);
+        assert_eq!(cfg.stop_phrases, vec!["sleep computer"]);
+        assert!((cfg.threshold - 0.35).abs() < 1e-6);
+        assert!(!cfg.chimes);
+        assert_eq!(cfg.model_dir, Some(PathBuf::from("/tmp/custom-kws")));
+
+        let mut cli_override = Options::parse_from([
+            "freefall",
+            "--bar",
+            "--session-config",
+            path.to_str().unwrap(),
+            "--wake-phrase",
+            "hey freefall",
+            "--stop-phrase",
+            "stop freefall",
+            "--wake-threshold",
+            "0.4",
+        ]);
+        cli_override.load_session_config()?;
+        let overridden = cli_override.wake_config();
+        assert_eq!(overridden.start_phrases, vec!["hey freefall"]);
+        assert_eq!(overridden.stop_phrases, vec!["stop freefall"]);
+        assert!((overridden.threshold - 0.4).abs() < 1e-6);
+        Ok(())
     }
 }

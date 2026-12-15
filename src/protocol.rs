@@ -347,6 +347,14 @@ pub async fn probe() -> Result<()> {
             .unwrap_or(Path::new("(none)"))
             .display()
     );
+    match crate::wake::model::resolve_cached(None) {
+        Ok(Some(files)) => println!("  {:16}: cached ({})", "wake_model", files.dir.display()),
+        Ok(None) => println!(
+            "  {:16}: not cached (downloads on first enable)",
+            "wake_model"
+        ),
+        Err(e) => println!("  {:16}: invalid ({e:#})", "wake_model"),
+    }
 
     println!("[Account]");
     let creds = match auth::resolve().await {

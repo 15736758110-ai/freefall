@@ -18,6 +18,7 @@ mod readback;
 mod renderer;
 mod sandbox;
 pub mod session;
+pub mod wake;
 
 #[cfg(unix)]
 async fn interrupt() -> anyhow::Result<()> {
