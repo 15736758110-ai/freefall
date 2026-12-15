@@ -78,25 +78,32 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(any(windows, test))]
+fn is_desktop_launch(arg_count: usize, console_processes: u32) -> bool {
+    // Explorer starts a console executable with its own console. An existing
+    // shell shares its console with the child. Zero means the query failed.
+    arg_count == 1 && console_processes == 1
+}
+
 #[cfg(windows)]
 fn windows_desktop_launch() -> bool {
     use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
 
-    if std::env::args_os().len() != 1 {
-        return false;
-    }
-
     let mut attached = [0; 2];
-    // Explorer starts a console executable with its own console. An existing
-    // shell shares its console with the child and keeps the CLI defaults.
     let count = unsafe { GetConsoleProcessList(attached.as_mut_ptr(), 2) };
-    if count > 1 {
+    if !is_desktop_launch(std::env::args_os().len(), count) {
         return false;
     }
-    if count == 1 {
-        unsafe { FreeConsole() };
-    }
+    unsafe { FreeConsole() };
     true
+}
+
+#[test]
+fn only_an_argument_free_private_console_opens_the_bar() {
+    assert!(is_desktop_launch(1, 1));
+    assert!(!is_desktop_launch(1, 0));
+    assert!(!is_desktop_launch(1, 2));
+    assert!(!is_desktop_launch(2, 1));
 }
 
 #[cfg(windows)]
