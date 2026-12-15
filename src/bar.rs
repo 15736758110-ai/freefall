@@ -1155,7 +1155,7 @@ impl BarApp {
                     !session_running && self.state.base_opts.audio_input.is_none(),
                     false,
                 )
-                .on_hover_text("Share all playback, including calls and notifications, on the next Connect or Wake. With Mic, use separate tracks when available. On one track, speech replaces playback.")
+                .on_hover_text("Share all playback, including calls and notifications, on the next Connect or Wake. Wake always includes the microphone. On one track, speech replaces playback.")
                 .clicked();
             }
 
@@ -1996,6 +1996,22 @@ mod tests {
             bar.connect_action(),
             Some(BarAction::Connect {
                 mic: true,
+                system_audio: true,
+                ..
+            })
+        ));
+        let mut auto = BarState::new(Options::parse_from([
+            "freefall",
+            "--mode",
+            "linux",
+            "--bar",
+            "--auto-connect",
+            "--system-audio",
+        ]));
+        assert!(matches!(
+            auto.initial_action(),
+            Some(BarAction::Connect {
+                mic: false,
                 system_audio: true,
                 ..
             })

@@ -67,7 +67,7 @@ freefall.exe --mode windows --bar
 - The window is transparent around a rounded panel. On Hyprland, add a rule such as `float`, `decorate = false`, `no_shadow`, `no_blur` for class `freefall-bar` so the compositor does not frame it.
 - **Test overlay** works offline before connecting.
 - **Connect** starts a live session; the button turns into **Cancel** while connecting and **Stop** once connected.
-- **System audio** (native Linux only) shares everything playing on the default output, including notifications, calls and local speech playback. It is off by default. Enable it before connecting, with **Mic** on to include your voice or off to send only computer sound. The selection also applies to sessions started by **Wake**. Stop the session before changing it.
+- **System audio** (native Linux only) shares everything playing on the default output, including notifications, calls and local speech playback. It is off by default. For desktop sound alone, turn **Mic** off and use **Connect**. **Wake** sessions always use the microphone and also share the desktop output if **System audio** is on. Stop the session before changing either input.
 - **Wake** toggles offline hands-free voice triggering on or off (off by default): say **“hey freefall”** to start a voice session and **“stop freefall”** to immediately stop it locally, release held input, and clear the overlay.
 - Pressing `Esc` twice while the bar is focused immediately stops the session, releases any held input, and clears the overlay.
 - Uses a light theme by default; pass `--bar-theme dark` for dark mode.
