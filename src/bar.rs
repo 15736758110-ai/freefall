@@ -29,7 +29,10 @@ use crate::{
 
 pub const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(800);
 const BAR_WIDTH: f32 = 624.0;
-const BAR_HEIGHT_INITIAL: f32 = 163.0;
+const BAR_WIDTH_COLLAPSED: f32 = 480.0;
+const BAR_WIDTH_COMPACT: f32 = 340.0;
+const BAR_HEIGHT_INITIAL: f32 = 48.0;
+const PANEL_RADIUS: u8 = 14;
 const LOG_HEIGHT: f32 = 132.0;
 
 /// Detects two Escape presses within a short window (`Esc Esc` emergency stop).
@@ -140,6 +143,7 @@ pub struct BarState {
     pub status_line: String,
     pub status_tone: Tone,
     pub log_open: bool,
+    pub expanded: bool,
     pub logs: VecDeque<LogEntry>,
     pub double_escape: DoubleEscape,
 }
@@ -168,6 +172,7 @@ impl BarState {
             status_line,
             status_tone: Tone::Info,
             log_open: false,
+            expanded: false,
             logs: VecDeque::new(),
             double_escape: DoubleEscape::new(),
         }
@@ -241,6 +246,15 @@ impl BarState {
         };
         self.mark_stopped(reason, Tone::Info);
         Some(BarAction::Disconnect)
+    }
+
+    /// Action to dispatch immediately when the bar opens (for `--auto-connect`).
+    pub fn initial_action(&mut self) -> Option<BarAction> {
+        if self.base_opts.auto_connect {
+            self.connect_action()
+        } else {
+            None
+        }
     }
 
     pub fn connect_action(&mut self) -> Option<BarAction> {
@@ -893,28 +907,38 @@ struct BarApp {
     state: BarState,
     palette: Palette,
     wordmark: egui::TextureHandle,
+    mark: egui::TextureHandle,
     actions: mpsc::UnboundedSender<BarAction>,
     events: mpsc::UnboundedReceiver<BarEvent>,
     repaint: Arc<Mutex<Option<egui::Context>>>,
-    requested_height: f32,
+    requested_size: Vec2,
+    prompt_open: bool,
 }
 
 impl BarApp {
     fn new(
         opts: Options,
         wordmark: egui::TextureHandle,
+        mark: egui::TextureHandle,
         actions: mpsc::UnboundedSender<BarAction>,
         events: mpsc::UnboundedReceiver<BarEvent>,
         repaint: Arc<Mutex<Option<egui::Context>>>,
     ) -> Self {
+        let palette = Palette::for_theme(opts.bar_theme);
+        let mut state = BarState::new(opts);
+        if let Some(action) = state.initial_action() {
+            let _ = actions.send(action);
+        }
         Self {
-            palette: Palette::for_theme(opts.bar_theme),
-            state: BarState::new(opts),
+            palette,
+            state,
             wordmark,
+            mark,
             actions,
             events,
             repaint,
-            requested_height: BAR_HEIGHT_INITIAL,
+            requested_size: Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL),
+            prompt_open: false,
         }
     }
 
@@ -928,6 +952,335 @@ impl BarApp {
         }
     }
 
+    fn status_text(&self, now: Instant) -> Option<RichText> {
+        let p = self.palette;
+        if self.state.double_escape.armed_at(now) {
+            return Some(
+                RichText::new("Press Esc again for emergency stop!")
+                    .size(12.0)
+                    .color(p.amber),
+            );
+        }
+        if self.state.status_line.is_empty() {
+            return None;
+        }
+        let color = match self.state.status_tone {
+            Tone::Info => p.muted,
+            Tone::Warning => p.amber,
+            Tone::Error => p.red_text,
+        };
+        Some(
+            RichText::new(&self.state.status_line)
+                .size(12.0)
+                .color(color),
+        )
+    }
+
+    /// Close, expand/collapse and session buttons, laid out right to left.
+    /// Returns the left edge of the session button.
+    fn window_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> f32 {
+        let p = self.palette;
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let close = button(ui, "×", p.ghost_tint(), Lead::None, true, ButtonSpec::CLOSE);
+        if close.on_hover_text("Close control bar").clicked() {
+            self.dispatch(BarAction::Shutdown);
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+
+        let expanded = self.state.expanded;
+        let toggle = button(
+            ui,
+            "",
+            p.ghost_tint(),
+            Lead::Chevron { open: expanded },
+            true,
+            ButtonSpec::CLOSE,
+        )
+        .on_hover_text(if expanded {
+            "Hide controls"
+        } else {
+            "Show controls and log"
+        });
+        if toggle.clicked() {
+            self.state.expanded = !expanded;
+            ctx.request_repaint();
+        }
+
+        let session = session_button(ui, &p, self.state.connection);
+        // A double-click on Stop must not start a new session.
+        let repeated_start = self.state.connection == ConnectionState::Disconnected
+            && (session.double_clicked() || session.triple_clicked());
+        if session.clicked()
+            && !repeated_start
+            && let Some(action) = self.state.session_action()
+        {
+            self.dispatch(action);
+        }
+        session.rect.left()
+    }
+
+    fn prompt_field(
+        &mut self,
+        ui: &mut egui::Ui,
+        hint: &str,
+        send_clicked: bool,
+    ) -> egui::Response {
+        let p = self.palette;
+        let input = ui.add_sized(
+            Vec2::new(ui.available_width(), ButtonSpec::SEND.height),
+            TextEdit::singleline(&mut self.state.prompt_draft)
+                .font(FontId::proportional(14.0))
+                .hint_text(RichText::new(hint).color(p.faint))
+                .margin(Margin::symmetric(10, 7)),
+        );
+        let enter_pressed = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if (enter_pressed || send_clicked)
+            && let Some(action) = self.state.submit_prompt()
+        {
+            self.dispatch(action);
+            input.request_focus();
+        }
+        input
+    }
+
+    fn collapsed_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, now: Instant) {
+        ui.horizontal(|ui| {
+            ui.set_min_height(ButtonSpec::SEND.height);
+            let mark = ui
+                .add(
+                    egui::Image::new(&self.mark)
+                        .fit_to_exact_size(Vec2::splat(22.0))
+                        .alt_text("Freefall")
+                        .sense(Sense::drag()),
+                )
+                .on_hover_text("Drag to move");
+            if mark.drag_started() {
+                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.window_controls(ui, ctx);
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let input = self.prompt_field(ui, "Ask Skydive…", false);
+                // egui keeps widget focus after the window loses it.
+                let window_focused = ui.input(|i| i.focused);
+                self.prompt_open =
+                    !self.state.prompt_draft.is_empty() || (input.has_focus() && window_focused);
+            });
+        });
+        if let Some(status) = self.status_text(now) {
+            ui.add(egui::Label::new(status).truncate());
+        }
+    }
+
+    fn expanded_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, now: Instant) {
+        let p = self.palette;
+        let header = ui.horizontal(|ui| {
+            ui.set_min_height(ButtonSpec::ACTION.height);
+            ui.add(
+                egui::Image::new(&self.wordmark)
+                    .max_height(25.0)
+                    .alt_text("Freefall"),
+            );
+            ui.label(RichText::new(self.mode_badge()).size(11.5).color(p.muted));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.window_controls(ui, ctx)
+            })
+            .inner
+        });
+        let mut drag_rect = header.response.rect;
+        drag_rect.max.x = header.inner - ui.spacing().item_spacing.x;
+        let drag_handle = ui.interact(drag_rect, ui.scope_id().with("drag_handle"), Sense::drag());
+        if drag_handle.drag_started() {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let can_send = !self.state.prompt_draft.trim().is_empty();
+                let send =
+                    action_button(ui, &p, "Send", p.primary_tint(), can_send, ButtonSpec::SEND);
+                self.prompt_field(
+                    ui,
+                    "Ask Skydive… (Enter to connect or send)",
+                    send.clicked(),
+                );
+            });
+        });
+
+        let session_running = self.state.is_active();
+        let wake_cfg = self.state.base_opts.wake_config();
+        let wake_hint = format!(
+            "Listen locally for “{}” to start and “{}” to stop (default configurable in session.json)",
+            wake_cfg.primary_start_phrase(),
+            wake_cfg.primary_stop_phrase()
+        );
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+
+            toggle_chip(ui, &p, &mut self.state.mic, "Mic", !session_running, false)
+                .on_hover_text("Stream microphone (applies on next Connect)");
+
+            let mut wake_selected = self.state.wake_word;
+            let wake_btn = toggle_chip(
+                ui,
+                &p,
+                &mut wake_selected,
+                "Wake",
+                true,
+                self.state.wake_word && !self.state.wake_ready,
+            )
+            .on_hover_text(&wake_hint);
+            if wake_btn.clicked() {
+                let action = self.state.toggle_wake_word(wake_selected);
+                self.dispatch(action);
+            }
+
+            let overlay_supported = self.state.base_opts.mode != Mode::Android;
+            let actions = self.state.base_opts.has_local_actions() && self.state.overlay;
+            let overlay_btn = toggle_chip(
+                ui,
+                &p,
+                &mut self.state.overlay,
+                if actions { "Overlay + @ff" } else { "Overlay" },
+                !session_running && overlay_supported,
+                false,
+            )
+            .on_hover_text(if actions {
+                "Click-through desktop ink overlay and configured @ff actions"
+            } else {
+                "Click-through desktop ink overlay"
+            });
+            if overlay_btn.clicked() {
+                self.dispatch(BarAction::UpdatePrefs {
+                    overlay: self.state.overlay,
+                    hyprland_bindings: self.state.hyprland_bindings,
+                });
+            }
+
+            if self.state.base_opts.mode == Mode::Linux
+                && crate::backend::capture::current_compositor()
+                    == crate::backend::capture::Compositor::Hyprland
+            {
+                let shortcuts_btn = toggle_chip(
+                    ui,
+                    &p,
+                    &mut self.state.hyprland_bindings,
+                    "Shortcuts",
+                    !session_running,
+                    false,
+                )
+                .on_hover_text(
+                    "Share described Hyprland Super shortcuts in session context (applies on next Connect)",
+                );
+                if shortcuts_btn.clicked() {
+                    self.dispatch(BarAction::UpdatePrefs {
+                        overlay: self.state.overlay,
+                        hyprland_bindings: self.state.hyprland_bindings,
+                    });
+                }
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let clear = action_button(
+                    ui,
+                    &p,
+                    "Clear overlay",
+                    p.secondary_tint(),
+                    true,
+                    ButtonSpec::CHIP,
+                );
+                if clear.clicked() {
+                    self.dispatch(BarAction::ClearOverlay);
+                }
+
+                let test = action_button(
+                    ui,
+                    &p,
+                    "Test overlay",
+                    p.accent_tint(),
+                    self.state.overlay,
+                    ButtonSpec::CHIP,
+                );
+                if test
+                    .on_hover_text("Draw a local sample click-through ink box & label")
+                    .clicked()
+                {
+                    self.dispatch(BarAction::TestOverlay {
+                        overlay: self.state.overlay,
+                    });
+                }
+            });
+        });
+
+        let (line, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().rect_filled(line, 0.0, p.border);
+
+        ui.horizontal(|ui| {
+            let count = self.state.logs.len();
+            let drawer = button(
+                ui,
+                &format!("Log ({count})"),
+                p.ghost_tint(),
+                Lead::Chevron {
+                    open: self.state.log_open,
+                },
+                true,
+                ButtonSpec::GHOST,
+            );
+            if drawer.clicked() {
+                self.state.log_open = !self.state.log_open;
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let stop_hint = if self.state.wake_word {
+                    format!("Esc Esc or “{}”", wake_cfg.primary_stop_phrase())
+                } else {
+                    "Esc Esc stops".to_owned()
+                };
+                ui.label(RichText::new(stop_hint).size(11.0).color(p.faint));
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let status = self.status_text(now).unwrap_or_default();
+                    ui.add(egui::Label::new(status).truncate());
+                });
+            });
+        });
+
+        if self.state.log_open {
+            Frame::new()
+                .fill(p.log_bg)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ScrollArea::vertical()
+                        .max_height(LOG_HEIGHT)
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            if self.state.logs.is_empty() {
+                                ui.label(
+                                    RichText::new("No Skydive replies or events yet.")
+                                        .size(12.0)
+                                        .color(p.muted),
+                                );
+                            }
+                            for entry in &self.state.logs {
+                                let color = match entry.kind {
+                                    LogKind::Reply => p.accent,
+                                    LogKind::User => p.text,
+                                    LogKind::Status => p.muted,
+                                    LogKind::Warning => p.amber,
+                                    LogKind::Error => p.red_text,
+                                };
+                                ui.label(RichText::new(&entry.text).size(12.0).color(color));
+                            }
+                        });
+                });
+        }
+    }
+
     fn mode_badge(&self) -> &'static str {
         match self.state.base_opts.mode {
             Mode::Linux => "Linux",
@@ -937,15 +1290,14 @@ impl BarApp {
         }
     }
 
-    /// Keeps the window exactly as tall as its content. Equal size limits make
+    /// Keeps the window exactly the size of its content. Equal size limits make
     /// tiling compositors float the bar.
-    fn fit_height(&mut self, ctx: &egui::Context, content_height: f32) {
-        let height = content_height.ceil();
-        if (height - self.requested_height).abs() < 0.5 {
+    fn fit_size(&mut self, ctx: &egui::Context, width: f32, content_height: f32) {
+        let size = Vec2::new(width, content_height.ceil());
+        if (size - self.requested_size).abs().max_elem() < 0.5 {
             return;
         }
-        self.requested_height = height;
-        let size = Vec2::new(BAR_WIDTH, height);
+        self.requested_size = size;
         ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(size));
         ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(size));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
@@ -1189,6 +1541,7 @@ fn button(
         .x;
     let lead_width = match lead {
         Lead::None => 0.0,
+        _ if label.is_empty() => LEAD_SIZE,
         _ => LEAD_SIZE + LEAD_GAP,
     };
     let width = (text_width + lead_width + spec.pad * 2.0).max(spec.min_width);
@@ -1382,7 +1735,7 @@ fn configure_visuals(ctx: &egui::Context, p: &Palette) {
 
 impl eframe::App for BarApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        egui::Rgba::from(self.palette.panel).to_array()
+        [0.0; 4]
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -1410,283 +1763,40 @@ impl eframe::App for BarApp {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
 
-        // Square and opaque: the compositor owns rounding, borders and shadows.
+        let expanded = self.state.expanded;
+        // The window is transparent; the rounded panel is the only visible surface.
         let panel_frame = Frame::new()
             .fill(p.panel)
             .stroke(Stroke::new(1.0, p.border))
-            .inner_margin(Margin::symmetric(16, 12));
+            .corner_radius(CornerRadius::same(PANEL_RADIUS))
+            .inner_margin(if expanded {
+                Margin::symmetric(16, 12)
+            } else {
+                Margin::symmetric(10, 8)
+            });
         let chrome_height = panel_frame.total_margin().sum().y;
 
         let content_height = egui::CentralPanel::default()
             .frame(panel_frame)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-
-                let header = ui.horizontal(|ui| {
-                    ui.set_min_height(ButtonSpec::ACTION.height);
-                    ui.add(
-                        egui::Image::new(&self.wordmark)
-                            .max_height(25.0)
-                            .alt_text("Freefall"),
-                    );
-                    ui.label(RichText::new(self.mode_badge()).size(11.5).color(p.muted));
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let close =
-                            button(ui, "×", p.ghost_tint(), Lead::None, true, ButtonSpec::CLOSE);
-                        if close.on_hover_text("Close control bar").clicked() {
-                            self.dispatch(BarAction::Shutdown);
-                            ctx.send_viewport_cmd(ViewportCommand::Close);
-                        }
-
-                        let session = session_button(ui, &p, self.state.connection);
-                        // A double-click on Stop must not start a new session.
-                        let repeated_start = self.state.connection == ConnectionState::Disconnected
-                            && (session.double_clicked() || session.triple_clicked());
-                        if session.clicked()
-                            && !repeated_start
-                            && let Some(action) = self.state.session_action()
-                        {
-                            self.dispatch(action);
-                        }
-                        session.rect.left()
-                    })
-                    .inner
-                });
-                let mut drag_rect = header.response.rect;
-                drag_rect.max.x = header.inner - ui.spacing().item_spacing.x;
-                let drag_handle =
-                    ui.interact(drag_rect, ui.scope_id().with("drag_handle"), Sense::drag());
-                if drag_handle.drag_started() {
-                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                if expanded {
+                    self.expanded_ui(ui, &ctx, now);
+                } else {
+                    self.collapsed_ui(ui, &ctx, now);
                 }
-
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let can_send = !self.state.prompt_draft.trim().is_empty();
-                        let send = action_button(
-                            ui,
-                            &p,
-                            "Send",
-                            p.primary_tint(),
-                            can_send,
-                            ButtonSpec::SEND,
-                        );
-                        let input = ui.add_sized(
-                            Vec2::new(ui.available_width(), ButtonSpec::SEND.height),
-                            TextEdit::singleline(&mut self.state.prompt_draft)
-                                .font(FontId::proportional(14.0))
-                                .hint_text(
-                                    RichText::new("Ask Skydive… (Enter to connect or send)")
-                                        .color(p.faint),
-                                )
-                                .margin(Margin::symmetric(10, 7)),
-                        );
-                        let enter_pressed =
-                            input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                        if (enter_pressed || send.clicked())
-                            && let Some(action) = self.state.submit_prompt()
-                        {
-                            self.dispatch(action);
-                            input.request_focus();
-                        }
-                    });
-                });
-
-                let session_running = self.state.is_active();
-                let wake_cfg = self.state.base_opts.wake_config();
-                let wake_hint = format!(
-                    "Listen locally for “{}” to start and “{}” to stop (default configurable in session.json)",
-                    wake_cfg.primary_start_phrase(),
-                    wake_cfg.primary_stop_phrase()
-                );
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-
-                    toggle_chip(ui, &p, &mut self.state.mic, "Mic", !session_running, false)
-                        .on_hover_text("Stream microphone (applies on next Connect)");
-
-                    let mut wake_selected = self.state.wake_word;
-                    let wake_btn = toggle_chip(
-                        ui,
-                        &p,
-                        &mut wake_selected,
-                        "Wake",
-                        true,
-                        self.state.wake_word && !self.state.wake_ready,
-                    )
-                    .on_hover_text(&wake_hint);
-                    if wake_btn.clicked() {
-                        let action = self.state.toggle_wake_word(wake_selected);
-                        self.dispatch(action);
-                    }
-
-                    let overlay_supported = self.state.base_opts.mode != Mode::Android;
-                    let actions = self.state.base_opts.has_local_actions() && self.state.overlay;
-                    let overlay_btn = toggle_chip(
-                        ui,
-                        &p,
-                        &mut self.state.overlay,
-                        if actions { "Overlay + @ff" } else { "Overlay" },
-                        !session_running && overlay_supported,
-                        false,
-                    )
-                    .on_hover_text(if actions {
-                        "Click-through desktop ink overlay and configured @ff actions"
-                    } else {
-                        "Click-through desktop ink overlay"
-                    });
-                    if overlay_btn.clicked() {
-                        self.dispatch(BarAction::UpdatePrefs {
-                            overlay: self.state.overlay,
-                            hyprland_bindings: self.state.hyprland_bindings,
-                        });
-                    }
-
-                    if self.state.base_opts.mode == Mode::Linux
-                        && crate::backend::capture::current_compositor()
-                            == crate::backend::capture::Compositor::Hyprland
-                    {
-                        let shortcuts_btn = toggle_chip(
-                            ui,
-                            &p,
-                            &mut self.state.hyprland_bindings,
-                            "Shortcuts",
-                            !session_running,
-                            false,
-                        )
-                        .on_hover_text(
-                            "Share described Hyprland Super shortcuts in session context (applies on next Connect)",
-                        );
-                        if shortcuts_btn.clicked() {
-                            self.dispatch(BarAction::UpdatePrefs {
-                                overlay: self.state.overlay,
-                                hyprland_bindings: self.state.hyprland_bindings,
-                            });
-                        }
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let clear = action_button(
-                            ui,
-                            &p,
-                            "Clear overlay",
-                            p.secondary_tint(),
-                            true,
-                            ButtonSpec::CHIP,
-                        );
-                        if clear.clicked() {
-                            self.dispatch(BarAction::ClearOverlay);
-                        }
-
-                        let test = action_button(
-                            ui,
-                            &p,
-                            "Test overlay",
-                            p.accent_tint(),
-                            self.state.overlay,
-                            ButtonSpec::CHIP,
-                        );
-                        if test
-                            .on_hover_text("Draw a local sample click-through ink box & label")
-                            .clicked()
-                        {
-                            self.dispatch(BarAction::TestOverlay {
-                                overlay: self.state.overlay,
-                            });
-                        }
-                    });
-                });
-
-                let (line, _) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-                ui.painter().rect_filled(line, 0.0, p.border);
-
-                ui.horizontal(|ui| {
-                    let count = self.state.logs.len();
-                    let drawer = button(
-                        ui,
-                        &format!("Log ({count})"),
-                        p.ghost_tint(),
-                        Lead::Chevron {
-                            open: self.state.log_open,
-                        },
-                        true,
-                        ButtonSpec::GHOST,
-                    );
-                    if drawer.clicked() {
-                        self.state.log_open = !self.state.log_open;
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let stop_hint = if self.state.wake_word {
-                            format!("Esc Esc or “{}”", wake_cfg.primary_stop_phrase())
-                        } else {
-                            "Esc Esc stops".to_owned()
-                        };
-                        ui.label(RichText::new(stop_hint).size(11.0).color(p.faint));
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            let status_color = match self.state.status_tone {
-                                Tone::Info => p.muted,
-                                Tone::Warning => p.amber,
-                                Tone::Error => p.red_text,
-                            };
-                            let status_text = if self.state.double_escape.armed_at(now) {
-                                RichText::new("Press Esc again for emergency stop!")
-                                    .size(12.0)
-                                    .color(p.amber)
-                            } else {
-                                RichText::new(&self.state.status_line)
-                                    .size(12.0)
-                                    .color(status_color)
-                            };
-                            ui.add(egui::Label::new(status_text).truncate());
-                        });
-                    });
-                });
-
-                if self.state.log_open {
-                    Frame::new()
-                        .fill(p.log_bg)
-                        .stroke(Stroke::new(1.0, p.border))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 4.0;
-                            ScrollArea::vertical()
-                                .max_height(LOG_HEIGHT)
-                                .auto_shrink([false, false])
-                                .stick_to_bottom(true)
-                                .show(ui, |ui| {
-                                    if self.state.logs.is_empty() {
-                                        ui.label(
-                                            RichText::new("No Skydive replies or events yet.")
-                                                .size(12.0)
-                                                .color(p.muted),
-                                        );
-                                    }
-                                    for entry in &self.state.logs {
-                                        let color = match entry.kind {
-                                            LogKind::Reply => p.accent,
-                                            LogKind::User => p.text,
-                                            LogKind::Status => p.muted,
-                                            LogKind::Warning => p.amber,
-                                            LogKind::Error => p.red_text,
-                                        };
-                                        ui.label(
-                                            RichText::new(&entry.text).size(12.0).color(color),
-                                        );
-                                    }
-                                });
-                        });
-                }
-
                 ui.min_rect().height()
             })
             .inner;
 
-        self.fit_height(&ctx, content_height + chrome_height);
+        let width = if expanded {
+            BAR_WIDTH
+        } else if self.prompt_open {
+            BAR_WIDTH_COLLAPSED
+        } else {
+            BAR_WIDTH_COMPACT
+        };
+        self.fit_size(&ctx, width, content_height + chrome_height);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1695,10 +1805,13 @@ impl eframe::App for BarApp {
 }
 
 fn load_wordmark(theme: BarTheme) -> Result<egui::ColorImage> {
-    let png = match theme {
+    load_png(match theme {
         BarTheme::Light => brand::WORDMARK,
         BarTheme::Dark => brand::WORDMARK_DARK,
-    };
+    })
+}
+
+fn load_png(png: &[u8]) -> Result<egui::ColorImage> {
     let image = image::load_from_memory(png)?.into_rgba8();
     Ok(egui::ColorImage::from_rgba_unmultiplied(
         [image.width() as usize, image.height() as usize],
@@ -1709,6 +1822,7 @@ fn load_wordmark(theme: BarTheme) -> Result<egui::ColorImage> {
 pub fn run(opts: Options, runtime: Handle) -> Result<()> {
     let icon = eframe::icon_data::from_png_bytes(brand::ICON)?;
     let wordmark = load_wordmark(opts.bar_theme)?;
+    let mark = load_png(brand::ICON)?;
     let trace = Trace::open(opts.trace.as_deref())?;
     let (action_tx, action_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -1723,7 +1837,7 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         repaint.clone(),
     );
 
-    let initial_size = [BAR_WIDTH, BAR_HEIGHT_INITIAL];
+    let initial_size = [BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL];
     let native_options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title("freefall")
@@ -1733,6 +1847,7 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
             .with_min_inner_size(initial_size)
             .with_max_inner_size(initial_size)
             .with_decorations(false)
+            .with_transparent(true)
             .with_resizable(false)
             .with_always_on_top(),
         ..Default::default()
@@ -1750,8 +1865,13 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
                 wordmark,
                 egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
             );
+            let mark = cc.egui_ctx.load_texture(
+                "freefall-mark",
+                mark,
+                egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+            );
             Ok(Box::new(BarApp::new(
-                opts, wordmark, action_tx, event_rx, repaint,
+                opts, wordmark, mark, action_tx, event_rx, repaint,
             )))
         }),
     );
@@ -1990,5 +2110,34 @@ mod tests {
         assert!(state.wake_word);
         assert!(state.status_line.contains("Starting wake-word"));
         Ok(())
+    }
+
+    #[test]
+    fn bar_auto_connect_dispatches_initial_connect_action() {
+        let mut without = BarState::new(Options::parse_from([
+            "freefall", "--bar", "--mode", "linux",
+        ]));
+        assert_eq!(without.initial_action(), None);
+        assert_eq!(without.connection, ConnectionState::Disconnected);
+
+        let mut with_auto = BarState::new(Options::parse_from([
+            "freefall",
+            "--bar",
+            "--mode",
+            "linux",
+            "--mic",
+            "--auto-connect",
+        ]));
+        assert_eq!(
+            with_auto.initial_action(),
+            Some(BarAction::Connect {
+                prompt: None,
+                mic: true,
+                overlay: true,
+                hyprland_bindings: true,
+            })
+        );
+        assert_eq!(with_auto.connection, ConnectionState::Connecting);
+        assert_eq!(with_auto.initial_action(), None);
     }
 }

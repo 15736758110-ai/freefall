@@ -246,7 +246,7 @@ pub struct Options {
     /// Keep the local control page available between sessions.
     #[arg(long)]
     pub ui: bool,
-    /// Connect immediately when the control page loads.
+    /// Connect immediately when the control bar or control page opens.
     #[arg(long)]
     pub auto_connect: bool,
     /// Disable the transparent click-through annotation layer.
