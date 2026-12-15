@@ -798,8 +798,8 @@ mod linux {
     }
 
     fn read_line(frame: &RgbImage) -> Result<String> {
-        // The Mousepad document begins just below its menu bar.
-        let cropped = crop_rgb(frame, 5, 57, 178, 76);
+        // Exclude the blinking caret at either end of the fixture's first line.
+        let cropped = crop_rgb(frame, 6, 57, 176, 76);
         let line = GrayImage::from_fn(cropped.width(), cropped.height(), |x, y| {
             let b = cropped.get_pixel(x, y).0[2];
             Luma([if b < 128 { 0 } else { 255 }])
@@ -1038,18 +1038,42 @@ mod linux {
             sleep(Duration::from_millis(200)).await;
             let before = desktop.capture()?;
             replay.perform(box_cmd.clone()).await?;
+            let points = box_cmd["points"].as_array().context("box points")?;
+            sleep(Duration::from_millis(150)).await;
+            check_box(&cyan(&desktop.capture()?), points)?;
+            replay.perform(json!({"overlay_visible":false})).await?;
+            sleep(Duration::from_millis(150)).await;
+            let hidden = difference_rgb(&desktop.capture()?, &before);
+            ensure!(
+                bbox_rgb(&crop_rgb(&hidden, 130, 200, 500, 460)).is_none(),
+                "Hiding ink failed"
+            );
+            replay.perform(json!({"overlay_visible":true})).await?;
+            sleep(Duration::from_millis(150)).await;
+            check_box(&cyan(&desktop.capture()?), points)?;
+            replay.perform(json!({"overlay_visible":false})).await?;
+            replay.perform(json!({"reopen_overlay":true})).await?;
+            replay.perform(box_cmd.clone()).await?;
             replay.perform(label_cmd.clone()).await?;
+            sleep(Duration::from_millis(150)).await;
+            let hidden = difference_rgb(&desktop.capture()?, &before);
+            ensure!(
+                bbox_rgb(&crop_rgb(&hidden, 130, 200, 500, 460)).is_none(),
+                "Hidden overlay still visible"
+            );
+            replay.perform(json!({"overlay_visible":true})).await?;
             sleep(Duration::from_millis(150)).await;
             let frame = desktop.capture()?;
             frame.save(output.join("ink.png"))?;
             let mask = cyan(&frame);
-            check_box(&mask, box_cmd["points"].as_array().context("box points")?)?;
+            check_box(&mask, points)?;
             check_label(&mask, &label_cmd, "Hello World")?;
+            println!("Verified hiding and restoring ink, including a label added while hidden");
             replay.perform(json!({"type": "annotations.clear"})).await?;
             sleep(Duration::from_millis(150)).await;
             let diff = difference_rgb(&desktop.capture()?, &before);
             ensure!(
-                bbox_rgb(&crop_rgb(&diff, 130, 240, 500, 460)).is_none(),
+                bbox_rgb(&crop_rgb(&diff, 130, 200, 500, 460)).is_none(),
                 "Clear left marks"
             );
             replay.close().await?;

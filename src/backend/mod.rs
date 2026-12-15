@@ -20,7 +20,7 @@ use tokio::time::sleep;
 use crate::{
     actions::Actions,
     ink::{Tone, is_drawing},
-    options::{Mode, Options},
+    options::{Mode, Options, Transport},
     overlay::OutputTarget,
     protocol::Screen,
     renderer::Renderer,
@@ -45,6 +45,7 @@ pub struct Backend {
     pub renderer: Option<Renderer>,
     input: Input,
     actions: Actions,
+    transport: Transport,
     pub step: u8,
 }
 
@@ -197,6 +198,7 @@ impl Backend {
             renderer,
             input,
             actions: opts.actions.clone(),
+            transport: opts.transport(),
             step: 1,
         })
     }
@@ -220,11 +222,15 @@ impl Backend {
     pub async fn execute(&mut self, cmd: &Value) -> Result<()> {
         let kind = cmd["type"].as_str().context("Missing command type")?;
         if is_drawing(kind) {
-            self.renderer
+            let applied = self
+                .renderer
                 .as_ref()
                 .context("Overlay unavailable")?
                 .apply(cmd)
                 .await?;
+            if applied.cleared {
+                self.transport.clear_speech();
+            }
             return Ok(());
         }
         match kind {
@@ -266,6 +272,7 @@ impl Backend {
                     .context("Sandbox missing")?
                     .apply(cmd)
                     .await?
+                    .step
             }
             Input::Linux(linux) => {
                 if kind == "computer.text"
@@ -307,6 +314,7 @@ impl Backend {
     }
 
     pub async fn reset(&mut self) {
+        self.transport.clear_speech();
         self.discard_pending_gesture();
         match &mut self.input {
             Input::Linux(linux) => linux.reset().await,
@@ -399,6 +407,7 @@ mod tests {
                 renderer: None,
                 input: Input::Linux(Box::new(Linux::new(monitor))),
                 actions: Actions::default(),
+                transport: Transport::Rust,
                 step: 1,
             };
             assert!(backend.modifiers().is_empty());

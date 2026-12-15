@@ -318,6 +318,24 @@ fn arc_path(cx: f64, cy: f64, r: f64, start: f64, end: f64) -> Option<Path> {
     pb.finish()
 }
 
+fn erase_replies(surface: &mut Pixmap, path: &[Point], width: f32, paint: &Paint<'_>) -> bool {
+    // Clear only reduces alpha. Restrict both reads to rows touched by the eraser.
+    let radius = f64::from(width) / 2.0;
+    let top = path.iter().map(|p| p.1).fold(f64::INFINITY, f64::min) - radius;
+    let bottom = path.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max) + radius;
+    let row = |y: f64| (y as usize).min(surface.height() as usize) * surface.width() as usize;
+    let area = row(top.floor())..row(bottom.ceil());
+    let alpha = |image: &Pixmap| {
+        image.pixels()[area.clone()]
+            .iter()
+            .map(|p| u64::from(p.alpha()))
+            .sum::<u64>()
+    };
+    let before = alpha(surface);
+    stroke_path(surface, path, width, paint, Transform::identity());
+    before != alpha(surface)
+}
+
 fn stroke_path(
     pixmap: &mut Pixmap,
     path: &[Point],
@@ -358,6 +376,7 @@ pub struct Ink {
     width: i32,
     height: i32,
     surface: Option<Pixmap>,
+    replies: Option<Pixmap>,
     positions: HashMap<String, Point>,
     shapes: Vec<Value>,
     status: Option<(String, Tone)>,
@@ -400,6 +419,7 @@ impl Ink {
             width: width as i32,
             height: height as i32,
             surface: None,
+            replies: None,
             positions: HashMap::new(),
             shapes: vec![],
             status: None,
@@ -415,21 +435,22 @@ impl Ink {
             .then(|| (text.chars().take(500).collect(), tone));
     }
 
-    pub fn apply(&mut self, cmd: &Value) -> Result<()> {
+    pub fn apply(&mut self, cmd: &Value) -> Result<bool> {
         let kind = cmd["type"].as_str().context("Missing drawing type")?;
         ensure!(is_drawing(kind), "Unsupported drawing type");
         let short = kind.rsplit('.').next().unwrap_or_default();
         match short {
             "clear" => {
                 self.surface = None;
+                self.replies = None;
                 self.positions.clear();
                 self.shapes.clear();
             }
-            "ink" => self.draw_ink(cmd, cmd["tool"].as_str().unwrap_or("pen"))?,
+            "ink" => return self.draw_ink(cmd, cmd["tool"].as_str().unwrap_or("pen")),
             "pen" | "pen2" | "pen3" | "pen4" | "pen5" | "pen6" | "pen7" | "eraser" => {
-                self.draw_ink(cmd, short)?
+                return self.draw_ink(cmd, short);
             }
-            "text1" if cmd["points"].is_array() => self.draw_ink(cmd, short)?,
+            "text1" if cmd["points"].is_array() => return self.draw_ink(cmd, short),
             _ => {
                 // Validate before storing a shape that must be replayable on every redraw.
                 let mut scratch =
@@ -444,10 +465,10 @@ impl Ink {
                 self.shapes.push(cmd.clone());
             }
         }
-        Ok(())
+        Ok(short == "clear")
     }
 
-    fn draw_ink(&mut self, cmd: &Value, tool: &str) -> Result<()> {
+    fn draw_ink(&mut self, cmd: &Value, tool: &str) -> Result<bool> {
         ensure!(
             matches!(
                 tool,
@@ -471,10 +492,18 @@ impl Ink {
             );
         }
         let surface = self.surface.as_mut().unwrap();
+        let mut cleared = false;
         if tool == "text1" {
             let text = cmd["text"].as_str().context("Missing ink text")?;
+            if self.replies.is_none() {
+                self.replies = Some(
+                    Pixmap::new(surface.width(), surface.height())
+                        .context("Failed to allocate reply coverage")?,
+                );
+            }
             draw_label(
                 surface,
+                self.replies.as_mut(),
                 Transform::identity(),
                 self.width,
                 self.height,
@@ -487,12 +516,15 @@ impl Ink {
             let mut paint = color.paint();
             if tool == "eraser" {
                 paint.blend_mode = BlendMode::Clear;
+                if let Some(replies) = &mut self.replies {
+                    cleared = erase_replies(replies, &path, size as f32, &paint);
+                }
             }
             stroke_path(surface, &path, size as f32, &paint, Transform::identity());
         }
         self.positions
             .insert(tool.to_owned(), *path.last().unwrap());
-        Ok(())
+        Ok(cleared)
     }
 
     pub fn paint(&self, pixmap: &mut Pixmap, width: i32, height: i32) -> Result<()> {
@@ -610,6 +642,7 @@ impl Ink {
                 if let Some(text) = label {
                     draw_label(
                         pixmap,
+                        None,
                         transform,
                         self.width,
                         self.height,
@@ -664,6 +697,7 @@ impl Ink {
                 let anchor = cmd.get("at").or_else(|| cmd.get("origin")).unwrap_or(cmd);
                 draw_label(
                     pixmap,
+                    None,
                     transform,
                     self.width,
                     self.height,
@@ -682,6 +716,7 @@ impl Ink {
 #[allow(clippy::too_many_arguments)]
 fn draw_label(
     pixmap: &mut Pixmap,
+    replies: Option<&mut Pixmap>,
     transform: Transform,
     canvas_w: i32,
     canvas_h: i32,
@@ -741,6 +776,9 @@ fn draw_label(
         .pre_translate(x as f32, y as f32)
         .pre_scale(scale as f32, scale as f32);
     pixmap.draw_pixmap(0, 0, chip.as_ref(), &paint, placed, None);
+    if let Some(replies) = replies {
+        replies.draw_pixmap(0, 0, chip.as_ref(), &paint, placed, None);
+    }
     Ok(())
 }
 

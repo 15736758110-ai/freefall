@@ -337,7 +337,10 @@ impl GnomeOverlay {
             match request {
                 Request::Apply(cmd, reply) => {
                     let res = match self.ink.apply(&cmd) {
-                        Ok(()) => self.redraw().await.map(|()| 0),
+                        Ok(cleared) => self
+                            .redraw()
+                            .await
+                            .map(|()| crate::renderer::Applied { cleared, step: 0 }),
                         Err(e) => Err(e),
                     };
                     let _ = reply.send(res);
@@ -345,6 +348,14 @@ impl GnomeOverlay {
                 Request::Status(text, tone, reply) => {
                     self.ink.set_status(text, tone);
                     let _ = reply.send(self.redraw().await);
+                }
+                Request::Visible(_, reply) => {
+                    let _ = reply.send(Ok(()));
+                }
+                Request::Retarget(_, reply) => {
+                    let _ = reply.send(Err(anyhow!(
+                        "Cannot move a GNOME overlay to a Wayland output"
+                    )));
                 }
                 Request::Reset(reply) => {
                     self.ink.reset();

@@ -1,7 +1,7 @@
 //! Feed test commands into the production backend on a private Sway display.
 use std::{env, process::Command};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use freefall::{backend::Backend, options::Options};
 use serde_json::{Value, json};
@@ -33,8 +33,25 @@ async fn main() -> Result<()> {
     ensure!(backend.screen.ink, "Layer shell required");
     let mut lines = BufReader::new(io::stdin()).lines();
     while let Some(line) = lines.next_line().await? {
-        let cmd = serde_json::from_str(&line)?;
-        let result = match backend.execute(&cmd).await {
+        let cmd: Value = serde_json::from_str(&line)?;
+        let outcome = if let Some(visible) = cmd["overlay_visible"].as_bool() {
+            backend
+                .renderer
+                .as_ref()
+                .context("Missing overlay")?
+                .set_visible(visible)
+                .await
+        } else if cmd["reopen_overlay"] == true {
+            backend
+                .renderer
+                .as_ref()
+                .context("Missing overlay")?
+                .retarget("HEADLESS-1")
+                .await
+        } else {
+            backend.execute(&cmd).await
+        };
+        let result = match outcome {
             Ok(()) => json!({"ok":true}),
             Err(e) => json!({"ok":false,"error":format!("{e:#}")}),
         };

@@ -24,13 +24,17 @@ pub use windows_overlay::WinOverlay;
 mod linux {
     use std::{
         env,
+        fs::File,
         io::{ErrorKind, Write},
         os::fd::AsFd,
     };
 
     use anyhow::{Context as _, Result, anyhow, ensure};
     use tiny_skia::Pixmap;
-    use tokio::{io::unix::AsyncFd, sync::mpsc};
+    use tokio::{
+        io::unix::AsyncFd,
+        sync::{mpsc, oneshot},
+    };
     use wayland_client::{
         Connection, Dispatch, EventQueue, QueueHandle,
         backend::WaylandError,
@@ -273,6 +277,7 @@ mod linux {
         fractional: Option<WpFractionalScaleV1>,
         shm: WlShm,
         ink: Ink,
+        visible: bool,
     }
 
     pub fn layer_shell_version() -> Result<u32> {
@@ -286,8 +291,25 @@ mod linux {
         })
     }
 
+    fn frame_file(ink: &Ink, visible: bool, width: u32, height: u32) -> Result<File> {
+        let mut file = match env::var_os("XDG_RUNTIME_DIR") {
+            Some(dir) => tempfile::tempfile_in(dir)?,
+            None => tempfile::tempfile()?,
+        };
+        if visible {
+            let mut pixmap =
+                Pixmap::new(width, height).context("Failed to allocate overlay buffer")?;
+            ink.paint(&mut pixmap, width as i32, height as i32)?;
+            file.write_all(&pixmap_to_bgra(&pixmap))?;
+        } else {
+            // A fresh file reads as transparent ARGB without painting or copying pixels.
+            file.set_len(u64::from(width) * u64::from(height) * 4)?;
+        }
+        Ok(file)
+    }
+
     impl Overlay {
-        pub fn open(screen: Screen, target: Option<&OutputTarget>) -> Result<Self> {
+        pub fn open(screen: Screen, target: Option<&OutputTarget>, visible: bool) -> Result<Self> {
             let conn = Connection::connect_to_env()?;
             let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
             let q = queue.handle();
@@ -382,14 +404,22 @@ mod linux {
                 fractional,
                 shm,
                 ink: Ink::new(screen.width, screen.height),
+                visible,
             };
-            overlay.redraw()?;
+            overlay.redraw(visible)?;
             overlay.queue.roundtrip(&mut overlay.state)?;
             ensure!(!overlay.state.closed, "Compositor rejected the overlay");
             Ok(overlay)
         }
 
-        fn redraw(&mut self) -> Result<()> {
+        fn redraw_ink(&mut self) -> Result<()> {
+            if self.visible {
+                self.redraw(true)?;
+            }
+            Ok(())
+        }
+
+        fn redraw(&mut self, visible: bool) -> Result<()> {
             let (logical_w, logical_h) = self.state.dimensions;
             ensure!(
                 logical_w > 0
@@ -408,20 +438,10 @@ mod linux {
                 "Invalid scaled overlay dimensions"
             );
             let (w, h) = (buf_w as i32, buf_h as i32);
-            let mut pixmap =
-                Pixmap::new(buf_w, buf_h).context("Failed to allocate overlay buffer")?;
-            self.ink.paint(&mut pixmap, w, h)?;
-            let data = pixmap_to_bgra(&pixmap);
+            let file = frame_file(&self.ink, visible, buf_w, buf_h)?;
             let stride = w * 4;
-            let mut file = match env::var_os("XDG_RUNTIME_DIR") {
-                Some(dir) => tempfile::tempfile_in(dir)?,
-                None => tempfile::tempfile()?,
-            };
-            file.write_all(&data)?;
             let q = self.queue.handle();
-            let pool = self
-                .shm
-                .create_pool(file.as_fd(), data.len() as i32, &q, ());
+            let pool = self.shm.create_pool(file.as_fd(), stride * h, &q, ());
             let buffer = pool.create_buffer(0, w, h, stride, wl_shm::Format::Argb8888, &q, ());
             pool.destroy();
             self.surface.attach(Some(&buffer), 0, 0);
@@ -429,19 +449,44 @@ mod linux {
                 .damage(0, 0, logical_w as i32, logical_h as i32);
             self.surface.commit();
             self.queue.flush()?;
+            self.visible = visible;
             self.state.resized = false;
             Ok(())
         }
 
-        pub async fn run(mut self, mut requests: mpsc::Receiver<Request>) -> Result<()> {
+        pub async fn run(
+            mut self,
+            screen: Screen,
+            mut requests: mpsc::Receiver<Request>,
+        ) -> Result<()> {
+            // Keep the command queue across surfaces so every renderer clone follows the switch.
+            while let Some((name, reply)) = self.serve(&mut requests).await? {
+                match Self::open(screen, Some(&OutputTarget::Name(name)), self.visible) {
+                    Ok(next) => {
+                        self = next;
+                        let _ = reply.send(Ok(()));
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        async fn serve(
+            &mut self,
+            requests: &mut mpsc::Receiver<Request>,
+        ) -> Result<Option<(String, oneshot::Sender<Result<()>>)>> {
             let fd = self.conn.as_fd().try_clone_to_owned()?;
             // SAFETY: AsyncFd exclusively owns this duplicate for the entire registration.
             let socket = unsafe { AsyncFd::register(fd)? };
-            loop {
+            let next = loop {
                 self.queue.dispatch_pending(&mut self.state)?;
                 ensure!(!self.state.closed, "Overlay closed by the compositor");
                 if self.state.resized {
-                    self.redraw()?;
+                    self.redraw(self.visible)?;
                 }
                 self.queue.flush()?;
                 let Some(read) = self.queue.prepare_read() else {
@@ -451,6 +496,8 @@ mod linux {
                     ready = socket.readable() => {
                         let mut ready = ready?;
                         match read.read() {
+                            // libwayland can report success on EAGAIN or consume only internal events.
+                            Ok(0) if rustix::io::ioctl_fionread(socket.get_ref())? == 0 => ready.clear_ready(),
                             Ok(_) => {}
                             Err(WaylandError::Io(e)) if e.kind()==ErrorKind::WouldBlock => ready.clear_ready(),
                             Err(e) => return Err(e.into()),
@@ -459,18 +506,23 @@ mod linux {
                     request = requests.recv() => {
                         drop(read);
                         match request {
-                            None => break,
+                            None => break None,
+                            Some(Request::Retarget(name,reply)) => break Some((name,reply)),
+                            Some(Request::Visible(visible,reply)) => {
+                                let result = if self.visible == visible { Ok(()) } else { self.redraw(visible) };
+                                let _ = reply.send(result);
+                            }
                             Some(Request::Apply(cmd,reply)) => {
-                                let result = self.ink.apply(&cmd).and_then(|_|self.redraw()).map(|_|0);
+                                let result = self.ink.apply(&cmd).and_then(|cleared| self.redraw_ink().map(|_| crate::renderer::Applied { cleared, step: 0 }));
                                 let _ = reply.send(result);
                             }
                             Some(Request::Status(text,tone,reply)) => {
                                 self.ink.set_status(text,tone);
-                                let _ = reply.send(self.redraw());
+                                let _ = reply.send(self.redraw_ink());
                             }
                             Some(Request::Reset(reply)) => {
                                 self.ink.reset();
-                                let _ = reply.send(self.redraw());
+                                let _ = reply.send(self.redraw_ink());
                             }
                             Some(Request::Frame(reply)) => {
                                 let _ = reply.send(Err(anyhow!("Use grim or PipeWire for Wayland capture")));
@@ -478,7 +530,7 @@ mod linux {
                         }
                     }
                 }
-            }
+            };
             if let Some(fs) = self.fractional.take() {
                 fs.destroy();
             }
@@ -487,8 +539,12 @@ mod linux {
             }
             self.layer.destroy();
             self.surface.destroy();
-            self.queue.flush()?;
-            Ok(())
+            if next.is_some() {
+                self.queue.roundtrip(&mut self.state)?;
+            } else {
+                self.queue.flush()?;
+            }
+            Ok(next)
         }
     }
 
@@ -795,13 +851,18 @@ mod windows_overlay {
                         while let Ok(request) = rx.try_recv() {
                             match request {
                                 Request::Apply(cmd, reply) => {
-                                    let result =
-                                        self.ink.apply(&cmd).and_then(|_| self.redraw()).map(|_| 0);
+                                    let result = self.ink.apply(&cmd).and_then(|cleared| {
+                                        self.redraw()
+                                            .map(|_| crate::renderer::Applied { cleared, step: 0 })
+                                    });
                                     let _ = reply.send(result);
                                 }
                                 Request::Status(text, tone, reply) => {
                                     self.ink.set_status(text, tone);
                                     let _ = reply.send(self.redraw());
+                                }
+                                Request::Visible(_, reply) => {
+                                    let _ = reply.send(Ok(()));
                                 }
                                 Request::Reset(reply) => {
                                     self.ink.reset();

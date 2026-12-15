@@ -13,10 +13,19 @@ use tokio::{
 
 use crate::{ink::Tone, overlay::OutputTarget, protocol::Screen, sandbox::Sandbox};
 
+#[derive(Debug, Default)]
+pub struct Applied {
+    pub step: u8,
+    pub cleared: bool,
+}
+
 pub(crate) enum Request {
-    Apply(Value, oneshot::Sender<Result<u8>>),
+    Apply(Value, oneshot::Sender<Result<Applied>>),
     Status(String, Tone, oneshot::Sender<Result<()>>),
+    Visible(bool, oneshot::Sender<Result<()>>),
     Reset(oneshot::Sender<Result<()>>),
+    #[cfg(target_os = "linux")]
+    Retarget(String, oneshot::Sender<Result<()>>),
     Frame(oneshot::Sender<Result<Vec<u8>>>),
 }
 
@@ -24,8 +33,13 @@ pub(crate) enum Request {
 pub struct Renderer(mpsc::Sender<Request>);
 
 impl Renderer {
+    pub(crate) fn channel() -> (Self, mpsc::Receiver<Request>) {
+        let (send, requests) = mpsc::channel(8);
+        (Self(send), requests)
+    }
+
     pub fn sandbox(demo: bool) -> Result<Self> {
-        let (send, mut requests) = mpsc::channel(8);
+        let (renderer, mut requests) = Self::channel();
         thread::Builder::new()
             .name("sandbox".into())
             .spawn(move || {
@@ -42,6 +56,14 @@ impl Renderer {
                             sandbox.ink.set_status(text, tone);
                             let _ = reply.send(Ok(()));
                         }
+                        Request::Visible(_visible, reply) => {
+                            let _ = reply.send(Ok(()));
+                        }
+                        #[cfg(target_os = "linux")]
+                        Request::Retarget(_, reply) => {
+                            let _ =
+                                reply.send(Err(anyhow::anyhow!("Sandbox has no Wayland output")));
+                        }
                         Request::Reset(reply) => {
                             sandbox = Sandbox::new(demo);
                             let _ = reply.send(Ok(()));
@@ -49,7 +71,7 @@ impl Renderer {
                     }
                 }
             })?;
-        Ok(Self(send))
+        Ok(renderer)
     }
 
     #[cfg(target_os = "linux")]
@@ -57,7 +79,7 @@ impl Renderer {
         use crate::{ink::Ink, x11_overlay::X11Overlay};
         use tiny_skia::Pixmap;
 
-        let (send, mut requests) = mpsc::channel(8);
+        let (renderer, mut requests) = Self::channel();
         let (started, ready) = oneshot::channel();
         thread::Builder::new()
             .name("x11-overlay".into())
@@ -73,7 +95,11 @@ impl Renderer {
                     return;
                 }
                 let mut ink = Ink::new(screen.width, screen.height);
-                let redraw = |overlay: &mut X11Overlay, ink: &Ink| -> Result<()> {
+                let mut visible = true;
+                let redraw = |overlay: &mut X11Overlay, ink: &Ink, visible: bool| -> Result<()> {
+                    if !visible {
+                        return overlay.hide();
+                    }
                     let mut pixels =
                         Pixmap::new(size.0, size.1).context("Cannot allocate X11 ink buffer")?;
                     ink.paint(&mut pixels, size.0 as i32, size.1 as i32)?;
@@ -82,12 +108,27 @@ impl Renderer {
                 while let Some(request) = requests.blocking_recv() {
                     match request {
                         Request::Apply(cmd, reply) => {
-                            let result = ink.apply(&cmd).and_then(|_| redraw(&mut overlay, &ink));
-                            let _ = reply.send(result.map(|()| 0));
+                            let result = ink.apply(&cmd).and_then(|cleared| {
+                                redraw(&mut overlay, &ink, visible)?;
+                                Ok(Applied { cleared, step: 0 })
+                            });
+                            let _ = reply.send(result);
                         }
                         Request::Status(text, tone, reply) => {
                             ink.set_status(text, tone);
-                            let _ = reply.send(redraw(&mut overlay, &ink));
+                            let _ = reply.send(redraw(&mut overlay, &ink, visible));
+                        }
+                        Request::Visible(next, reply) => {
+                            let result = redraw(&mut overlay, &ink, next);
+                            if result.is_ok() {
+                                visible = next;
+                            }
+                            let _ = reply.send(result);
+                        }
+                        Request::Retarget(_, reply) => {
+                            let _ = reply.send(Err(anyhow::anyhow!(
+                                "Cannot move an X11 overlay to a Wayland output"
+                            )));
                         }
                         Request::Reset(reply) => {
                             ink.reset();
@@ -103,21 +144,21 @@ impl Renderer {
         timeout(Duration::from_secs(4), ready)
             .await
             .context("X11 overlay startup timed out")???;
-        Ok(Self(send))
+        Ok(renderer)
     }
 
     #[cfg(target_os = "linux")]
     pub async fn wayland(screen: Screen, target: Option<OutputTarget>) -> Result<Self> {
-        let (send, requests) = mpsc::channel(8);
+        let (renderer, requests) = Self::channel();
         let (started, ready) = oneshot::channel();
         let runtime = Handle::current();
         thread::Builder::new()
             .name("overlay".into())
             .spawn(
-                move || match crate::overlay::Overlay::open(screen, target.as_ref()) {
+                move || match crate::overlay::Overlay::open(screen, target.as_ref(), true) {
                     Ok(overlay) => {
                         if started.send(Ok(())).is_ok()
-                            && let Err(e) = runtime.block_on(overlay.run(requests))
+                            && let Err(e) = runtime.block_on(overlay.run(screen, requests))
                         {
                             eprintln!("[OVERLAY] {e:#}");
                         }
@@ -130,7 +171,7 @@ impl Renderer {
         timeout(Duration::from_secs(4), ready)
             .await
             .context("Overlay startup timed out")???;
-        Ok(Self(send))
+        Ok(renderer)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -140,7 +181,7 @@ impl Renderer {
 
     #[cfg(target_os = "linux")]
     pub async fn gnome_dbus(screen: Screen, rect: Option<(i32, i32, u32, u32)>) -> Result<Self> {
-        let (send, requests) = mpsc::channel(8);
+        let (renderer, requests) = Self::channel();
         let (started, ready) = oneshot::channel();
         let runtime = Handle::current();
         thread::Builder::new()
@@ -162,7 +203,7 @@ impl Renderer {
         timeout(Duration::from_secs(4), ready)
             .await
             .context("GNOME overlay startup timed out")???;
-        Ok(Self(send))
+        Ok(renderer)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -176,7 +217,7 @@ impl Renderer {
         offset: (i32, i32),
         dimensions: (u32, u32),
     ) -> Result<Self> {
-        let (send, requests) = mpsc::channel(8);
+        let (renderer, requests) = Self::channel();
         let (started, ready) = oneshot::channel();
         let runtime = Handle::current();
         thread::Builder::new()
@@ -198,7 +239,7 @@ impl Renderer {
         timeout(Duration::from_secs(4), ready)
             .await
             .context("Windows overlay startup timed out")???;
-        Ok(Self(send))
+        Ok(renderer)
     }
 
     #[cfg(not(windows))]
@@ -225,7 +266,7 @@ impl Renderer {
         .context("Renderer timed out")?
     }
 
-    pub async fn apply(&self, cmd: &Value) -> Result<u8> {
+    pub async fn apply(&self, cmd: &Value) -> Result<Applied> {
         self.request(|reply| Request::Apply(cmd.clone(), reply))
             .await
     }
@@ -235,8 +276,21 @@ impl Renderer {
             .await
     }
 
+    pub async fn set_visible(&self, visible: bool) -> Result<()> {
+        self.request(|reply| Request::Visible(visible, reply)).await
+    }
+
     pub async fn frame(&self) -> Result<Vec<u8>> {
         self.request(Request::Frame).await
+    }
+
+    pub async fn retarget(&self, output: &str) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        return self
+            .request(|reply| Request::Retarget(output.to_owned(), reply))
+            .await;
+        #[cfg(not(target_os = "linux"))]
+        bail!("Wayland output {output} is only supported on Linux")
     }
 
     pub async fn reset(&self) -> Result<()> {

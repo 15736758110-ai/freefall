@@ -66,6 +66,8 @@ pub struct Session<'a> {
     outgoing: mpsc::Sender<Packet>,
     ready: watch::Sender<bool>,
     last_frame: watch::Sender<Option<Instant>>,
+    // FIFO renderer replies can wake the command and local clear futures in either order.
+    speech: tokio::sync::Mutex<()>,
     observer: Option<mpsc::UnboundedSender<SessionEvent>>,
 }
 
@@ -80,6 +82,7 @@ pub fn pair<'a>(opts: &'a Options, trace: &'a Trace) -> (Session<'a>, mpsc::Rece
         outgoing,
         ready,
         last_frame: watch::channel(None).0,
+        speech: tokio::sync::Mutex::new(()),
         observer: None,
     };
     (
@@ -110,6 +113,14 @@ pub fn log(trace: &Trace, message: &str) {
     trace.record("ui", &json!({"message":message}));
 }
 
+impl Transport {
+    pub(crate) fn clear_speech(self) {
+        if self == Self::Rust {
+            println!("[SKYDIVE CLEAR]");
+        }
+    }
+}
+
 impl Session<'_> {
     pub fn with_observer(mut self, observer: mpsc::UnboundedSender<SessionEvent>) -> Self {
         self.observer = Some(observer);
@@ -119,6 +130,12 @@ impl Session<'_> {
     fn notify(&self, event: SessionEvent) {
         if let Some(observer) = &self.observer {
             let _ = observer.send(event);
+        }
+    }
+
+    fn disconnected(&self, reason: impl std::fmt::Display) {
+        if self.opts.transport() == Transport::Rust {
+            println!("[DISCONNECTED] {reason}");
         }
     }
 
@@ -190,6 +207,7 @@ impl Session<'_> {
                 "dc_open" => self.trace.record("channel", &json!({"state":"open"})),
                 "dc_closed" => {
                     self.trace.record("channel", &json!({"state":"closed"}));
+                    self.disconnected("Data channel closed");
                     break;
                 }
                 "sent" => {
@@ -224,7 +242,10 @@ impl Session<'_> {
                         }
                         "session.closed" => {
                             let reason = event["reason"].as_str().unwrap_or_default();
-                            if !reason.is_empty() {
+                            if reason.is_empty() {
+                                self.disconnected("Session closed");
+                            } else {
+                                self.disconnected(format_args!("Session closed ({reason})"));
                                 self.notify(SessionEvent::Log(format!("Session closed: {reason}")));
                             }
                             ensure!(
@@ -303,7 +324,12 @@ impl Session<'_> {
                     backend.execute(&event).await?;
                     self.notify(SessionEvent::Cleared);
                 }
-                "audio_clear" if readback.is_some() => readback = Some(Readback::start()),
+                "audio_clear" => {
+                    self.opts.transport().clear_speech();
+                    if readback.is_some() {
+                        readback = Some(Readback::start());
+                    }
+                }
                 "computer.commands" => {
                     let mut results = Vec::new();
                     let mut stop = false;
@@ -320,6 +346,12 @@ impl Session<'_> {
                         let cmd = &update["command"];
                         let kind = cmd["type"].as_str().unwrap_or_default();
                         stop |= matches!(kind, "computer.stop" | "computer.hangup");
+                        let reply = kind == "computer.ink" && cmd["tool"] == "text1";
+                        let _speech = if reply && self.opts.transport() == Transport::Rust {
+                            Some(self.speech.lock().await)
+                        } else {
+                            None
+                        };
                         let fresh = self.fresh();
                         if !fresh {
                             backend.discard_pending_gesture();
@@ -344,7 +376,7 @@ impl Session<'_> {
                                 self.send(json!({"kind":"failed","message":message}))
                                     .await?;
                             }
-                        } else if kind == "computer.ink" && cmd["tool"] == "text1" {
+                        } else if reply {
                             let text = cmd["text"].as_str().unwrap_or_default();
                             if self.opts.transport() == Transport::Rust {
                                 println!("[SKYDIVE TEXT] {text}");
@@ -372,14 +404,12 @@ impl Session<'_> {
                             .await?;
                     }
                     if stop || self.opts.sandbox_task() && backend.step == 3 {
-                        println!(
-                            "[DONE] {}",
-                            if stop {
-                                "Session ended by model"
-                            } else {
-                                "Both targets clicked"
-                            }
-                        );
+                        if stop {
+                            self.disconnected("Remote hangup");
+                            println!("[DONE] Session ended by model");
+                        } else {
+                            println!("[DONE] Both targets clicked");
+                        }
                         sleep(Duration::from_millis(250)).await;
                         break;
                     }
@@ -390,11 +420,26 @@ impl Session<'_> {
         Ok(())
     }
 
+    async fn clear_overlay(&self, renderer: Option<&Renderer>) -> Result<()> {
+        let _speech = self.speech.lock().await;
+        let result = match renderer {
+            Some(renderer) => renderer
+                .apply(&json!({"type":"annotations.clear"}))
+                .await
+                .map(|_| ()),
+            None => Ok(()),
+        };
+        self.opts.transport().clear_speech();
+        result
+    }
+
     async fn terminal(&self, renderer: Option<Renderer>) -> Result<()> {
         self.ready.subscribe().wait_for(|ready| *ready).await?;
-        println!("[READY] Enter an instruction, /clear to erase drawings, or /quit to disconnect.");
+        println!(
+            "[READY] Enter an instruction, /overlay off or /overlay on to hide or show Wayland ink, /clear to erase drawings, or /quit to disconnect."
+        );
         // A blocking Tokio stdin read would hold runtime shutdown open on SIGINT.
-        let (tx, mut lines) = mpsc::channel(16);
+        let (tx, lines) = mpsc::channel(16);
         std::thread::Builder::new()
             .name("terminal".into())
             .spawn(move || {
@@ -404,12 +449,23 @@ impl Session<'_> {
                     }
                 }
             })?;
+        self.terminal_lines(renderer, lines).await
+    }
+
+    async fn terminal_lines(
+        &self,
+        renderer: Option<Renderer>,
+        mut lines: mpsc::Receiver<io::Result<String>>,
+    ) -> Result<()> {
         while let Some(line) = lines.recv().await {
             match line?.trim() {
                 "/quit" => break,
-                "/clear" => {
-                    if let Some(renderer) = &renderer {
-                        renderer.apply(&json!({"type":"annotations.clear"})).await?;
+                "/clear" => self.clear_overlay(renderer.as_ref()).await?,
+                command @ ("/overlay off" | "/overlay on") => {
+                    if let Some(renderer) = &renderer
+                        && let Err(error) = renderer.set_visible(command == "/overlay on").await
+                    {
+                        eprintln!("[OVERLAY] Visibility change failed: {error:#}");
                     }
                 }
                 "" => {}
@@ -430,8 +486,9 @@ impl Session<'_> {
             match command {
                 ControlCommand::Disconnect => break,
                 ControlCommand::ClearOverlay => {
-                    if let Some(renderer) = &renderer {
-                        let _ = renderer.apply(&json!({"type":"annotations.clear"})).await;
+                    if let Err(e) = self.clear_overlay(renderer.as_ref()).await {
+                        self.notify(SessionEvent::Log(format!("Clear overlay failed: {e:#}")));
+                    } else if let Some(renderer) = &renderer {
                         let _ = renderer.status("", Tone::Info).await;
                     }
                     self.notify(SessionEvent::Cleared);
@@ -516,6 +573,213 @@ mod tests {
             .send(json!({"kind":"dc_recv","raw":event.to_string()}))
             .await?;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn terminal_toggles_overlay_locally_with_or_without_a_renderer() -> Result<()> {
+        use crate::renderer::Request;
+        let opts = Options::parse_from(["freefall", "--interactive"]);
+        let trace = Trace::default();
+        let (session, _, mut peer) = pair(&opts, &trace);
+        for enabled in [true, false] {
+            let (renderer, mut requests) = Renderer::channel();
+            let (tx, lines) = mpsc::channel(3);
+            for line in [" /overlay off ", "/overlay on", "/quit"] {
+                tx.send(Ok(line.to_owned())).await?;
+            }
+            let terminal = session.terminal_lines(enabled.then_some(renderer), lines);
+            let replies = async {
+                let mut changes = Vec::new();
+                while let Some(request) = requests.recv().await {
+                    let Request::Visible(visible, reply) = request else {
+                        panic!("Unexpected renderer request")
+                    };
+                    changes.push(visible);
+                    reply.send(Ok(())).unwrap();
+                }
+                changes
+            };
+            let (result, changes) = tokio::join!(terminal, replies);
+            result?;
+            if enabled {
+                assert_eq!(changes, [false, true]);
+            } else {
+                assert!(changes.is_empty());
+            }
+            assert!(peer.outgoing.try_recv().is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_stdout_marks_speech_clears_and_disconnects() -> Result<()> {
+        const CHILD: &str = "FREEFALL_STDOUT_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "session::tests::native_stdout_marks_speech_clears_and_disconnects",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()?;
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8(output.stdout)?;
+            let (native, chrome) = stdout
+                .split_once("testing --ui")
+                .context("Chrome session missing")?;
+            let (native, queued) = native.split_once("testing queued clear").unwrap();
+            assert_eq!(
+                queued
+                    .lines()
+                    .filter(|s| s.starts_with("[SKYDIVE ") || *s == "acknowledging clear")
+                    .collect::<Vec<_>>(),
+                [
+                    "[SKYDIVE TEXT] queued",
+                    "acknowledging clear",
+                    "[SKYDIVE CLEAR]"
+                ],
+                "{stdout}"
+            );
+            assert_eq!(
+                native.lines().filter(|s| *s == "[SKYDIVE CLEAR]").count(),
+                8,
+                "{stdout}"
+            );
+            assert!(!chrome.contains("[SKYDIVE CLEAR]"), "{stdout}");
+            assert_eq!(
+                native
+                    .lines()
+                    .filter(|s| s.starts_with("[DISCONNECTED]"))
+                    .collect::<Vec<_>>(),
+                [
+                    "[DISCONNECTED] Data channel closed",
+                    "[DISCONNECTED] Session closed",
+                    "[DISCONNECTED] Session closed (idle_timeout)",
+                    "[DISCONNECTED] Session closed",
+                    "[DISCONNECTED] Session closed (server_error)",
+                    "[DISCONNECTED] Remote hangup",
+                    "[DISCONNECTED] Remote hangup",
+                ],
+                "{stdout}"
+            );
+            assert!(!chrome.contains("[DISCONNECTED]"), "{stdout}");
+            return Ok(());
+        }
+        for mode in ["--interactive", "--ui"] {
+            println!("testing {mode}");
+            let opts = Options::parse_from(["freefall", mode]);
+            let trace = Trace::default();
+            let mut backend = Backend::open(&opts).await?;
+            {
+                let (session, events, peer) = pair(&opts, &trace);
+                peer.incoming.send(json!({"kind":"dc_closed"})).await?;
+                drop(peer);
+                session.receive(events, mpsc::channel(1).0).await?;
+            }
+            for event in [
+                json!({"type":"session.closed"}),
+                json!({"type":"session.closed","reason":"idle_timeout"}),
+                json!({"type":"session.closed","reason":""}),
+                json!({"type":"session.closed","reason":"server_error"}),
+            ] {
+                let (session, events, peer) = pair(&opts, &trace);
+                let is_error = event["reason"] == "server_error";
+                receive(&peer, event).await?;
+                drop(peer);
+                let result = session.receive(events, mpsc::channel(1).0).await;
+                if is_error {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        "Skydive closed the session (server_error)"
+                    );
+                } else {
+                    result?;
+                }
+            }
+            let (session, _, _peer) = pair(&opts, &trace);
+            session.last_frame.send_replace(Some(Instant::now()));
+            let (tx, rx) = mpsc::channel(3);
+            tx.send(json!({"type":"annotations.clear"})).await?;
+            tx.send(json!({"type":"audio_clear"})).await?;
+            tx.send(json!({"type":"computer.commands","updates":[
+                {"op":"ready","command_id":"invalid","command":{"type":"computer.ink","tool":"eraser","points":[]}},
+                {"op":"ready","command_id":"first","command":{"type":"computer.ink","tool":"text1","points":[[64,32]],"text":"first"}},
+                {"op":"ready","command_id":"miss","command":{"type":"computer.ink","tool":"eraser","points":[[900,600]]}},
+                {"op":"ready","command_id":"erase","command":{"type":"computer.ink","tool":"eraser","points":[[80,60]]}},
+                {"op":"ready","command_id":"second","command":{"type":"text1","points":[[64,160]],"text":"second"}},
+                {"op":"ready","command_id":"erase-short","command":{"type":"drawing.eraser","points":[[80,190]]}},
+                {"op":"ready","command_id":"clear","command":{"type":"annotations.clear"}},
+                {"op":"ready","command_id":"clear-short","command":{"type":"drawing.clear"}},
+                {"op":"ready","command_id":"hangup","command":{"type":"computer.hangup"}}
+            ]})).await?;
+            drop(tx);
+            session.commands(&mut backend, rx).await?;
+            backend.reset().await;
+            let (tx, rx) = mpsc::channel(1);
+            tx.send(json!({"type":"computer.commands","updates":[
+                {"op":"ready","command_id":"stop","command":{"type":"computer.stop"}}
+            ]}))
+            .await?;
+            drop(tx);
+            session.commands(&mut backend, rx).await?;
+            let (closed, requests) = Renderer::channel();
+            drop(requests);
+            let (tx, rx) = mpsc::channel(2);
+            tx.send(ControlCommand::ClearOverlay).await?;
+            tx.send(ControlCommand::Disconnect).await?;
+            let (observer, mut events) = mpsc::unbounded_channel();
+            session
+                .with_observer(observer)
+                .control(rx, Some(closed), backend.screen)
+                .await?;
+            assert!(
+                matches!(events.try_recv()?, SessionEvent::Log(message) if message.contains("Renderer unavailable"))
+            );
+            assert!(matches!(events.try_recv()?, SessionEvent::Cleared));
+            if opts.transport() == Transport::Rust {
+                println!("testing queued clear");
+                queued_clear(&opts, &trace, &mut backend).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn queued_clear(opts: &Options, trace: &Trace, backend: &mut Backend) -> Result<()> {
+        use crate::renderer::{Applied, Request};
+        let (renderer, mut requests) = Renderer::channel();
+        backend.renderer = Some(renderer.clone());
+        let (session, _, _peer) = pair(opts, trace);
+        session.last_frame.send_replace(Some(Instant::now()));
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(json!({"type":"computer.commands","updates":[
+            {"op":"ready","command_id":"queued","command":{"type":"computer.ink","tool":"text1","points":[[64,32]],"text":"queued"}}
+        ]})).await?;
+        drop(tx);
+        let mut commands = std::pin::pin!(session.commands(backend, rx));
+        assert!(futures_util::poll!(&mut commands).is_pending());
+        let Request::Apply(text, applied) = requests.try_recv()? else {
+            panic!()
+        };
+        assert_eq!(text["tool"], "text1");
+        let mut clear = std::pin::pin!(session.clear_overlay(Some(&renderer)));
+        assert!(futures_util::poll!(&mut clear).is_pending());
+        assert!(requests.try_recv().is_err());
+        applied.send(Ok(Applied::default())).unwrap();
+        commands.await?;
+        assert!(futures_util::poll!(&mut clear).is_pending());
+        let Request::Apply(cmd, applied) = requests.try_recv()? else {
+            panic!()
+        };
+        assert_eq!(cmd["type"], "annotations.clear");
+        println!("acknowledging clear");
+        applied
+            .send(Ok(Applied {
+                cleared: true,
+                step: 0,
+            }))
+            .unwrap();
+        clear.await
     }
 
     #[tokio::test]

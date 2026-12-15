@@ -8,6 +8,7 @@ use crate::{
     cursor::Cursor,
     ink::{Color, Ink, TextBlock, is_drawing},
     protocol::Screen,
+    renderer::Applied,
 };
 
 pub const SCREEN: Screen = Screen {
@@ -37,10 +38,11 @@ impl Sandbox {
         }
     }
 
-    pub fn execute(&mut self, command: &Value) -> Result<u8> {
+    pub fn execute(&mut self, command: &Value) -> Result<Applied> {
         let kind = command["type"].as_str().context("Missing command type")?;
+        let mut cleared = false;
         match kind {
-            _ if is_drawing(kind) => self.ink.apply(command)?,
+            _ if is_drawing(kind) => cleared = self.ink.apply(command)?,
             "computer.move" | "computer.click" => {
                 self.cursor = self.cursor.target(command, SCREEN)?;
                 if kind == "computer.click" {
@@ -69,7 +71,10 @@ impl Sandbox {
             | "computer.sleep" => {}
             _ => bail!("Unsupported sandbox command: {kind}"),
         }
-        Ok(self.step)
+        Ok(Applied {
+            step: self.step,
+            cleared,
+        })
     }
 
     pub fn frame(&mut self) -> Result<Vec<u8>> {
@@ -223,20 +228,26 @@ mod tests {
     fn only_clicks_inside_the_current_button_advance() -> Result<()> {
         let mut sandbox = Sandbox::new(true);
         assert_eq!(
-            sandbox.execute(&json!({"type":"computer.click","x":960,"y":480}))?,
+            sandbox
+                .execute(&json!({"type":"computer.click","x":960,"y":480}))?
+                .step,
             1
         );
         assert_eq!(
-            sandbox.execute(
-                &json!({"type":"computer.move","x":{"absolute":310},"y":{"absolute":360}})
-            )?,
+            sandbox
+                .execute(
+                    &json!({"type":"computer.move","x":{"absolute":310},"y":{"absolute":360}})
+                )?
+                .step,
             1
         );
-        assert_eq!(sandbox.execute(&json!({"type":"computer.click"}))?, 2);
+        assert_eq!(sandbox.execute(&json!({"type":"computer.click"}))?.step, 2);
         assert_eq!(
-            sandbox.execute(
-                &json!({"type":"computer.click","x":{"absolute":960},"y":{"absolute":480}})
-            )?,
+            sandbox
+                .execute(
+                    &json!({"type":"computer.click","x":{"absolute":960},"y":{"absolute":480}})
+                )?
+                .step,
             3
         );
         assert!(sandbox.frame()?.starts_with(&[0xff, 0xd8]));
