@@ -164,21 +164,104 @@ class SandboxBackend(BaseBackend):
         return "succeeded", None
 
 
+WTYPE_KEY_MAP: dict[str, str] = {
+    "enter": "Return",
+    "return": "Return",
+    "backspace": "BackSpace",
+    "tab": "Tab",
+    "escape": "Escape",
+    "esc": "Escape",
+    "space": "space",
+    "delete": "Delete",
+    "up": "Up",
+    "down": "Down",
+    "left": "Left",
+    "right": "Right",
+    "home": "Home",
+    "end": "End",
+    "pageup": "Prior",
+    "pagedown": "Next",
+    "page_up": "Prior",
+    "page_down": "Next",
+}
+
+WTYPE_MOD_MAP: dict[str, str] = {
+    "ctrl": "ctrl",
+    "control": "ctrl",
+    "shift": "shift",
+    "alt": "alt",
+    "option": "alt",
+    "cmd": "ctrl",
+    "command": "ctrl",
+    "meta": "logo",
+    "super": "logo",
+    "logo": "logo",
+}
+
+
 class LinuxDesktopBackend(BaseBackend):
     """
     Real Linux desktop backend: captures screen via grim (Wayland),
-    and executes input via xdotool/ydotool (or dry-run logging if dry_run=True).
+    and executes input via hyprctl + ydotool + wtype (or xdotool on X11).
     """
 
     def __init__(self, width: int = 1280, height: int = 720, dry_run: bool = True):
-        self.width = width
-        self.height = height
         self.dry_run = dry_run
+        self.wayland = bool(os.environ.get("WAYLAND_DISPLAY")) and shutil.which("grim") is not None
+        self.hyprland = bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")) and shutil.which("hyprctl") is not None
+        self.output_name: Optional[str] = None
+        self.offset_x = 0
+        self.offset_y = 0
         self.screen_w = width
         self.screen_h = height
-        self.wayland = bool(os.environ.get("WAYLAND_DISPLAY")) and shutil.which("grim") is not None
-        self.platform_hint = f"{width}x{height} Linux desktop ({'Wayland' if self.wayland else 'X11'})"
+        self.width = width
+        self.height = height
+        self.cursor_x = width // 2
+        self.cursor_y = height // 2
+        self.held_modifiers: list[str] = []
+
+        self.ydotool_env = os.environ.copy()
+        if "YDOTOOL_SOCKET" not in self.ydotool_env and os.path.exists("/run/ydotoold/socket"):
+            self.ydotool_env["YDOTOOL_SOCKET"] = "/run/ydotoold/socket"
+
+        if self.hyprland:
+            self._detect_hyprland_monitor()
+
+        self.platform_hint = (
+            f"{self.width}x{self.height} Linux desktop (Hyprland/Wayland, native {self.screen_w}x{self.screen_h}; "
+            "use Ctrl for shortcuts like copy/paste/new-tab, no macOS menu bar)"
+            if self.hyprland
+            else f"{self.width}x{self.height} Linux desktop ({'Wayland' if self.wayland else 'X11'})"
+        )
         self._last_jpeg = self._placeholder()
+
+    def _detect_hyprland_monitor(self) -> None:
+        try:
+            raw = subprocess.check_output(["hyprctl", "monitors", "-j"], stderr=subprocess.DEVNULL, timeout=1.5)
+            monitors = json.loads(raw)
+            mon = next((m for m in monitors if m.get("focused")), monitors[0] if monitors else None)
+            if mon:
+                self.output_name = mon.get("name")
+                scale = float(mon.get("scale") or 1.0)
+                self.screen_w = int(round(mon["width"] / scale))
+                self.screen_h = int(round(mon["height"] / scale))
+                self.offset_x = int(mon.get("x", 0))
+                self.offset_y = int(mon.get("y", 0))
+                # Preserve exact monitor aspect ratio targeting ~720px height (even dimensions for H.264)
+                target_h = 720
+                target_w = int(round(self.screen_w * (target_h / self.screen_h)))
+                self.width = target_w + (target_w % 2)
+                self.height = target_h + (target_h % 2)
+                self.cursor_x = self.width // 2
+                self.cursor_y = self.height // 2
+                print(
+                    f"[LINUX] Hyprland monitor {self.output_name}: "
+                    f"{self.screen_w}x{self.screen_h}+{self.offset_x}+{self.offset_y} "
+                    f"-> stream {self.width}x{self.height}",
+                    flush=True,
+                )
+        except Exception as e:
+            print(f"[LINUX] Monitor detect fallback: {e}", flush=True)
 
     def _placeholder(self) -> bytes:
         img = Image.new("RGB", (self.width, self.height), (20, 20, 24))
@@ -189,11 +272,14 @@ class LinuxDesktopBackend(BaseBackend):
     def render_jpeg(self) -> bytes:
         try:
             if self.wayland:
-                raw = subprocess.check_output(
-                    ["grim", "-t", "jpeg", "-q", "75", "-"], stderr=subprocess.DEVNULL, timeout=1.5
-                )
+                cmd = ["grim", "-t", "jpeg", "-q", "75"]
+                if self.output_name:
+                    cmd.extend(["-o", self.output_name])
+                cmd.append("-")
+                raw = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=1.5)
                 img = Image.open(io.BytesIO(raw))
-                self.screen_w, self.screen_h = img.size
+                if not self.hyprland:
+                    self.screen_w, self.screen_h = img.size
                 if img.size != (self.width, self.height):
                     img = img.resize((self.width, self.height), Image.Resampling.BILINEAR)
                     buf = io.BytesIO()
@@ -206,7 +292,50 @@ class LinuxDesktopBackend(BaseBackend):
         return self._last_jpeg
 
     def _scale(self, x: int, y: int) -> tuple[int, int]:
-        return int(x * self.screen_w / self.width), int(y * self.screen_h / self.height)
+        sx = self.offset_x + int(round(x * self.screen_w / self.width))
+        sy = self.offset_y + int(round(y * self.screen_h / self.height))
+        return sx, sy
+
+    def _move_cursor(self, x: int, y: int) -> None:
+        self.cursor_x = max(0, min(self.width - 1, x))
+        self.cursor_y = max(0, min(self.height - 1, y))
+        sx, sy = self._scale(self.cursor_x, self.cursor_y)
+        if self.hyprland:
+            subprocess.run(
+                ["hyprctl", "dispatch", "movecursor", str(sx), str(sy)], stdout=subprocess.DEVNULL, check=False
+            )
+        elif self.wayland and shutil.which("ydotool"):
+            subprocess.run(
+                ["ydotool", "mousemove", "--absolute", "-x", str(sx), "-y", str(sy)],
+                env=self.ydotool_env,
+                check=False,
+            )
+        elif shutil.which("xdotool"):
+            subprocess.run(["xdotool", "mousemove", str(sx), str(sy)], check=False)
+
+    def _ydotool(self, *args: str) -> None:
+        if shutil.which("ydotool"):
+            subprocess.run(["ydotool", *args], env=self.ydotool_env, check=False)
+
+    def _wtype_press(self, key_or_char: str, mods: list[str]) -> None:
+        if not shutil.which("wtype"):
+            return
+        wtype_cmd = ["wtype"]
+        mapped_mods = [WTYPE_MOD_MAP[m.lower()] for m in mods if m.lower() in WTYPE_MOD_MAP]
+        for m in mapped_mods:
+            wtype_cmd.extend(["-M", m])
+        lower = key_or_char.lower()
+        if lower in WTYPE_KEY_MAP:
+            wtype_cmd.extend(["-k", WTYPE_KEY_MAP[lower]])
+        elif len(key_or_char) == 1 and not mapped_mods:
+            wtype_cmd.extend(["--", key_or_char])
+        elif len(key_or_char) == 1:
+            wtype_cmd.extend(["-P", key_or_char, "-p", key_or_char])
+        else:
+            wtype_cmd.extend(["-k", key_or_char])
+        for m in reversed(mapped_mods):
+            wtype_cmd.extend(["-m", m])
+        subprocess.run(wtype_cmd, check=False)
 
     async def execute_command(self, cmd: dict[str, Any]) -> tuple[str, Optional[str]]:
         ctype = cmd.get("type", "")
@@ -214,27 +343,79 @@ class LinuxDesktopBackend(BaseBackend):
             print(f"  [LINUX DRY-RUN] {json.dumps(cmd)}", flush=True)
             return "succeeded", None
 
+        print(f"  [LINUX LIVE] {json.dumps(cmd)}", flush=True)
+
         if ctype == "computer.move":
-            x = cmd.get("x", {}).get("absolute")
-            y = cmd.get("y", {}).get("absolute")
-            if x is not None and y is not None:
-                sx, sy = self._scale(int(x), int(y))
-                if self.wayland and shutil.which("ydotool"):
-                    subprocess.run(["ydotool", "mousemove", "--absolute", "-x", str(sx), "-y", str(sy)], check=False)
-                elif shutil.which("xdotool"):
-                    subprocess.run(["xdotool", "mousemove", str(sx), str(sy)], check=False)
+            x_obj = cmd.get("x", {})
+            y_obj = cmd.get("y", {})
+            nx = int(x_obj["absolute"]) if "absolute" in x_obj else self.cursor_x + int(x_obj.get("relative", 0))
+            ny = int(y_obj["absolute"]) if "absolute" in y_obj else self.cursor_y + int(y_obj.get("relative", 0))
+            self._move_cursor(nx, ny)
         elif ctype == "computer.click":
+            if isinstance(cmd.get("x"), dict) and isinstance(cmd.get("y"), dict):
+                if "absolute" in cmd["x"] and "absolute" in cmd["y"]:
+                    self._move_cursor(int(cmd["x"]["absolute"]), int(cmd["y"]["absolute"]))
             btn = cmd.get("button", "left")
-            if self.wayland and shutil.which("ydotool"):
+            count = int(cmd.get("count") or cmd.get("clicks") or 1)
+            if self.wayland:
                 code = {"left": "0xC0", "right": "0xC1", "middle": "0xC2"}.get(btn, "0xC0")
-                subprocess.run(["ydotool", "click", code], check=False)
+                for _ in range(max(1, count)):
+                    self._ydotool("click", code)
             elif shutil.which("xdotool"):
                 code = {"left": "1", "middle": "2", "right": "3"}.get(btn, "1")
-                subprocess.run(["xdotool", "click", code], check=False)
+                subprocess.run(["xdotool", "click", "--repeat", str(max(1, count)), code], check=False)
+        elif ctype == "computer.drag":
+            frm = cmd.get("from") or {}
+            to = cmd.get("to") or cmd
+            if "x" in frm and "y" in frm:
+                fx = int(frm["x"]["absolute"]) if isinstance(frm["x"], dict) else int(frm["x"])
+                fy = int(frm["y"]["absolute"]) if isinstance(frm["y"], dict) else int(frm["y"])
+                self._move_cursor(fx, fy)
+            if self.wayland:
+                self._ydotool("click", "0x40")
+                await asyncio.sleep(0.05)
+                if "x" in to and "y" in to:
+                    tx = int(to["x"]["absolute"]) if isinstance(to["x"], dict) else int(to["x"])
+                    ty = int(to["y"]["absolute"]) if isinstance(to["y"], dict) else int(to["y"])
+                    self._move_cursor(tx, ty)
+                await asyncio.sleep(0.05)
+                self._ydotool("click", "0x80")
+        elif ctype == "computer.scroll":
+            dx = int(round(float(cmd.get("dx") or cmd.get("delta_x") or 0)))
+            dy = int(round(float(cmd.get("dy") or cmd.get("delta_y") or cmd.get("y") or 0)))
+            if self.wayland:
+                # ydotool mousemove -w uses wheel clicks; scale pixel deltas gently if large
+                wx = max(-10, min(10, dx // 40 if abs(dx) >= 40 else dx))
+                wy = max(-10, min(10, dy // 40 if abs(dy) >= 40 else dy))
+                self._ydotool("mousemove", "-w", "--", str(wx), str(wy))
+        elif ctype == "computer.hold":
+            key = cmd.get("key") or cmd.get("button")
+            if key:
+                if key in ("left", "right", "middle") and self.wayland:
+                    code = {"left": "0x40", "right": "0x41", "middle": "0x42"}[key]
+                    self._ydotool("click", code)
+                elif key not in self.held_modifiers:
+                    self.held_modifiers.append(key)
+        elif ctype == "computer.release":
+            key = cmd.get("key") or cmd.get("button")
+            if key in ("left", "right", "middle") and self.wayland:
+                code = {"left": "0x80", "right": "0x81", "middle": "0x82"}[key]
+                self._ydotool("click", code)
+            elif key and key in self.held_modifiers:
+                self.held_modifiers.remove(key)
+            else:
+                self.held_modifiers.clear()
         elif ctype == "computer.press":
-            ch = cmd.get("character")
-            if ch and shutil.which("xdotool"):
-                subprocess.run(["xdotool", "type", "--clearmodifiers", "--", ch], check=False)
+            target = cmd.get("character") or cmd.get("key") or ""
+            if target:
+                if self.wayland:
+                    self._wtype_press(target, self.held_modifiers)
+                elif shutil.which("xdotool"):
+                    subprocess.run(["xdotool", "type", "--clearmodifiers", "--", target], check=False)
+        elif ctype == "computer.hotkey":
+            keys = cmd.get("keys") or []
+            if isinstance(keys, list) and keys and self.wayland:
+                self._wtype_press(keys[-1], keys[:-1])
         elif ctype == "computer.sleep":
             dur = float(cmd.get("duration") or cmd.get("seconds") or (cmd.get("ms", 100) / 1000.0))
             await asyncio.sleep(min(dur, 2.0))
@@ -326,6 +507,7 @@ def build_html(width: int, height: int, use_mic: bool) -> str:
 <div id="controls">
   <input id="promptInput" placeholder="Send live mid-session text steering (input.text.append)..." />
   <button id="sendBtn">Send</button>
+  <button id="stopBtn" style="background:#c33;">Disconnect</button>
 </div>
 <pre id="log"></pre>
 <script>
@@ -335,6 +517,7 @@ const ctx = canvas.getContext('2d');
 const logEl = document.getElementById('log');
 let ws = null;
 let dc = null;
+let pc = null;
 
 function uiLog(line) {{
   logEl.textContent += line + '\\n';
@@ -392,7 +575,7 @@ async function start() {{
     audioTrack = dest.stream.getAudioTracks()[0];
   }}
 
-  const pc = new RTCPeerConnection();
+  pc = new RTCPeerConnection();
   pc.addTransceiver(audioTrack, {{ direction: 'sendrecv' }});
   const videoTx = pc.addTransceiver(videoTrack, {{ direction: 'sendonly' }});
   const vCaps = RTCRtpSender.getCapabilities('video').codecs;
@@ -467,6 +650,11 @@ function sendPrompt() {{
   uiLog('[USER SEND] ' + text);
 }}
 document.getElementById('sendBtn').onclick = sendPrompt;
+document.getElementById('stopBtn').onclick = () => {{
+  if (dc) dc.close();
+  if (pc) pc.close();
+  uiLog('[USER] Disconnected');
+}};
 document.getElementById('promptInput').addEventListener('keydown', (e) => {{
   if (e.key === 'Enter') sendPrompt();
 }});
@@ -623,7 +811,7 @@ async def run_poc(args: argparse.Namespace) -> None:
                                 "event_id": f"evt_{uuid.uuid4().hex}",
                                 "type": "computer.command.results",
                                 "results": results,
-                                "held_modifiers": [],
+                                "held_modifiers": list(getattr(backend, "held_modifiers", [])),
                             }
                             print(
                                 f"[{time.monotonic() - t_start:5.2f}s] [CLIENT -> SKYDIVE] "
