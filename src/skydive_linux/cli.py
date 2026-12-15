@@ -164,48 +164,189 @@ class SandboxBackend(BaseBackend):
         return "succeeded", None
 
 
-WTYPE_KEY_MAP: dict[str, str] = {
-    "enter": "Return",
-    "return": "Return",
-    "backspace": "BackSpace",
-    "tab": "Tab",
-    "escape": "Escape",
-    "esc": "Escape",
-    "space": "space",
-    "delete": "Delete",
-    "up": "Up",
-    "down": "Down",
-    "left": "Left",
-    "right": "Right",
-    "home": "Home",
-    "end": "End",
-    "pageup": "Prior",
-    "pagedown": "Next",
-    "page_up": "Prior",
-    "page_down": "Next",
+# Linux evdev keycodes for `ydotool key` (works across Wayland, XWayland, and Hyprland binds)
+EVDEV_KEYCODES: dict[str, int] = {
+    "escape": 1,
+    "esc": 1,
+    "1": 2,
+    "2": 3,
+    "3": 4,
+    "4": 5,
+    "5": 6,
+    "6": 7,
+    "7": 8,
+    "8": 9,
+    "9": 10,
+    "0": 11,
+    "-": 12,
+    "minus": 12,
+    "=": 13,
+    "equal": 13,
+    "backspace": 14,
+    "tab": 15,
+    "q": 16,
+    "w": 17,
+    "e": 18,
+    "r": 19,
+    "t": 20,
+    "y": 21,
+    "u": 22,
+    "i": 23,
+    "o": 24,
+    "p": 25,
+    "[": 26,
+    "left_bracket": 26,
+    "]": 27,
+    "right_bracket": 27,
+    "enter": 28,
+    "return": 28,
+    "ctrl": 29,
+    "control": 29,
+    "cmd": 29,  # Map macOS Cmd -> Linux Ctrl for browser/app shortcuts
+    "command": 29,
+    "a": 30,
+    "s": 31,
+    "d": 32,
+    "f": 33,
+    "g": 34,
+    "h": 35,
+    "j": 36,
+    "k": 37,
+    "l": 38,
+    ";": 39,
+    "semicolon": 39,
+    "'": 40,
+    "apostrophe": 40,
+    "`": 41,
+    "grave": 41,
+    "shift": 42,
+    "\\": 43,
+    "backslash": 43,
+    "z": 44,
+    "x": 45,
+    "c": 46,
+    "v": 47,
+    "b": 48,
+    "n": 49,
+    "m": 50,
+    ",": 51,
+    "comma": 51,
+    ".": 52,
+    "period": 52,
+    "/": 53,
+    "slash": 53,
+    "right_shift": 54,
+    "alt": 56,
+    "option": 56,
+    "space": 57,
+    " ": 57,
+    "f1": 59,
+    "f2": 60,
+    "f3": 61,
+    "f4": 62,
+    "f5": 63,
+    "f6": 64,
+    "f7": 65,
+    "f8": 66,
+    "f9": 67,
+    "f10": 68,
+    "f11": 87,
+    "f12": 88,
+    "right_ctrl": 97,
+    "right_control": 97,
+    "right_alt": 100,
+    "right_option": 100,
+    "home": 102,
+    "up": 103,
+    "pageup": 104,
+    "page_up": 104,
+    "left": 105,
+    "right": 106,
+    "end": 107,
+    "down": 108,
+    "pagedown": 109,
+    "page_down": 109,
+    "delete": 111,
+    "super": 125,
+    "meta": 125,
+    "logo": 125,
 }
 
-WTYPE_MOD_MAP: dict[str, str] = {
-    "ctrl": "ctrl",
-    "control": "ctrl",
-    "shift": "shift",
-    "alt": "alt",
-    "option": "alt",
-    "cmd": "ctrl",
-    "command": "ctrl",
-    "meta": "logo",
-    "super": "logo",
-    "logo": "logo",
+DRAWING_SHORT_TYPES = {
+    "box",
+    "rect",
+    "fill",
+    "line",
+    "circle",
+    "polyline",
+    "platter",
+    "label",
+    "clear",
+    "pen2",
+    "pen3",
+    "pen4",
+    "pen5",
+    "pen6",
+    "pen7",
+    "eraser",
+    "text1",
 }
+
+
+class WaylandOverlayClient:
+    """Spawns the click-through GTK3+gtk-layer-shell overlay subprocess if available."""
+
+    def __init__(self, stream_w: int, stream_h: int):
+        self.proc: Optional[subprocess.Popen[str]] = None
+        if not os.environ.get("WAYLAND_DISPLAY"):
+            return
+        try:
+            self.proc = subprocess.Popen(
+                [
+                    os.sys.executable,
+                    "-m",
+                    "skydive_linux.overlay",
+                    "--stream-width",
+                    str(stream_w),
+                    "--stream-height",
+                    str(stream_h),
+                ],
+                stdin=subprocess.PIPE,
+                text=True,
+            )
+            print(f"[OVERLAY] Started Wayland layer-shell overlay (pid={self.proc.pid})", flush=True)
+        except Exception as e:
+            print(f"[OVERLAY] Unavailable: {e}", flush=True)
+            self.proc = None
+
+    def send(self, payload: dict[str, Any]) -> None:
+        if not self.proc or self.proc.poll() is not None or not self.proc.stdin:
+            return
+        try:
+            self.proc.stdin.write(json.dumps(payload) + "\n")
+            self.proc.stdin.flush()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        if not self.proc:
+            return
+        self.send({"op": "quit"})
+        try:
+            self.proc.wait(timeout=1.5)
+        except Exception:
+            self.proc.kill()
+        self.proc = None
 
 
 class LinuxDesktopBackend(BaseBackend):
     """
     Real Linux desktop backend: captures screen via grim (Wayland),
-    and executes input via hyprctl + ydotool + wtype (or xdotool on X11).
+    executes input via hyprctl + ydotool (/dev/uinput) + wtype, and renders
+    Skydive annotations/labels onto a transparent click-through Wayland overlay.
     """
 
-    def __init__(self, width: int = 1280, height: int = 720, dry_run: bool = True):
+    def __init__(self, width: int = 1280, height: int = 720, dry_run: bool = True, enable_overlay: bool = True):
         self.dry_run = dry_run
         self.wayland = bool(os.environ.get("WAYLAND_DISPLAY")) and shutil.which("grim") is not None
         self.hyprland = bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")) and shutil.which("hyprctl") is not None
@@ -227,13 +368,25 @@ class LinuxDesktopBackend(BaseBackend):
         if self.hyprland:
             self._detect_hyprland_monitor()
 
+        self.overlay: Optional[WaylandOverlayClient] = (
+            WaylandOverlayClient(self.width, self.height) if (enable_overlay and self.wayland) else None
+        )
+
         self.platform_hint = (
             f"{self.width}x{self.height} Linux desktop (Hyprland/Wayland, native {self.screen_w}x{self.screen_h}; "
-            "use Ctrl for shortcuts like copy/paste/new-tab, no macOS menu bar)"
+            "use Ctrl for shortcuts like copy/paste/new-tab, spotlight opens the app launcher, no macOS menu bar)"
             if self.hyprland
             else f"{self.width}x{self.height} Linux desktop ({'Wayland' if self.wayland else 'X11'})"
         )
         self._last_jpeg = self._placeholder()
+
+    def close(self) -> None:
+        if self.overlay:
+            self.overlay.close()
+
+    def set_status(self, text: str) -> None:
+        if self.overlay:
+            self.overlay.send({"op": "status", "text": text})
 
     def _detect_hyprland_monitor(self) -> None:
         try:
@@ -247,7 +400,6 @@ class LinuxDesktopBackend(BaseBackend):
                 self.screen_h = int(round(mon["height"] / scale))
                 self.offset_x = int(mon.get("x", 0))
                 self.offset_y = int(mon.get("y", 0))
-                # Preserve exact monitor aspect ratio targeting ~720px height (even dimensions for H.264)
                 target_h = 720
                 target_w = int(round(self.screen_w * (target_h / self.screen_h)))
                 self.width = target_w + (target_w % 2)
@@ -296,49 +448,89 @@ class LinuxDesktopBackend(BaseBackend):
         sy = self.offset_y + int(round(y * self.screen_h / self.height))
         return sx, sy
 
+    def _run(self, argv: list[str], env: Optional[dict[str, str]] = None) -> None:
+        try:
+            subprocess.run(
+                argv, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0, check=False
+            )
+        except Exception as e:
+            print(f"  [LINUX CMD WARN] {argv[0]}: {e}", flush=True)
+
     def _move_cursor(self, x: int, y: int) -> None:
         self.cursor_x = max(0, min(self.width - 1, x))
         self.cursor_y = max(0, min(self.height - 1, y))
         sx, sy = self._scale(self.cursor_x, self.cursor_y)
         if self.hyprland:
-            subprocess.run(
-                ["hyprctl", "dispatch", "movecursor", str(sx), str(sy)], stdout=subprocess.DEVNULL, check=False
-            )
+            self._run(["hyprctl", "dispatch", "movecursor", str(sx), str(sy)])
         elif self.wayland and shutil.which("ydotool"):
-            subprocess.run(
-                ["ydotool", "mousemove", "--absolute", "-x", str(sx), "-y", str(sy)],
-                env=self.ydotool_env,
-                check=False,
-            )
+            self._run(["ydotool", "mousemove", "--absolute", "-x", str(sx), "-y", str(sy)], env=self.ydotool_env)
         elif shutil.which("xdotool"):
-            subprocess.run(["xdotool", "mousemove", str(sx), str(sy)], check=False)
+            self._run(["xdotool", "mousemove", str(sx), str(sy)])
 
     def _ydotool(self, *args: str) -> None:
         if shutil.which("ydotool"):
-            subprocess.run(["ydotool", *args], env=self.ydotool_env, check=False)
+            self._run(["ydotool", *args], env=self.ydotool_env)
 
-    def _wtype_press(self, key_or_char: str, mods: list[str]) -> None:
-        if not shutil.which("wtype"):
+    def _type_text(self, text: str) -> None:
+        if not text:
             return
-        wtype_cmd = ["wtype"]
-        mapped_mods = [WTYPE_MOD_MAP[m.lower()] for m in mods if m.lower() in WTYPE_MOD_MAP]
-        for m in mapped_mods:
-            wtype_cmd.extend(["-M", m])
+        if shutil.which("wtype"):
+            self._run(["wtype", "--", text])
+        elif shutil.which("ydotool"):
+            self._ydotool("type", "--key-delay", "1", "--", text)
+        elif shutil.which("xdotool"):
+            self._run(["xdotool", "type", "--clearmodifiers", "--", text])
+
+    def _press_key_with_mods(self, key_or_char: str, mods: list[str]) -> None:
+        # Use kernel uinput (`ydotool key`) whenever modifiers are held or it's a named key
+        # so shortcuts work across Wayland apps, XWayland, and Hyprland keybinds.
         lower = key_or_char.lower()
-        if lower in WTYPE_KEY_MAP:
-            wtype_cmd.extend(["-k", WTYPE_KEY_MAP[lower]])
-        elif len(key_or_char) == 1 and not mapped_mods:
-            wtype_cmd.extend(["--", key_or_char])
-        elif len(key_or_char) == 1:
-            wtype_cmd.extend(["-P", key_or_char, "-p", key_or_char])
+        code = EVDEV_KEYCODES.get(lower)
+        if code is not None and (mods or len(key_or_char) > 1 or lower == " ") and shutil.which("ydotool"):
+            seq: list[str] = []
+            mod_codes = [EVDEV_KEYCODES[m.lower()] for m in mods if m.lower() in EVDEV_KEYCODES]
+            for mc in mod_codes:
+                seq.append(f"{mc}:1")
+            seq.extend([f"{code}:1", f"{code}:0"])
+            for mc in reversed(mod_codes):
+                seq.append(f"{mc}:0")
+            self._ydotool("key", *seq)
+            return
+        if not mods and len(key_or_char) == 1:
+            self._type_text(key_or_char)
+            return
+        if shutil.which("wtype"):
+            self._run(["wtype", "--", key_or_char])
+
+    def _trigger_symbolic_hotkey(self, name: str) -> None:
+        n = name.lower()
+        if n in ("spotlight", "spotlight_window"):
+            if shutil.which("dms"):
+                self._run(["dms", "ipc", "call", "launcher", "toggle"])
+            elif shutil.which("rofi"):
+                subprocess.Popen(["rofi", "-show", "drun"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif shutil.which("wofi"):
+                subprocess.Popen(["wofi", "--show", "drun"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        elif n == "show_desktop" and self.hyprland:
+            self._run(["hyprctl", "dispatch", "togglespecialworkspace"])
+        elif n == "space_left" and self.hyprland:
+            self._run(["hyprctl", "dispatch", "workspace", "e-1"])
+        elif n == "space_right" and self.hyprland:
+            self._run(["hyprctl", "dispatch", "workspace", "e+1"])
         else:
-            wtype_cmd.extend(["-k", key_or_char])
-        for m in reversed(mapped_mods):
-            wtype_cmd.extend(["-m", m])
-        subprocess.run(wtype_cmd, check=False)
+            print(f"  [LINUX HOTKEY UNMAPPED] {name}", flush=True)
 
     async def execute_command(self, cmd: dict[str, Any]) -> tuple[str, Optional[str]]:
-        ctype = cmd.get("type", "")
+        ctype = str(cmd.get("type") or "")
+        short = ctype.split(".")[-1].lower()
+
+        # Route drawing/annotation commands directly to the Wayland overlay (works in both dry-run and live)
+        if ctype.startswith(("annotation.", "drawing.", "annotations.")) or short in DRAWING_SHORT_TYPES:
+            print(f"  [OVERLAY DRAW] {json.dumps(cmd)}", flush=True)
+            if self.overlay:
+                self.overlay.send({"op": "draw", "cmd": cmd})
+            return "succeeded", None
+
         if self.dry_run:
             print(f"  [LINUX DRY-RUN] {json.dumps(cmd)}", flush=True)
             return "succeeded", None
@@ -350,57 +542,59 @@ class LinuxDesktopBackend(BaseBackend):
             y_obj = cmd.get("y", {})
             nx = int(x_obj["absolute"]) if "absolute" in x_obj else self.cursor_x + int(x_obj.get("relative", 0))
             ny = int(y_obj["absolute"]) if "absolute" in y_obj else self.cursor_y + int(y_obj.get("relative", 0))
-            self._move_cursor(nx, ny)
+            await asyncio.to_thread(self._move_cursor, nx, ny)
         elif ctype == "computer.click":
             if isinstance(cmd.get("x"), dict) and isinstance(cmd.get("y"), dict):
                 if "absolute" in cmd["x"] and "absolute" in cmd["y"]:
-                    self._move_cursor(int(cmd["x"]["absolute"]), int(cmd["y"]["absolute"]))
+                    await asyncio.to_thread(self._move_cursor, int(cmd["x"]["absolute"]), int(cmd["y"]["absolute"]))
             btn = cmd.get("button", "left")
             count = int(cmd.get("count") or cmd.get("clicks") or 1)
             if self.wayland:
                 code = {"left": "0xC0", "right": "0xC1", "middle": "0xC2"}.get(btn, "0xC0")
                 for _ in range(max(1, count)):
-                    self._ydotool("click", code)
+                    await asyncio.to_thread(self._ydotool, "click", code)
             elif shutil.which("xdotool"):
                 code = {"left": "1", "middle": "2", "right": "3"}.get(btn, "1")
-                subprocess.run(["xdotool", "click", "--repeat", str(max(1, count)), code], check=False)
+                await asyncio.to_thread(self._run, ["xdotool", "click", "--repeat", str(max(1, count)), code])
+        elif ctype == "computer.text":
+            txt = str(cmd.get("text") or "")
+            await asyncio.to_thread(self._type_text, txt)
         elif ctype == "computer.drag":
             frm = cmd.get("from") or {}
             to = cmd.get("to") or cmd
             if "x" in frm and "y" in frm:
                 fx = int(frm["x"]["absolute"]) if isinstance(frm["x"], dict) else int(frm["x"])
                 fy = int(frm["y"]["absolute"]) if isinstance(frm["y"], dict) else int(frm["y"])
-                self._move_cursor(fx, fy)
+                await asyncio.to_thread(self._move_cursor, fx, fy)
             if self.wayland:
-                self._ydotool("click", "0x40")
+                await asyncio.to_thread(self._ydotool, "click", "0x40")
                 await asyncio.sleep(0.05)
                 if "x" in to and "y" in to:
                     tx = int(to["x"]["absolute"]) if isinstance(to["x"], dict) else int(to["x"])
                     ty = int(to["y"]["absolute"]) if isinstance(to["y"], dict) else int(to["y"])
-                    self._move_cursor(tx, ty)
+                    await asyncio.to_thread(self._move_cursor, tx, ty)
                 await asyncio.sleep(0.05)
-                self._ydotool("click", "0x80")
+                await asyncio.to_thread(self._ydotool, "click", "0x80")
         elif ctype == "computer.scroll":
             dx = int(round(float(cmd.get("dx") or cmd.get("delta_x") or 0)))
             dy = int(round(float(cmd.get("dy") or cmd.get("delta_y") or cmd.get("y") or 0)))
             if self.wayland:
-                # ydotool mousemove -w uses wheel clicks; scale pixel deltas gently if large
                 wx = max(-10, min(10, dx // 40 if abs(dx) >= 40 else dx))
                 wy = max(-10, min(10, dy // 40 if abs(dy) >= 40 else dy))
-                self._ydotool("mousemove", "-w", "--", str(wx), str(wy))
+                await asyncio.to_thread(self._ydotool, "mousemove", "-w", "--", str(wx), str(wy))
         elif ctype == "computer.hold":
             key = cmd.get("key") or cmd.get("button")
             if key:
                 if key in ("left", "right", "middle") and self.wayland:
                     code = {"left": "0x40", "right": "0x41", "middle": "0x42"}[key]
-                    self._ydotool("click", code)
+                    await asyncio.to_thread(self._ydotool, "click", code)
                 elif key not in self.held_modifiers:
                     self.held_modifiers.append(key)
         elif ctype == "computer.release":
             key = cmd.get("key") or cmd.get("button")
             if key in ("left", "right", "middle") and self.wayland:
                 code = {"left": "0x80", "right": "0x81", "middle": "0x82"}[key]
-                self._ydotool("click", code)
+                await asyncio.to_thread(self._ydotool, "click", code)
             elif key and key in self.held_modifiers:
                 self.held_modifiers.remove(key)
             else:
@@ -408,14 +602,14 @@ class LinuxDesktopBackend(BaseBackend):
         elif ctype == "computer.press":
             target = cmd.get("character") or cmd.get("key") or ""
             if target:
-                if self.wayland:
-                    self._wtype_press(target, self.held_modifiers)
-                elif shutil.which("xdotool"):
-                    subprocess.run(["xdotool", "type", "--clearmodifiers", "--", target], check=False)
+                await asyncio.to_thread(self._press_key_with_mods, target, list(self.held_modifiers))
         elif ctype == "computer.hotkey":
-            keys = cmd.get("keys") or []
-            if isinstance(keys, list) and keys and self.wayland:
-                self._wtype_press(keys[-1], keys[:-1])
+            if cmd.get("name"):
+                await asyncio.to_thread(self._trigger_symbolic_hotkey, str(cmd["name"]))
+            else:
+                keys = cmd.get("keys") or []
+                if isinstance(keys, list) and keys:
+                    await asyncio.to_thread(self._press_key_with_mods, str(keys[-1]), [str(k) for k in keys[:-1]])
         elif ctype == "computer.sleep":
             dur = float(cmd.get("duration") or cmd.get("seconds") or (cmd.get("ms", 100) / 1000.0))
             await asyncio.sleep(min(dur, 2.0))
@@ -494,20 +688,33 @@ def build_html(width: int, height: int, use_mic: bool) -> str:
 <style>
   body {{ background:#111; color:#eee; font-family:monospace; margin:16px; }}
   canvas {{ border:1px solid #444; max-width:100%; height:auto; display:block; }}
+  #topbar {{ display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:10px; }}
+  #statusPill {{
+    padding:6px 12px; border-radius:999px; background:#1c2430;
+    border:1px solid #39a; color:#8ef; font-weight:bold;
+  }}
+  #audioStats {{ font-size:12px; color:#aaa; }}
   #controls {{ margin:12px 0; display:flex; gap:8px; }}
   input {{ flex:1; padding:8px; background:#222; color:#fff; border:1px solid #555; }}
-  button {{ padding:8px 14px; background:#2a8; color:#fff; border:none; cursor:pointer; }}
+  button {{ padding:8px 14px; background:#2a8; color:#fff; border:none; cursor:pointer; border-radius:4px; }}
+  button.danger {{ background:#c33; }}
+  button.secondary {{ background:#445; }}
   pre {{ background:#1a1a1a; padding:10px; max-height:240px; overflow:auto; font-size:12px; }}
 </style>
 </head>
 <body>
-<h3>Skydive Linux WebRTC PoC ({width}x{height})</h3>
+<div id="topbar">
+  <strong>Skydive Linux ({width}x{height})</strong>
+  <span id="statusPill">Connecting...</span>
+  <audio id="remoteAudio" controls autoplay style="height:28px;"></audio>
+  <span id="audioStats">rx audio: 0 pkts</span>
+  <button id="unmuteBtn" class="secondary" style="display:none;">Enable Audio</button>
+  <button id="connBtn" class="danger">Disconnect</button>
+</div>
 <canvas id="screen" width="{width}" height="{height}"></canvas>
-<audio id="remoteAudio" autoplay></audio>
 <div id="controls">
   <input id="promptInput" placeholder="Send live mid-session text steering (input.text.append)..." />
   <button id="sendBtn">Send</button>
-  <button id="stopBtn" style="background:#c33;">Disconnect</button>
 </div>
 <pre id="log"></pre>
 <script>
@@ -515,9 +722,18 @@ const W = {width}, H = {height}, USE_MIC = {"true" if use_mic else "false"};
 const canvas = document.getElementById('screen');
 const ctx = canvas.getContext('2d');
 const logEl = document.getElementById('log');
+const statusPill = document.getElementById('statusPill');
+const audioEl = document.getElementById('remoteAudio');
+const audioStatsEl = document.getElementById('audioStats');
+const unmuteBtn = document.getElementById('unmuteBtn');
+const connBtn = document.getElementById('connBtn');
+
 let ws = null;
 let dc = null;
 let pc = null;
+let localTracks = [];
+let timers = [];
+let connected = false;
 
 function uiLog(line) {{
   logEl.textContent += line + '\\n';
@@ -528,10 +744,54 @@ function uiLog(line) {{
   }}
 }}
 
+function cleanup(reason) {{
+  connected = false;
+  for (const t of timers) clearInterval(t);
+  timers = [];
+  for (const tr of localTracks) {{
+    try {{ tr.stop(); }} catch {{}}
+  }}
+  localTracks = [];
+  if (dc) {{
+    try {{ dc.close(); }} catch {{}}
+    dc = null;
+  }}
+  if (pc) {{
+    try {{ pc.close(); }} catch {{}}
+    pc = null;
+  }}
+  if (ws) {{
+    try {{ ws.close(); }} catch {{}}
+    ws = null;
+  }}
+  audioEl.srcObject = null;
+  statusPill.textContent = reason || 'Disconnected';
+  connBtn.textContent = 'Reconnect';
+  connBtn.className = '';
+}}
+
+async function tryPlayAudio() {{
+  try {{
+    await audioEl.play();
+    unmuteBtn.style.display = 'none';
+  }} catch (err) {{
+    unmuteBtn.style.display = 'inline-block';
+    uiLog('[AUDIO] Autoplay blocked — click "Enable Audio": ' + err.message);
+  }}
+}}
+unmuteBtn.onclick = () => tryPlayAudio();
+
 async function start() {{
+  cleanup('Connecting...');
+  connBtn.textContent = 'Disconnect';
+  connBtn.className = 'danger';
+
   ws = new WebSocket(`ws://${{location.host}}/ws`);
   await new Promise((res, rej) => {{ ws.onopen = res; ws.onerror = rej; }});
   ws.binaryType = 'arraybuffer';
+  ws.onclose = () => {{
+    if (pc || dc) cleanup('Server stopped');
+  }};
 
   let latestBitmap = null;
   ws.onmessage = async (ev) => {{
@@ -548,21 +808,25 @@ async function start() {{
   }};
 
   let tick = 0;
-  setInterval(() => {{
+  timers.push(setInterval(() => {{
     if (latestBitmap) {{
       ctx.drawImage(latestBitmap, 0, 0, W, H);
     }}
     ctx.fillStyle = (tick++ % 2 === 0) ? '#010101' : '#020202';
     ctx.fillRect(0, H - 1, 1, 1);
-  }}, 100);
+  }}, 100));
 
   const videoTrack = canvas.captureStream(15).getVideoTracks()[0];
+  localTracks.push(videoTrack);
 
   let audioTrack;
   if (USE_MIC && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {{
-    const mic = await navigator.mediaDevices.getUserMedia({{ audio: {{ sampleRate: 48000, channelCount: 2 }} }});
+    const mic = await navigator.mediaDevices.getUserMedia({{
+      audio: {{ sampleRate: 48000, channelCount: 2, echoCancellation: true, noiseSuppression: true }}
+    }});
     audioTrack = mic.getAudioTracks()[0];
-    uiLog('[AUDIO] Using live microphone');
+    localTracks.push(audioTrack);
+    uiLog('[AUDIO] Using live microphone: ' + audioTrack.label);
   }} else {{
     const ac = new AudioContext({{ sampleRate: 48000 }});
     const dest = ac.createMediaStreamDestination();
@@ -573,6 +837,7 @@ async function start() {{
     gain.connect(dest);
     osc.start();
     audioTrack = dest.stream.getAudioTracks()[0];
+    localTracks.push(audioTrack);
   }}
 
   pc = new RTCPeerConnection();
@@ -584,17 +849,28 @@ async function start() {{
 
   dc = pc.createDataChannel('', {{ negotiated: true, id: 0, ordered: true }});
   dc.onopen = () => {{
+    connected = true;
+    statusPill.textContent = 'Connected';
     uiLog('[DC] OPEN');
     ws.send(JSON.stringify({{ kind: 'dc_open' }}));
   }};
   dc.onclose = () => {{
     uiLog('[DC] CLOSED');
-    ws.send(JSON.stringify({{ kind: 'dc_closed' }}));
+    if (ws && ws.readyState === WebSocket.OPEN) {{
+      ws.send(JSON.stringify({{ kind: 'dc_closed' }}));
+    }}
+    statusPill.textContent = 'Closed';
   }};
   dc.onmessage = (e) => {{
-    ws.send(JSON.stringify({{ kind: 'dc_recv', raw: e.data }}));
+    if (ws && ws.readyState === WebSocket.OPEN) {{
+      ws.send(JSON.stringify({{ kind: 'dc_recv', raw: e.data }}));
+    }}
     try {{
       const ev = JSON.parse(e.data);
+      if (ev.type === 'computer.label.updated') {{
+        const lbl = ev.title || ev.text || ev.label || '';
+        if (lbl) statusPill.textContent = lbl;
+      }}
       uiLog('[SKYDIVE] ' + ev.type + ': ' + e.data.slice(0, 300));
     }} catch {{
       uiLog('[SKYDIVE] ' + String(e.data).slice(0, 300));
@@ -604,12 +880,35 @@ async function start() {{
   pc.ontrack = (e) => {{
     uiLog('[PC] Remote track: ' + e.track.kind);
     if (e.track.kind === 'audio') {{
-      const el = document.getElementById('remoteAudio');
-      el.srcObject = new MediaStream([e.track]);
-      el.play().catch(() => {{}});
+      audioEl.srcObject = new MediaStream([e.track]);
+      tryPlayAudio();
     }}
   }};
-  pc.onconnectionstatechange = () => uiLog('[PC] state=' + pc.connectionState);
+  pc.onconnectionstatechange = () => {{
+    uiLog('[PC] state=' + pc.connectionState);
+    if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {{
+      statusPill.textContent = 'PC ' + pc.connectionState;
+    }}
+  }};
+
+  // Poll WebRTC inbound/outbound audio stats every 1s so we can see if Skydive sends voice audio
+  timers.push(setInterval(async () => {{
+    if (!pc) return;
+    try {{
+      const stats = await pc.getStats();
+      let rxPkts = 0, rxEnergy = 0, txPkts = 0;
+      stats.forEach(s => {{
+        if (s.type === 'inbound-rtp' && s.kind === 'audio') {{
+          rxPkts = s.packetsReceived || 0;
+          rxEnergy = s.totalAudioEnergy || 0;
+        }} else if (s.type === 'outbound-rtp' && s.kind === 'audio') {{
+          txPkts = s.packetsSent || 0;
+        }}
+      }});
+      const energy = rxEnergy.toFixed(3);
+      audioStatsEl.textContent = `mic tx: ${{txPkts}} pkts | skydive rx: ${{rxPkts}} pkts (energy=${{energy}})`;
+    }} catch {{}}
+  }}, 1000));
 
   const offer = await pc.createOffer();
   await pc.setLocalDescription(offer);
@@ -627,6 +926,7 @@ async function start() {{
   const text = await resp.text();
   if (!resp.ok) {{
     uiLog('[OFFER ERR] ' + resp.status + ' ' + text);
+    statusPill.textContent = 'Offer Error ' + resp.status;
     return;
   }}
   const ans = JSON.parse(text);
@@ -649,11 +949,15 @@ function sendPrompt() {{
   dc.send(JSON.stringify(evt));
   uiLog('[USER SEND] ' + text);
 }}
+
 document.getElementById('sendBtn').onclick = sendPrompt;
-document.getElementById('stopBtn').onclick = () => {{
-  if (dc) dc.close();
-  if (pc) pc.close();
-  uiLog('[USER] Disconnected');
+connBtn.onclick = () => {{
+  if (connected || ws || pc) {{
+    cleanup('Disconnected');
+    uiLog('[USER] Disconnected');
+  }} else {{
+    start().catch(err => uiLog('[FATAL] ' + (err.stack || err)));
+  }}
 }};
 document.getElementById('promptInput').addEventListener('keydown', (e) => {{
   if (e.key === 'Enter') sendPrompt();
@@ -676,7 +980,7 @@ async def run_poc(args: argparse.Namespace) -> None:
     if args.mode == "sandbox":
         backend: BaseBackend = SandboxBackend()
     elif args.mode == "linux":
-        backend = LinuxDesktopBackend(dry_run=not args.live_input)
+        backend = LinuxDesktopBackend(dry_run=not args.live_input, enable_overlay=not args.no_overlay)
     elif args.mode == "android":
         backend = AndroidAdbBackend(dry_run=not args.live_input)
     else:
@@ -782,7 +1086,14 @@ async def run_poc(args: argparse.Namespace) -> None:
                     dt = time.monotonic() - t_start
                     print(f"[{dt:5.2f}s] [SKYDIVE -> CLIENT] {etype}: {raw[:500]}", flush=True)
 
-                    if etype == "computer.commands":
+                    if etype == "computer.label.updated":
+                        lbl = str(ev.get("title") or ev.get("text") or ev.get("label") or "")
+                        if hasattr(backend, "set_status"):
+                            backend.set_status(lbl)
+                    elif etype == "annotations.clear":
+                        if hasattr(backend, "overlay") and backend.overlay:
+                            backend.overlay.send({"op": "clear"})
+                    elif etype == "computer.commands":
                         results = []
                         saw_stop = False
                         for upd in ev.get("updates", []):
@@ -847,6 +1158,9 @@ async def run_poc(args: argparse.Namespace) -> None:
                             finished.set()
         finally:
             frame_task.cancel()
+            if hasattr(backend, "overlay") and backend.overlay:
+                backend.overlay.send({"op": "clear"})
+                backend.overlay.send({"op": "status", "text": ""})
         return ws
 
     app = web.Application()
@@ -895,6 +1209,8 @@ async def run_poc(args: argparse.Namespace) -> None:
                 except Exception:
                     proc.kill()
 
+    if hasattr(backend, "close"):
+        backend.close()
     await runner.cleanup()
 
 
@@ -921,6 +1237,11 @@ def main() -> None:
         "--live-input",
         action="store_true",
         help="Actually inject mouse/keyboard events in linux/android modes (default is dry-run)",
+    )
+    p.add_argument(
+        "--no-overlay",
+        action="store_true",
+        help="Disable the transparent Wayland layer-shell annotation overlay",
     )
     args = p.parse_args()
     asyncio.run(run_poc(args))
