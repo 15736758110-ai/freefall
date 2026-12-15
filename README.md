@@ -1,9 +1,4 @@
-<h1>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="src/brand/wordmark-dark.svg">
-    <img src="src/brand/wordmark.svg" width="234" alt="Freefall">
-  </picture>
-</h1>
+# <picture><source media="(prefers-color-scheme: dark)" srcset="src/brand/wordmark-dark.svg"><img src="src/brand/wordmark.svg" width="234" alt="Freefall"></picture>
 
 [![CI](https://github.com/colonelpanic8/freefall/actions/workflows/ci.yml/badge.svg)](https://github.com/colonelpanic8/freefall/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -68,6 +63,8 @@ nix run . -- --mode linux --bar
 freefall.exe --mode windows --bar
 ```
 
+- Opens as a compact prompt with **Connect**; the prompt widens while focused or holding text, and the chevron expands the toggles, overlay tests, status and log.
+- The window is transparent around a rounded panel. On Hyprland, add a rule such as `float`, `decorate = false`, `no_shadow`, `no_blur` for class `freefall-bar` so the compositor does not frame it.
 - **Test overlay** works offline before connecting.
 - **Connect** starts a live session; the button turns into **Cancel** while connecting and **Stop** once connected.
 - **System audio** (native Linux only) shares everything playing on the default output, including notifications, calls and local speech playback. It is off by default. Enable it before connecting, with **Mic** on to include your voice or off to send only computer sound. The selection also applies to sessions started by **Wake**. Stop the session before changing it.
@@ -115,8 +112,8 @@ Download the package for your `x86_64` system from the [latest GitHub Release](h
   ```
 - **Single-file AppImage**:
   ```sh
-  chmod +x freefall-*-linux-x86_64.AppImage
-  ./freefall-*-linux-x86_64.AppImage --mode linux --bar
+  chmod +x Freefall-*-x86_64.AppImage
+  ./Freefall-*-x86_64.AppImage
   ```
 - **Arch Linux (AUR `freefall-bin`)**. The `freefall-*-aur.tar.gz` archive contains a `PKGBUILD` and `.SRCINFO` targeting the release tarball.
 - **Nix Flake**:
