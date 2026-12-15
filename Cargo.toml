@@ -36,10 +36,15 @@ xcap = "0.10"
 rustix = { version = "1", features = ["process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "pipewire", "remote_desktop", "screencast"] }
 eframe = { version = "0.38", default-features = false, features = ["wayland", "x11"] }
+pipewire = "0.10"
+reis = { version = "0.7", features = ["tokio"] }
 wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+xkbcommon = "0.9"
 
 [target.'cfg(windows)'.dependencies]
 cpal = "0.18"
@@ -55,9 +60,6 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake"] }
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-xkbcommon = "0.9"
 
 [patch.crates-io]
 # Prepared by the flake, for freefall's single pre-negotiated channel.

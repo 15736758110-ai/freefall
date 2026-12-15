@@ -237,6 +237,7 @@ pub async fn open_preview_renderer(opts: &Options) -> Result<(Renderer, Screen, 
         if env::var_os("WAYLAND_DISPLAY").is_some() {
             let mut linux_opts = opts.clone();
             linux_opts.mode = Mode::Linux;
+            linux_opts.demo = true;
             linux_opts.live_input = false;
             linux_opts.no_overlay = false;
             if let Ok(backend) = Backend::open(&linux_opts).await

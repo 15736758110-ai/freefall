@@ -104,6 +104,8 @@ impl Screen {
 #[cfg_attr(windows, allow(dead_code))]
 fn detect_display_mode(
     xdg_session_type: Option<&str>,
+    xdg_current_desktop: Option<&str>,
+    desktop_session: Option<&str>,
     wayland_display: Option<&str>,
     display: Option<&str>,
     hyprland: bool,
@@ -111,20 +113,32 @@ fn detect_display_mode(
 ) -> String {
     let wayland = wayland_display.is_some_and(|v| !v.is_empty());
     let x11 = display.is_some_and(|v| !v.is_empty());
-    if sway {
-        "Sway (Wayland)".to_owned()
-    } else if hyprland {
-        "Hyprland (Wayland)".to_owned()
-    } else if wayland && x11 {
-        "Wayland (generic, XWayland set)".to_owned()
-    } else if wayland {
-        "Wayland (generic)".to_owned()
-    } else if x11 {
-        "X11".to_owned()
-    } else if let Some(kind) = xdg_session_type.filter(|v| !v.is_empty()) {
-        format!("headless (XDG_SESSION_TYPE={kind})")
-    } else {
-        "headless (no display)".to_owned()
+    match crate::backend::capture::detect_compositor(
+        sway,
+        hyprland,
+        hyprland,
+        wayland,
+        x11,
+        xdg_current_desktop,
+        desktop_session,
+    ) {
+        crate::backend::capture::Compositor::Sway => "Sway (Wayland)".to_owned(),
+        crate::backend::capture::Compositor::Hyprland => "Hyprland (Wayland)".to_owned(),
+        crate::backend::capture::Compositor::GnomeWayland => "GNOME (Wayland)".to_owned(),
+        crate::backend::capture::Compositor::KdeWayland => "KDE Plasma (Wayland)".to_owned(),
+        crate::backend::capture::Compositor::GenericWayland if x11 => {
+            "Wayland (generic, XWayland set)".to_owned()
+        }
+        crate::backend::capture::Compositor::GenericWayland => "Wayland (generic)".to_owned(),
+        crate::backend::capture::Compositor::X11 => "X11".to_owned(),
+        crate::backend::capture::Compositor::Windows => "Windows".to_owned(),
+        crate::backend::capture::Compositor::None => {
+            if let Some(kind) = xdg_session_type.filter(|v| !v.is_empty()) {
+                format!("headless (XDG_SESSION_TYPE={kind})")
+            } else {
+                "headless (no display)".to_owned()
+            }
+        }
     }
 }
 
@@ -193,12 +207,18 @@ pub async fn probe() -> Result<()> {
     #[cfg(not(windows))]
     {
         let xdg_session_type = env::var("XDG_SESSION_TYPE").ok().filter(|v| !v.is_empty());
+        let xdg_current_desktop = env::var("XDG_CURRENT_DESKTOP")
+            .ok()
+            .filter(|v| !v.is_empty());
+        let desktop_session = env::var("DESKTOP_SESSION").ok().filter(|v| !v.is_empty());
         let wayland_display = env::var("WAYLAND_DISPLAY").ok().filter(|v| !v.is_empty());
         let display = env::var("DISPLAY").ok().filter(|v| !v.is_empty());
         let hyprland = env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty());
         let sway = env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty());
         let display_mode = detect_display_mode(
             xdg_session_type.as_deref(),
+            xdg_current_desktop.as_deref(),
+            desktop_session.as_deref(),
             wayland_display.as_deref(),
             display.as_deref(),
             hyprland,
@@ -209,6 +229,11 @@ pub async fn probe() -> Result<()> {
             "  {:28}: {}",
             "XDG_SESSION_TYPE",
             xdg_session_type.as_deref().unwrap_or("unset")
+        );
+        println!(
+            "  {:28}: {}",
+            "XDG_CURRENT_DESKTOP",
+            xdg_current_desktop.as_deref().unwrap_or("unset")
         );
         println!(
             "  {:28}: {}",
@@ -235,6 +260,7 @@ pub async fn probe() -> Result<()> {
             if sway { "set" } else { "unset" }
         );
 
+        #[cfg(target_os = "linux")]
         if wayland_display.is_some() {
             let (tx, rx) = tokio::sync::oneshot::channel();
             std::thread::spawn(move || {
@@ -247,6 +273,19 @@ pub async fn probe() -> Result<()> {
                 Err(_) => "compositor timed out".into(),
             };
             println!("  {:28}: {layer}", "wlr-layer-shell");
+            let portals = crate::backend::portal::probe_portals().await;
+            println!("  {:28}: {}", "portal ScreenCast", portals.screencast);
+            println!(
+                "  {:28}: {}",
+                "portal RemoteDesktop", portals.remote_desktop
+            );
+            if display_mode == "GNOME (Wayland)" {
+                let ext = match crate::gnome_overlay::extension_version().await {
+                    Ok(v) => format!("active (v{v})"),
+                    Err(_) => "inactive (run `freefall --install-gnome-extension`)".into(),
+                };
+                println!("  {:28}: {ext}", "gnome-overlay-ext");
+            }
         } else {
             println!("  {:28}: skipped (no Wayland display)", "wlr-layer-shell");
         }
@@ -637,31 +676,95 @@ mod tests {
     #[test]
     fn display_mode_detection_covers_compositors_x11_and_headless() {
         assert_eq!(
-            detect_display_mode(Some("wayland"), Some("wayland-1"), None, false, true),
+            detect_display_mode(
+                Some("wayland"),
+                Some("GNOME"),
+                Some("gnome"),
+                Some("wayland-1"),
+                None,
+                false,
+                true
+            ),
             "Sway (Wayland)"
         );
         assert_eq!(
-            detect_display_mode(Some("wayland"), Some("wayland-1"), Some(":0"), true, false),
+            detect_display_mode(
+                Some("wayland"),
+                Some("KDE"),
+                Some("plasma"),
+                Some("wayland-1"),
+                Some(":0"),
+                true,
+                false
+            ),
             "Hyprland (Wayland)"
         );
         assert_eq!(
-            detect_display_mode(Some("wayland"), Some("wayland-0"), None, false, false),
+            detect_display_mode(
+                Some("wayland"),
+                Some("ubuntu:GNOME"),
+                None,
+                Some("wayland-0"),
+                Some(":0"),
+                false,
+                false
+            ),
+            "GNOME (Wayland)"
+        );
+        assert_eq!(
+            detect_display_mode(
+                Some("wayland"),
+                Some("KDE"),
+                Some("plasma"),
+                Some("wayland-0"),
+                Some(":0"),
+                false,
+                false
+            ),
+            "KDE Plasma (Wayland)"
+        );
+        assert_eq!(
+            detect_display_mode(
+                Some("wayland"),
+                None,
+                None,
+                Some("wayland-0"),
+                None,
+                false,
+                false
+            ),
             "Wayland (generic)"
         );
         assert_eq!(
-            detect_display_mode(Some("wayland"), Some("wayland-0"), Some(":0"), false, false),
+            detect_display_mode(
+                Some("wayland"),
+                None,
+                None,
+                Some("wayland-0"),
+                Some(":0"),
+                false,
+                false
+            ),
             "Wayland (generic, XWayland set)"
         );
         assert_eq!(
-            detect_display_mode(Some("x11"), None, Some(":0"), false, false),
+            detect_display_mode(
+                Some("x11"),
+                Some("GNOME"),
+                None,
+                None,
+                Some(":0"),
+                false,
+                false
+            ),
             "X11"
         );
         assert_eq!(
-            detect_display_mode(Some("tty"), None, None, false, false),
+            detect_display_mode(Some("tty"), None, None, None, None, false, false),
             "headless (XDG_SESSION_TYPE=tty)"
         );
         assert_eq!(
-            detect_display_mode(None, None, None, false, false),
+            detect_display_mode(None, None, None, None, None, false, false),
             "headless (no display)"
         );
     }

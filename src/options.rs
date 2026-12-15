@@ -58,8 +58,11 @@ pub struct Options {
     #[arg(long, visible_alias = "doctor")]
     pub probe: bool,
     /// Sign in with Codex and verify credentials without starting a session.
-    #[arg(long, conflicts_with_all = ["probe", "demo", "bar"])]
+    #[arg(long, conflicts_with_all = ["probe", "demo", "bar", "install_gnome_extension"])]
     pub login: bool,
+    /// Install the optional GNOME Shell click-through overlay extension.
+    #[arg(long, conflicts_with_all = ["probe", "login", "demo", "bar", "ui", "interactive", "print_context"])]
+    pub install_gnome_extension: bool,
     /// Run an offline click-through ink overlay demo without an account.
     #[arg(long)]
     pub demo: bool,
@@ -147,7 +150,7 @@ impl Options {
     }
 
     pub fn load_session_config(&mut self) -> Result<()> {
-        if self.login || self.probe || self.demo {
+        if self.login || self.probe || self.demo || self.install_gnome_extension {
             return Ok(());
         }
         let default = default_config_dir().map(|dir| dir.join("freefall").join("session.json"));
@@ -463,6 +466,13 @@ mod tests {
         assert!(login.login);
         assert!(!login.probe);
         login.validate()?;
+
+        let install = Options::try_parse_from(["freefall", "--install-gnome-extension"])?;
+        assert!(install.install_gnome_extension);
+        install.validate()?;
+        assert!(
+            Options::try_parse_from(["freefall", "--install-gnome-extension", "--demo"]).is_err()
+        );
 
         assert!(Options::try_parse_from(["freefall", "--login", "--probe"]).is_err());
         assert!(Options::try_parse_from(["freefall", "--login", "--doctor"]).is_err());

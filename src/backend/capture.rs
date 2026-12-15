@@ -11,6 +11,8 @@ use anyhow::{Context, Result, bail, ensure};
 use image::{ImageFormat, RgbaImage, codecs::jpeg::JpegEncoder, imageops::FilterType};
 use serde_json::Value;
 
+#[cfg(target_os = "linux")]
+use super::portal::{PortalCapture, PortalOpenResult};
 use crate::{
     cursor::Cursor,
     options::executable,
@@ -29,6 +31,8 @@ const WAYLAND_CAPTURE_XCAP: u8 = 2;
 pub enum Compositor {
     Hyprland,
     Sway,
+    GnomeWayland,
+    KdeWayland,
     GenericWayland,
     X11,
     Windows,
@@ -37,7 +41,18 @@ pub enum Compositor {
 
 impl Compositor {
     pub fn is_wayland(self) -> bool {
-        matches!(self, Self::Hyprland | Self::Sway | Self::GenericWayland)
+        matches!(
+            self,
+            Self::Hyprland
+                | Self::Sway
+                | Self::GnomeWayland
+                | Self::KdeWayland
+                | Self::GenericWayland
+        )
+    }
+
+    pub fn uses_portal(self) -> bool {
+        matches!(self, Self::GnomeWayland | Self::KdeWayland)
     }
 }
 
@@ -45,29 +60,60 @@ fn env_non_empty(key: &str) -> bool {
     env::var_os(key).is_some_and(|v| !v.is_empty())
 }
 
-pub(super) fn current_compositor() -> Compositor {
+fn env_string(key: &str) -> Option<String> {
+    env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+pub(crate) fn current_compositor() -> Compositor {
     detect_compositor(
         env_non_empty("SWAYSOCK"),
         env_non_empty("HYPRLAND_INSTANCE_SIGNATURE"),
         executable("hyprctl").is_some(),
         env_non_empty("WAYLAND_DISPLAY"),
         env_non_empty("DISPLAY"),
+        env_string("XDG_CURRENT_DESKTOP").as_deref(),
+        env_string("DESKTOP_SESSION").as_deref(),
     )
 }
 
-fn detect_compositor(
+fn desktop_matches(value: Option<&str>, needle: &str) -> bool {
+    value.is_some_and(|raw| {
+        raw.split(':').any(|part| {
+            let trimmed = part.trim();
+            trimmed.eq_ignore_ascii_case(needle)
+                || trimmed
+                    .to_ascii_lowercase()
+                    .starts_with(&needle.to_ascii_lowercase())
+        })
+    })
+}
+
+pub(crate) fn detect_compositor(
     has_swaysock: bool,
     has_hyprland_sig: bool,
     has_hyprctl: bool,
     has_wayland_display: bool,
     has_x11_display: bool,
+    xdg_current_desktop: Option<&str>,
+    desktop_session: Option<&str>,
 ) -> Compositor {
     if has_swaysock {
         Compositor::Sway
     } else if has_hyprland_sig && has_hyprctl {
         Compositor::Hyprland
     } else if has_wayland_display {
-        Compositor::GenericWayland
+        if desktop_matches(xdg_current_desktop, "gnome")
+            || desktop_matches(desktop_session, "gnome")
+        {
+            Compositor::GnomeWayland
+        } else if desktop_matches(xdg_current_desktop, "kde")
+            || desktop_matches(desktop_session, "plasma")
+            || desktop_matches(desktop_session, "kde")
+        {
+            Compositor::KdeWayland
+        } else {
+            Compositor::GenericWayland
+        }
     } else if has_x11_display {
         Compositor::X11
     } else {
@@ -130,6 +176,7 @@ fn xcap_geometry(
 pub struct Monitor {
     pub compositor: Compositor,
     pub output: Option<String>,
+    pub logical_rect: Option<(i32, i32, u32, u32)>,
     pub offset: (i32, i32),
     pub dimensions: Dimensions,
     pub screen: Screen,
@@ -137,6 +184,8 @@ pub struct Monitor {
     xcap: Option<xcap::Monitor>,
     #[cfg(windows)]
     xcap_target: Option<(u32, i32, i32)>,
+    #[cfg(target_os = "linux")]
+    portal: Option<PortalCapture>,
     wayland_capture: Arc<AtomicU8>,
 }
 
@@ -145,6 +194,7 @@ impl Monitor {
         Self {
             compositor,
             output: None,
+            logical_rect: None,
             offset: (0, 0),
             dimensions: Arc::new(RwLock::new((1280, 720))),
             screen: Screen {
@@ -156,6 +206,24 @@ impl Monitor {
             xcap: None,
             #[cfg(windows)]
             xcap_target: None,
+            #[cfg(target_os = "linux")]
+            portal: None,
+            wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_portal(compositor: Compositor, opened: &PortalOpenResult) -> Self {
+        let offset = opened.logical_rect.map_or((0, 0), |(x, y, _, _)| (x, y));
+        Self {
+            compositor,
+            output: None,
+            logical_rect: opened.logical_rect,
+            offset,
+            dimensions: Arc::new(RwLock::new(opened.dimensions)),
+            screen: opened.screen,
+            xcap: None,
+            portal: Some(opened.capture.clone()),
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
         }
     }
@@ -182,9 +250,11 @@ impl Monitor {
                     _ => Ok(Self::default_for(Compositor::GenericWayland)),
                 }
             }
-            Compositor::Sway | Compositor::Windows | Compositor::None => {
-                Ok(Self::default_for(compositor))
-            }
+            Compositor::GnomeWayland
+            | Compositor::KdeWayland
+            | Compositor::Sway
+            | Compositor::Windows
+            | Compositor::None => Ok(Self::default_for(compositor)),
         }
     }
 
@@ -238,6 +308,7 @@ impl Monitor {
         Ok(Self {
             compositor,
             output: None,
+            logical_rect: None,
             offset,
             dimensions: Arc::new(RwLock::new((w, h))),
             screen,
@@ -245,6 +316,8 @@ impl Monitor {
             xcap: Some(target),
             #[cfg(windows)]
             xcap_target,
+            #[cfg(target_os = "linux")]
+            portal: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
         })
     }
@@ -280,6 +353,7 @@ impl Monitor {
         Ok(Self {
             compositor: Compositor::Hyprland,
             output: Some(name.to_owned()),
+            logical_rect: Some((offset.0, offset.1, w, h)),
             offset,
             dimensions: Arc::new(RwLock::new((w, h))),
             screen,
@@ -287,6 +361,8 @@ impl Monitor {
             xcap: None,
             #[cfg(windows)]
             xcap_target: None,
+            #[cfg(target_os = "linux")]
+            portal: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_GRIM)),
         })
     }
@@ -335,8 +411,29 @@ impl Capture {
                     bail!("Wayland display required (or X11 DISPLAY) for Linux capture");
                 }
                 Compositor::Sway | Compositor::Hyprland => return capture_grim(monitor).await,
+                Compositor::GnomeWayland | Compositor::KdeWayland => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let portal = monitor.portal.as_ref().context(
+                            "XDG Desktop Portal PipeWire capture session not initialized",
+                        )?;
+                        return portal
+                            .jpeg(monitor.screen, monitor.dimensions.clone())
+                            .await;
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    bail!("Wayland portal capture is only supported on Linux");
+                }
                 Compositor::X11 | Compositor::Windows => return capture_xcap(monitor).await,
-                Compositor::GenericWayland => return capture_generic_wayland(monitor).await,
+                Compositor::GenericWayland => {
+                    #[cfg(target_os = "linux")]
+                    if let Some(portal) = &monitor.portal {
+                        return portal
+                            .jpeg(monitor.screen, monitor.dimensions.clone())
+                            .await;
+                    }
+                    return capture_generic_wayland(monitor).await;
+                }
             },
             Self::Windows(monitor) => return capture_xcap(monitor).await,
             Self::Android(screen, dimensions) => {
@@ -466,7 +563,7 @@ async fn capture_generic_wayland(monitor: &Monitor) -> Result<Vec<u8>> {
     }
 }
 
-fn encode_rgba(
+pub(crate) fn encode_rgba(
     image: RgbaImage,
     screen: Screen,
     dimensions: Option<Dimensions>,
@@ -570,34 +667,71 @@ mod tests {
     }
 
     #[test]
-    fn compositor_detection_prioritizes_sway_hyprland_wayland_x11_and_none() {
+    fn compositor_detection_prioritizes_sway_hyprland_gnome_kde_wayland_x11_and_none() {
         assert_eq!(
-            detect_compositor(true, true, true, true, true),
+            detect_compositor(true, true, true, true, true, Some("GNOME"), Some("gnome")),
             Compositor::Sway
         );
         assert_eq!(
-            detect_compositor(false, true, true, true, true),
+            detect_compositor(false, true, true, true, true, Some("KDE"), Some("plasma")),
             Compositor::Hyprland
         );
         assert_eq!(
-            detect_compositor(false, true, false, true, true),
+            detect_compositor(false, false, false, true, true, Some("ubuntu:GNOME"), None),
+            Compositor::GnomeWayland
+        );
+        assert_eq!(
+            detect_compositor(
+                false,
+                false,
+                false,
+                true,
+                false,
+                None,
+                Some("gnome-wayland")
+            ),
+            Compositor::GnomeWayland
+        );
+        assert_eq!(
+            detect_compositor(false, false, false, true, true, Some("KDE"), None),
+            Compositor::KdeWayland
+        );
+        assert_eq!(
+            detect_compositor(
+                false,
+                false,
+                false,
+                true,
+                false,
+                None,
+                Some("plasmawayland")
+            ),
+            Compositor::KdeWayland
+        );
+        assert_eq!(
+            detect_compositor(false, true, false, true, true, None, None),
             Compositor::GenericWayland
         );
         assert_eq!(
-            detect_compositor(false, false, false, true, false),
+            detect_compositor(false, false, false, true, false, None, None),
             Compositor::GenericWayland
         );
         assert_eq!(
-            detect_compositor(false, false, false, false, true),
+            detect_compositor(false, false, false, false, true, Some("GNOME"), None),
             Compositor::X11
         );
         assert_eq!(
-            detect_compositor(false, false, false, false, false),
+            detect_compositor(false, false, false, false, false, None, None),
             Compositor::None
         );
         assert!(Compositor::Sway.is_wayland());
         assert!(Compositor::Hyprland.is_wayland());
+        assert!(Compositor::GnomeWayland.is_wayland());
+        assert!(Compositor::KdeWayland.is_wayland());
         assert!(Compositor::GenericWayland.is_wayland());
+        assert!(Compositor::GnomeWayland.uses_portal());
+        assert!(Compositor::KdeWayland.uses_portal());
+        assert!(!Compositor::Hyprland.uses_portal());
         assert!(!Compositor::X11.is_wayland());
         assert!(!Compositor::None.is_wayland());
     }

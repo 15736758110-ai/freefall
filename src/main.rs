@@ -12,6 +12,9 @@ async fn run_async(opts: Options) -> Result<()> {
     if opts.login {
         return auth::login().await;
     }
+    if opts.install_gnome_extension {
+        return freefall::gnome_overlay::install_extension().await;
+    }
     if opts.probe {
         return protocol::probe().await;
     }

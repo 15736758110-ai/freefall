@@ -11,7 +11,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{ink::Tone, protocol::Screen, sandbox::Sandbox};
+use crate::{ink::Tone, overlay::OutputTarget, protocol::Screen, sandbox::Sandbox};
 
 pub(crate) enum Request {
     Apply(Value, oneshot::Sender<Result<u8>>),
@@ -53,14 +53,14 @@ impl Renderer {
     }
 
     #[cfg(target_os = "linux")]
-    pub async fn wayland(screen: Screen, output: Option<String>) -> Result<Self> {
+    pub async fn wayland(screen: Screen, target: Option<OutputTarget>) -> Result<Self> {
         let (send, requests) = mpsc::channel(8);
         let (started, ready) = oneshot::channel();
         let runtime = Handle::current();
         thread::Builder::new()
             .name("overlay".into())
             .spawn(
-                move || match crate::overlay::Overlay::open(screen, output.as_deref()) {
+                move || match crate::overlay::Overlay::open(screen, target.as_ref()) {
                     Ok(overlay) => {
                         if started.send(Ok(())).is_ok()
                             && let Err(e) = runtime.block_on(overlay.run(requests))
@@ -80,8 +80,40 @@ impl Renderer {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub async fn wayland(_screen: Screen, _output: Option<String>) -> Result<Self> {
+    pub async fn wayland(_screen: Screen, _target: Option<OutputTarget>) -> Result<Self> {
         bail!("Wayland overlay is only supported on Linux")
+    }
+
+    #[cfg(target_os = "linux")]
+    pub async fn gnome_dbus(screen: Screen, rect: Option<(i32, i32, u32, u32)>) -> Result<Self> {
+        let (send, requests) = mpsc::channel(8);
+        let (started, ready) = oneshot::channel();
+        let runtime = Handle::current();
+        thread::Builder::new()
+            .name("gnome-overlay".into())
+            .spawn(move || {
+                match runtime.block_on(crate::gnome_overlay::GnomeOverlay::open(screen, rect)) {
+                    Ok(overlay) => {
+                        if started.send(Ok(())).is_ok()
+                            && let Err(e) = runtime.block_on(overlay.run(requests))
+                        {
+                            eprintln!("[OVERLAY] {e:#}");
+                        }
+                    }
+                    Err(e) => {
+                        let _ = started.send(Err(e));
+                    }
+                }
+            })?;
+        timeout(Duration::from_secs(4), ready)
+            .await
+            .context("GNOME overlay startup timed out")???;
+        Ok(Self(send))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub async fn gnome_dbus(_screen: Screen, _rect: Option<(i32, i32, u32, u32)>) -> Result<Self> {
+        bail!("GNOME overlay is only supported on Linux")
     }
 
     #[cfg(windows)]

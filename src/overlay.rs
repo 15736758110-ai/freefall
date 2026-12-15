@@ -3,6 +3,17 @@
 //! - Windows: topmost `WS_EX_LAYERED | WS_EX_TRANSPARENT` Win32 window updated
 //!   via `UpdateLayeredWindow`.
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutputTarget {
+    Name(String),
+    Rect {
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    },
+}
+
 #[cfg(target_os = "linux")]
 pub use linux::{Overlay, layer_shell_version};
 
@@ -36,23 +47,57 @@ mod linux {
             wl_surface::WlSurface,
         },
     };
+    use wayland_protocols::{
+        wp::{
+            fractional_scale::v1::client::{
+                wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+                wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+            },
+            viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
+        },
+        xdg::xdg_output::zv1::client::{
+            zxdg_output_manager_v1::ZxdgOutputManagerV1,
+            zxdg_output_v1::{self, ZxdgOutputV1},
+        },
+    };
     use wayland_protocols_wlr::layer_shell::v1::client::{
         zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
         zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
     };
 
+    use super::OutputTarget;
     use crate::{
         ink::{Ink, pixmap_to_bgra},
         protocol::Screen,
         renderer::Request,
     };
 
-    #[derive(Default)]
+    #[derive(Clone, Debug)]
+    struct OutputInfo {
+        output: WlOutput,
+        name: Option<String>,
+        logical_pos: Option<(i32, i32)>,
+        logical_size: Option<(u32, u32)>,
+    }
+
     struct State {
-        outputs: Vec<(String, WlOutput)>,
+        outputs: Vec<OutputInfo>,
         dimensions: (u32, u32),
+        scale_120: u32,
         resized: bool,
         closed: bool,
+    }
+
+    impl Default for State {
+        fn default() -> Self {
+            Self {
+                outputs: Vec::new(),
+                dimensions: (0, 0),
+                scale_120: 120,
+                resized: false,
+                closed: false,
+            }
+        }
     }
 
     delegate_noop!(State: ignore WlCompositor);
@@ -61,6 +106,10 @@ mod linux {
     delegate_noop!(State: ignore WlShm);
     delegate_noop!(State: ignore WlShmPool);
     delegate_noop!(State: ignore ZwlrLayerShellV1);
+    delegate_noop!(State: ignore ZxdgOutputManagerV1);
+    delegate_noop!(State: ignore WpFractionalScaleManagerV1);
+    delegate_noop!(State: ignore WpViewporter);
+    delegate_noop!(State: ignore WpViewport);
 
     impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
         fn event(
@@ -74,17 +123,67 @@ mod linux {
         }
     }
 
-    impl Dispatch<WlOutput, ()> for State {
+    impl Dispatch<WlOutput, usize> for State {
         fn event(
             state: &mut Self,
-            output: &WlOutput,
+            _: &WlOutput,
             event: wl_output::Event,
+            &idx: &usize,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_output::Event::Name { name } = event
+                && let Some(info) = state.outputs.get_mut(idx)
+            {
+                info.name = Some(name);
+            }
+        }
+    }
+
+    impl Dispatch<ZxdgOutputV1, usize> for State {
+        fn event(
+            state: &mut Self,
+            _: &ZxdgOutputV1,
+            event: zxdg_output_v1::Event,
+            &idx: &usize,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            let Some(info) = state.outputs.get_mut(idx) else {
+                return;
+            };
+            match event {
+                zxdg_output_v1::Event::Name { name } => {
+                    if info.name.is_none() {
+                        info.name = Some(name);
+                    }
+                }
+                zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                    info.logical_pos = Some((x, y));
+                }
+                zxdg_output_v1::Event::LogicalSize { width, height } if width > 0 && height > 0 => {
+                    info.logical_size = Some((width as u32, height as u32));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    impl Dispatch<WpFractionalScaleV1, ()> for State {
+        fn event(
+            state: &mut Self,
+            _: &WpFractionalScaleV1,
+            event: wp_fractional_scale_v1::Event,
             _: &(),
             _: &Connection,
             _: &QueueHandle<Self>,
         ) {
-            if let wl_output::Event::Name { name } = event {
-                state.outputs.push((name, output.clone()));
+            if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event
+                && scale > 0
+                && state.scale_120 != scale
+            {
+                state.scale_120 = scale;
+                state.resized = true;
             }
         }
     }
@@ -129,12 +228,49 @@ mod linux {
         }
     }
 
+    pub(crate) fn scaled_buffer_size(logical_w: u32, logical_h: u32, scale_120: u32) -> (u32, u32) {
+        if scale_120 == 0 || scale_120 == 120 {
+            return (logical_w, logical_h);
+        }
+        let scale = f64::from(scale_120) / 120.0;
+        let w = (f64::from(logical_w) * scale).round().max(1.0) as u32;
+        let h = (f64::from(logical_h) * scale).round().max(1.0) as u32;
+        (w, h)
+    }
+
+    type OutputSummary<'a> = (Option<&'a str>, Option<(i32, i32)>, Option<(u32, u32)>);
+
+    fn select_output_index(outputs: &[OutputSummary<'_>], target: &OutputTarget) -> Option<usize> {
+        match target {
+            OutputTarget::Name(name) => outputs
+                .iter()
+                .position(|(n, _, _)| n.is_some_and(|candidate| candidate == name)),
+            OutputTarget::Rect {
+                x,
+                y,
+                width,
+                height,
+            } => outputs
+                .iter()
+                .position(|(_, pos, size)| {
+                    *pos == Some((*x, *y)) && *size == Some((*width, *height))
+                })
+                .or_else(|| {
+                    outputs
+                        .iter()
+                        .position(|(_, _, size)| *size == Some((*width, *height)))
+                }),
+        }
+    }
+
     pub struct Overlay {
         conn: Connection,
         queue: EventQueue<State>,
         state: State,
         layer: ZwlrLayerSurfaceV1,
         surface: WlSurface,
+        viewport: Option<WpViewport>,
+        fractional: Option<WpFractionalScaleV1>,
         shm: WlShm,
         ink: Ink,
     }
@@ -151,7 +287,7 @@ mod linux {
     }
 
     impl Overlay {
-        pub fn open(screen: Screen, name: Option<&str>) -> Result<Self> {
+        pub fn open(screen: Screen, target: Option<&OutputTarget>) -> Result<Self> {
             let conn = Connection::connect_to_env()?;
             let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
             let q = queue.handle();
@@ -160,32 +296,68 @@ mod linux {
             let shell: ZwlrLayerShellV1 = globals
                 .bind(&q, 1..=4, ())
                 .context("Missing wlr-layer-shell")?;
+            let xdg_output_mgr: Option<ZxdgOutputManagerV1> = globals.bind(&q, 1..=3, ()).ok();
             let mut state = State::default();
-            let output = if let Some(name) = name {
+
+            let output = if let Some(target) = target {
+                let mut xdg_outputs = Vec::new();
                 for g in globals.contents().clone_list() {
-                    if g.interface == "wl_output" && g.version >= 4 {
-                        globals.registry().bind::<WlOutput, _, _>(g.name, 4, &q, ());
+                    if g.interface == "wl_output" {
+                        let version = g.version.min(4);
+                        let idx = state.outputs.len();
+                        let wl_out: WlOutput = globals.registry().bind(g.name, version, &q, idx);
+                        if let Some(mgr) = &xdg_output_mgr {
+                            xdg_outputs.push(mgr.get_xdg_output(&wl_out, &q, idx));
+                        }
+                        state.outputs.push(OutputInfo {
+                            output: wl_out,
+                            name: None,
+                            logical_pos: None,
+                            logical_size: None,
+                        });
                     }
                 }
                 queue.roundtrip(&mut state)?;
-                Some(
-                    &state
-                        .outputs
-                        .iter()
-                        .find(|(n, _)| n == name)
-                        .with_context(|| format!("Output {name} missing from Wayland registry"))?
-                        .1,
-                )
+                for xdg in xdg_outputs {
+                    xdg.destroy();
+                }
+                let summary: Vec<_> = state
+                    .outputs
+                    .iter()
+                    .map(|o| (o.name.as_deref(), o.logical_pos, o.logical_size))
+                    .collect();
+                match select_output_index(&summary, target) {
+                    Some(idx) => Some(state.outputs[idx].output.clone()),
+                    None => match target {
+                        OutputTarget::Name(name) => {
+                            anyhow::bail!("Output {name} missing from Wayland registry")
+                        }
+                        OutputTarget::Rect { .. } => None,
+                    },
+                }
             } else {
                 None
             };
+
             let surface = compositor.create_surface(&q, ());
             let region = compositor.create_region(&q, ());
             surface.set_input_region(Some(&region));
             region.destroy();
+
+            let (viewport, fractional) = if let (Ok(vp_mgr), Ok(fs_mgr)) = (
+                globals.bind::<WpViewporter, _, _>(&q, 1..=1, ()),
+                globals.bind::<WpFractionalScaleManagerV1, _, _>(&q, 1..=1, ()),
+            ) {
+                let vp = vp_mgr.get_viewport(&surface, &q, ());
+                let fs = fs_mgr.get_fractional_scale(&surface, &q, ());
+                (Some(vp), Some(fs))
+            } else {
+                (None, None)
+            };
+
             let layer = shell.get_layer_surface(
                 &surface,
-                output,
+                output.as_ref(),
                 Layer::Overlay,
                 "freefall-overlay".into(),
                 &q,
@@ -206,6 +378,8 @@ mod linux {
                 state,
                 layer,
                 surface,
+                viewport,
+                fractional,
                 shm,
                 ink: Ink::new(screen.width, screen.height),
             };
@@ -216,14 +390,26 @@ mod linux {
         }
 
         fn redraw(&mut self) -> Result<()> {
-            let (width, height) = self.state.dimensions;
+            let (logical_w, logical_h) = self.state.dimensions;
             ensure!(
-                width > 0 && height > 0 && u64::from(width) * u64::from(height) <= 64 * 1024 * 1024,
+                logical_w > 0
+                    && logical_h > 0
+                    && u64::from(logical_w) * u64::from(logical_h) <= 64 * 1024 * 1024,
                 "Invalid overlay dimensions"
             );
-            let (w, h) = (width as i32, height as i32);
+            let (buf_w, buf_h) = if let Some(viewport) = &self.viewport {
+                viewport.set_destination(logical_w as i32, logical_h as i32);
+                scaled_buffer_size(logical_w, logical_h, self.state.scale_120)
+            } else {
+                (logical_w, logical_h)
+            };
+            ensure!(
+                buf_w > 0 && buf_h > 0 && u64::from(buf_w) * u64::from(buf_h) <= 64 * 1024 * 1024,
+                "Invalid scaled overlay dimensions"
+            );
+            let (w, h) = (buf_w as i32, buf_h as i32);
             let mut pixmap =
-                Pixmap::new(width, height).context("Failed to allocate overlay buffer")?;
+                Pixmap::new(buf_w, buf_h).context("Failed to allocate overlay buffer")?;
             self.ink.paint(&mut pixmap, w, h)?;
             let data = pixmap_to_bgra(&pixmap);
             let stride = w * 4;
@@ -239,7 +425,8 @@ mod linux {
             let buffer = pool.create_buffer(0, w, h, stride, wl_shm::Format::Argb8888, &q, ());
             pool.destroy();
             self.surface.attach(Some(&buffer), 0, 0);
-            self.surface.damage(0, 0, w, h);
+            self.surface
+                .damage(0, 0, logical_w as i32, logical_h as i32);
             self.surface.commit();
             self.queue.flush()?;
             self.state.resized = false;
@@ -286,16 +473,75 @@ mod linux {
                                 let _ = reply.send(self.redraw());
                             }
                             Some(Request::Frame(reply)) => {
-                                let _ = reply.send(Err(anyhow!("Use grim for Wayland capture")));
+                                let _ = reply.send(Err(anyhow!("Use grim or PipeWire for Wayland capture")));
                             }
                         }
                     }
                 }
             }
+            if let Some(fs) = self.fractional.take() {
+                fs.destroy();
+            }
+            if let Some(vp) = self.viewport.take() {
+                vp.destroy();
+            }
             self.layer.destroy();
             self.surface.destroy();
             self.queue.flush()?;
             Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn output_matching_handles_name_exact_rect_and_size_fallback() {
+            let outputs = [
+                (Some("DP-1"), Some((0, 0)), Some((1920, 1080))),
+                (Some("DP-2"), Some((1920, 0)), Some((2560, 1440))),
+            ];
+            assert_eq!(
+                select_output_index(&outputs, &OutputTarget::Name("DP-2".into())),
+                Some(1)
+            );
+            assert_eq!(
+                select_output_index(
+                    &outputs,
+                    &OutputTarget::Rect {
+                        x: 1920,
+                        y: 0,
+                        width: 2560,
+                        height: 1440
+                    }
+                ),
+                Some(1)
+            );
+            assert_eq!(
+                select_output_index(
+                    &outputs,
+                    &OutputTarget::Rect {
+                        x: 100,
+                        y: 100,
+                        width: 2560,
+                        height: 1440
+                    }
+                ),
+                Some(1)
+            );
+            assert_eq!(
+                select_output_index(&outputs, &OutputTarget::Name("HDMI-1".into())),
+                None
+            );
+        }
+
+        #[test]
+        fn fractional_scale_computes_physical_buffer_size() {
+            assert_eq!(scaled_buffer_size(1920, 1080, 120), (1920, 1080));
+            assert_eq!(scaled_buffer_size(1920, 1080, 150), (2400, 1350));
+            assert_eq!(scaled_buffer_size(1920, 1080, 180), (2880, 1620));
+            assert_eq!(scaled_buffer_size(1920, 1080, 240), (3840, 2160));
         }
     }
 }

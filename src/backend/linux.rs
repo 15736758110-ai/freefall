@@ -13,10 +13,40 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 
+#[cfg(target_os = "linux")]
+use super::portal::PortalInput;
 use super::{
     capture::{Compositor, Monitor},
     keys,
 };
+
+#[cfg(not(target_os = "linux"))]
+pub struct PortalInput;
+
+#[cfg(not(target_os = "linux"))]
+impl PortalInput {
+    pub async fn move_to(&mut self, _: Cursor, _: crate::protocol::Screen) -> Result<()> {
+        bail!("Portal input is only supported on Linux")
+    }
+    pub async fn button(&mut self, _: u32, _: bool) -> Result<()> {
+        bail!("Portal input is only supported on Linux")
+    }
+    pub async fn scroll(&mut self, _: i32, _: i32) -> Result<()> {
+        bail!("Portal input is only supported on Linux")
+    }
+    pub async fn key_code(&mut self, _: u32, _: bool) -> Result<()> {
+        bail!("Portal input is only supported on Linux")
+    }
+    pub async fn press_chord(&mut self, _: u32, _: &[u32]) -> Result<()> {
+        bail!("Portal input is only supported on Linux")
+    }
+    pub async fn type_text(&mut self, _: &str) -> Result<()> {
+        bail!("Portal input is only supported on Linux")
+    }
+    pub async fn release_all(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
 use crate::{
     cursor::Cursor,
     options::{executable, ydotool_socket},
@@ -27,6 +57,7 @@ use crate::{
 pub(crate) enum InputBackend {
     Sway,
     Hyprland,
+    Portal,
     X11Enigo,
     GenericWaylandYdotool,
     Unavailable,
@@ -34,6 +65,7 @@ pub(crate) enum InputBackend {
 
 pub(crate) fn select_input_backend(
     compositor: Compositor,
+    has_portal: bool,
     has_ydotool: bool,
     has_ydotool_socket: bool,
 ) -> InputBackend {
@@ -41,8 +73,19 @@ pub(crate) fn select_input_backend(
         Compositor::Sway => InputBackend::Sway,
         Compositor::Hyprland => InputBackend::Hyprland,
         Compositor::X11 => InputBackend::X11Enigo,
+        Compositor::GnomeWayland | Compositor::KdeWayland => {
+            if has_portal {
+                InputBackend::Portal
+            } else if has_ydotool && has_ydotool_socket {
+                InputBackend::GenericWaylandYdotool
+            } else {
+                InputBackend::Unavailable
+            }
+        }
         Compositor::GenericWayland => {
-            if has_ydotool && has_ydotool_socket {
+            if has_portal {
+                InputBackend::Portal
+            } else if has_ydotool && has_ydotool_socket {
                 InputBackend::GenericWaylandYdotool
             } else {
                 InputBackend::Unavailable
@@ -52,10 +95,62 @@ pub(crate) fn select_input_backend(
     }
 }
 
+#[cfg(target_os = "linux")]
+async fn dbus_call_unit(
+    destination: &str,
+    path: &str,
+    interface: &str,
+    method: &str,
+) -> Result<()> {
+    timeout(Duration::from_millis(1500), async {
+        let conn = ashpd::zbus::Connection::session()
+            .await
+            .map_err(|e| anyhow!("D-Bus session connection failed: {e}"))?;
+        conn.call_method(Some(destination), path, Some(interface), method, &())
+            .await
+            .map_err(|e| anyhow!("D-Bus {destination}.{method} failed: {e}"))?;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .context("D-Bus call timed out")?
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn dbus_call_unit(_: &str, _: &str, _: &str, _: &str) -> Result<()> {
+    bail!("D-Bus calls are only supported on Linux")
+}
+
+#[cfg(target_os = "linux")]
+async fn dbus_call_bool(
+    destination: &str,
+    path: &str,
+    interface: &str,
+    method: &str,
+    arg: bool,
+) -> Result<()> {
+    timeout(Duration::from_millis(1500), async {
+        let conn = ashpd::zbus::Connection::session()
+            .await
+            .map_err(|e| anyhow!("D-Bus session connection failed: {e}"))?;
+        conn.call_method(Some(destination), path, Some(interface), method, &(arg,))
+            .await
+            .map_err(|e| anyhow!("D-Bus {destination}.{method} failed: {e}"))?;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .context("D-Bus call timed out")?
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn dbus_call_bool(_: &str, _: &str, _: &str, _: &str, _: bool) -> Result<()> {
+    bail!("D-Bus calls are only supported on Linux")
+}
+
 pub struct Linux {
     monitor: Monitor,
     cursor: Cursor,
     devices: Option<Worker>,
+    portal: Option<PortalInput>,
     enigo: Option<Arc<Mutex<Enigo>>>,
     launcher: Option<Child>,
     dms: bool,
@@ -67,11 +162,17 @@ pub struct Linux {
 }
 
 impl Linux {
+    #[cfg(any(test, not(target_os = "linux")))]
     pub fn new(monitor: Monitor) -> Self {
+        Self::with_portal(monitor, None)
+    }
+
+    pub fn with_portal(monitor: Monitor, portal: Option<PortalInput>) -> Self {
         Self {
             cursor: Cursor::center(monitor.screen),
             monitor,
             devices: None,
+            portal,
             enigo: None,
             launcher: None,
             dms: false,
@@ -89,16 +190,26 @@ impl Linux {
     fn hyprland(&self) -> bool {
         self.monitor.compositor == Compositor::Hyprland
     }
+    fn gnome(&self) -> bool {
+        self.monitor.compositor == Compositor::GnomeWayland
+    }
+    fn kde(&self) -> bool {
+        self.monitor.compositor == Compositor::KdeWayland
+    }
     fn x11(&self) -> bool {
         self.monitor.compositor == Compositor::X11
     }
     fn generic_wayland(&self) -> bool {
-        self.monitor.compositor == Compositor::GenericWayland
+        matches!(
+            self.monitor.compositor,
+            Compositor::GenericWayland | Compositor::GnomeWayland | Compositor::KdeWayland
+        )
     }
 
     fn input_backend(&self) -> InputBackend {
         select_input_backend(
             self.monitor.compositor,
+            self.portal.is_some(),
             executable("ydotool").is_some(),
             ydotool_socket().is_some(),
         )
@@ -200,6 +311,8 @@ impl Linux {
                 &["movecursor", &sx.to_string(), &sy.to_string()],
             )
             .await?;
+        } else if let Some(portal) = &mut self.portal {
+            portal.move_to(cursor, self.monitor.screen).await?;
         } else if self.x11() {
             self.with_enigo(move |enigo| {
                 enigo
@@ -233,6 +346,8 @@ impl Linux {
                 .await?
                 .input(json!({"op":"button","code":code,"down":down}))
                 .await?;
+        } else if let Some(portal) = &mut self.portal {
+            portal.button(code, down).await?;
         } else if self.x11() {
             let enigo_button = keys::enigo_button(button)?;
             let dir = if down {
@@ -286,15 +401,28 @@ impl Linux {
             }
         }
         if !self.pending_keys.is_empty() {
-            self.send_keys(self.pending_keys.iter().rev().map(|&k| (k, false)))
-                .await?;
-            self.pending_keys.clear();
+            let keys: Vec<u32> = self.pending_keys.drain(..).rev().collect();
+            if let Some(portal) = &mut self.portal {
+                for code in keys {
+                    portal.key_code(code, false).await?;
+                }
+            } else {
+                self.send_keys(keys.into_iter().map(|k| (k, false))).await?;
+            }
         }
         Ok(())
     }
 
     async fn start_pointer_modifiers(&mut self) -> Result<()> {
         if self.sway() || self.modifiers.is_empty() {
+            return Ok(());
+        }
+        if let Some(portal) = &mut self.portal {
+            let codes = keys::codes(&self.modifiers)?;
+            self.pending_keys = codes.clone();
+            for code in codes {
+                portal.key_code(code, true).await?;
+            }
             return Ok(());
         }
         if self.x11() {
@@ -372,6 +500,34 @@ impl Linux {
         if self.x11() {
             return self.press_x11(key, mods).await;
         }
+        if self.portal.is_some() {
+            if mods.is_empty() && key.chars().count() == 1 && !key.contains(['\n', '\r', '\t']) {
+                return self.type_part(key).await;
+            }
+            let mask = keys::mask(mods)?;
+            if let Some((code, shifted)) = keys::key(key) {
+                let mut mod_codes = keys::codes(mods)?;
+                if shifted && mask & 1 == 0 {
+                    mod_codes.push(42);
+                }
+                return self
+                    .portal
+                    .as_mut()
+                    .unwrap()
+                    .press_chord(code, &mod_codes)
+                    .await;
+            }
+            if let Ok((_, code, _)) = keys::modifier(&key.to_ascii_lowercase()) {
+                let mod_codes = keys::codes(mods)?;
+                return self
+                    .portal
+                    .as_mut()
+                    .unwrap()
+                    .press_chord(code, &mod_codes)
+                    .await;
+            }
+            bail!("Unsupported key for portal input: {key}");
+        }
         ensure!(
             self.monitor.compositor != Compositor::None,
             "No display server detected (set WAYLAND_DISPLAY or DISPLAY)"
@@ -444,6 +600,9 @@ impl Linux {
     }
 
     async fn type_part(&mut self, text: &str) -> Result<()> {
+        if let Some(portal) = &mut self.portal {
+            return portal.type_text(text).await;
+        }
         if self.x11() {
             let owned = text.to_owned();
             return self
@@ -527,6 +686,41 @@ impl Linux {
         {
             return Ok(());
         }
+        if self.gnome() {
+            if dbus_call_unit(
+                "org.gnome.Shell",
+                "/org/gnome/Shell",
+                "org.gnome.Shell",
+                "FocusSearch",
+            )
+            .await
+            .is_ok()
+            {
+                sleep(Duration::from_millis(180)).await;
+                return Ok(());
+            }
+            if self.portal.is_some() || self.ydotool_available() {
+                self.press("super", &[]).await?;
+                sleep(Duration::from_millis(220)).await;
+                return Ok(());
+            }
+            bail!("Could not open GNOME Overview search")
+        }
+        if self.kde() {
+            if dbus_call_unit("org.kde.krunner", "/App", "org.kde.krunner.App", "display")
+                .await
+                .is_ok()
+            {
+                sleep(Duration::from_millis(180)).await;
+                return Ok(());
+            }
+            if self.portal.is_some() || self.ydotool_available() {
+                self.press("space", &["alt".into()]).await?;
+                sleep(Duration::from_millis(180)).await;
+                return Ok(());
+            }
+            bail!("Could not open KDE KRunner")
+        }
         if self.hyprland()
             && executable("dms").is_some()
             && run("dms", &["ipc", "call", "launcher", "open"])
@@ -569,7 +763,10 @@ impl Linux {
                 return Ok(());
             }
         }
-        if self.x11() || (self.generic_wayland() && self.ydotool_available()) {
+        if self.x11()
+            || self.portal.is_some()
+            || (self.generic_wayland() && self.ydotool_available())
+        {
             return self.press("super", &[]).await;
         }
         bail!("No application launcher started")
@@ -586,6 +783,16 @@ impl Linux {
                     )
                     .await
                 }
+                "show_desktop" if self.gnome() => self.press("d", &["super".into()]).await,
+                "show_desktop" if self.kde() => {
+                    if dbus_call_bool("org.kde.KWin", "/KWin", "org.kde.KWin", "showDesktop", true)
+                        .await
+                        .is_ok()
+                    {
+                        return Ok(());
+                    }
+                    self.press("d", &["super".into()]).await
+                }
                 key @ ("space_left" | "space_right") if self.hyprland() => {
                     let target = if key == "space_left" { "e-1" } else { "e+1" };
                     self.dispatch(
@@ -593,6 +800,25 @@ impl Linux {
                         &["workspace", target],
                     )
                     .await
+                }
+                key @ ("space_left" | "space_right") if self.gnome() => {
+                    let arrow = if key == "space_left" { "left" } else { "right" };
+                    self.press(arrow, &["super".into(), "alt".into()]).await
+                }
+                key @ ("space_left" | "space_right") if self.kde() => {
+                    let method = if key == "space_left" {
+                        "previousDesktop"
+                    } else {
+                        "nextDesktop"
+                    };
+                    if dbus_call_unit("org.kde.KWin", "/KWin", "org.kde.KWin", method)
+                        .await
+                        .is_ok()
+                    {
+                        return Ok(());
+                    }
+                    let arrow = if key == "space_left" { "left" } else { "right" };
+                    self.press(arrow, &["ctrl".into(), "super".into()]).await
                 }
                 _ => bail!("Unsupported hotkey: {name}"),
             };
@@ -632,6 +858,11 @@ impl Linux {
         }
         if !down && key.is_empty() {
             self.release_buttons().await;
+            if let Some(portal) = &mut self.portal
+                && let Err(e) = portal.release_all().await
+            {
+                eprintln!("[INPUT] Releasing portal input: {e:#}");
+            }
             self.modifiers.clear();
         } else {
             let (_, code, _) = keys::modifier(key)?;
@@ -703,6 +934,12 @@ impl Linux {
                         .await?
                         .input(json!({"op":"scroll","dx":-dx,"dy":-dy}))
                         .await?;
+                } else if self.portal.is_some() {
+                    self.start_pointer_modifiers().await?;
+                    let scroll_result = self.portal.as_mut().unwrap().scroll(dx, dy).await;
+                    let release_result = self.release_pending_keys().await;
+                    scroll_result?;
+                    release_result?;
                 } else if self.x11() {
                     self.start_pointer_modifiers().await?;
                     let scroll_result = self
@@ -780,6 +1017,11 @@ impl Linux {
         if let Err(e) = self.release_pending_keys().await {
             eprintln!("[INPUT] Releasing keys: {e:#}");
         }
+        if let Some(portal) = &mut self.portal
+            && let Err(e) = portal.release_all().await
+        {
+            eprintln!("[INPUT] Releasing portal input: {e:#}");
+        }
         self.modifiers.clear();
         self.dms = false;
         if let Some(enigo) = self.enigo.take() {
@@ -800,37 +1042,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn input_backend_selection_preserves_sway_hyprland_x11_and_generic_wayland() {
+    fn input_backend_selection_preserves_sway_hyprland_x11_and_portal_wayland() {
         assert_eq!(
-            select_input_backend(Compositor::Sway, true, true),
+            select_input_backend(Compositor::Sway, false, true, true),
             InputBackend::Sway
         );
         assert_eq!(
-            select_input_backend(Compositor::Sway, false, false),
+            select_input_backend(Compositor::Sway, false, false, false),
             InputBackend::Sway
         );
         assert_eq!(
-            select_input_backend(Compositor::Hyprland, true, true),
+            select_input_backend(Compositor::Hyprland, false, true, true),
             InputBackend::Hyprland
         );
         assert_eq!(
-            select_input_backend(Compositor::X11, false, false),
+            select_input_backend(Compositor::X11, false, false, false),
             InputBackend::X11Enigo
         );
         assert_eq!(
-            select_input_backend(Compositor::GenericWayland, true, true),
+            select_input_backend(Compositor::GnomeWayland, true, false, false),
+            InputBackend::Portal
+        );
+        assert_eq!(
+            select_input_backend(Compositor::KdeWayland, true, false, false),
+            InputBackend::Portal
+        );
+        assert_eq!(
+            select_input_backend(Compositor::GnomeWayland, false, true, true),
             InputBackend::GenericWaylandYdotool
         );
         assert_eq!(
-            select_input_backend(Compositor::GenericWayland, true, false),
+            select_input_backend(Compositor::KdeWayland, false, false, false),
             InputBackend::Unavailable
         );
         assert_eq!(
-            select_input_backend(Compositor::GenericWayland, false, true),
+            select_input_backend(Compositor::GenericWayland, true, false, false),
+            InputBackend::Portal
+        );
+        assert_eq!(
+            select_input_backend(Compositor::GenericWayland, false, true, true),
+            InputBackend::GenericWaylandYdotool
+        );
+        assert_eq!(
+            select_input_backend(Compositor::GenericWayland, false, true, false),
             InputBackend::Unavailable
         );
         assert_eq!(
-            select_input_backend(Compositor::None, true, true),
+            select_input_backend(Compositor::GenericWayland, false, false, true),
+            InputBackend::Unavailable
+        );
+        assert_eq!(
+            select_input_backend(Compositor::None, true, true, true),
             InputBackend::Unavailable
         );
     }

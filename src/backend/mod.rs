@@ -1,9 +1,11 @@
 //! Capture runs independently of the serial input queue, including during long drags.
 mod android;
 pub(crate) mod bindings;
-mod capture;
+pub(crate) mod capture;
 mod keys;
 mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) mod portal;
 mod windows;
 
 use std::{
@@ -19,13 +21,14 @@ use crate::{
     actions::Actions,
     ink::{Tone, is_drawing},
     options::{Mode, Options},
+    overlay::OutputTarget,
     protocol::Screen,
     renderer::Renderer,
     sandbox,
 };
 use android::Android;
 pub use capture::Capture;
-use capture::Monitor;
+use capture::{Compositor, Monitor, current_compositor};
 use linux::Linux;
 use windows::Windows;
 
@@ -46,6 +49,50 @@ pub struct Backend {
     pub step: u8,
 }
 
+pub(crate) async fn open_linux_overlay(monitor: &Monitor) -> Option<Renderer> {
+    if !monitor.compositor.is_wayland() {
+        return None;
+    }
+    if monitor.compositor == Compositor::GnomeWayland {
+        return match Renderer::gnome_dbus(monitor.screen, monitor.logical_rect).await {
+            Ok(renderer) => {
+                println!("[OVERLAY] GNOME Shell extension overlay ready");
+                Some(renderer)
+            }
+            Err(e) => {
+                eprintln!("[OVERLAY] Unavailable: {e:#}");
+                None
+            }
+        };
+    }
+    let target = if let Some(name) = &monitor.output {
+        Some(OutputTarget::Name(name.clone()))
+    } else {
+        monitor
+            .logical_rect
+            .map(|(x, y, width, height)| OutputTarget::Rect {
+                x,
+                y,
+                width,
+                height,
+            })
+    };
+    match Renderer::wayland(monitor.screen, target).await {
+        Ok(renderer) => {
+            println!("[OVERLAY] Wayland layer ready");
+            Some(renderer)
+        }
+        Err(layer_err) => {
+            if let Ok(renderer) = Renderer::gnome_dbus(monitor.screen, monitor.logical_rect).await {
+                println!("[OVERLAY] GNOME Shell extension overlay ready");
+                return Some(renderer);
+            }
+            eprintln!("[OVERLAY] Unavailable: {layer_err:#}");
+            None
+        }
+    }
+}
+
 impl Backend {
     pub async fn open(opts: &Options) -> Result<Self> {
         let (mut screen, capture, renderer, input) = match opts.mode {
@@ -59,25 +106,34 @@ impl Backend {
                 )
             }
             Mode::Linux => {
-                let monitor = Monitor::detect().await?;
-                let renderer = if !opts.no_overlay && monitor.compositor.is_wayland() {
-                    match Renderer::wayland(monitor.screen, monitor.output.clone()).await {
-                        Ok(renderer) => {
-                            println!("[OVERLAY] Wayland layer ready");
-                            Some(renderer)
-                        }
-                        Err(e) => {
-                            eprintln!("[OVERLAY] Unavailable: {e:#}");
-                            None
-                        }
-                    }
+                let compositor = current_compositor();
+                #[cfg(target_os = "linux")]
+                let (monitor, portal_input) =
+                    if compositor.uses_portal() && !opts.print_context && !opts.demo {
+                        let opened = portal::open(opts.live_input).await?;
+                        let monitor = Monitor::from_portal(compositor, &opened);
+                        (monitor, opened.input)
+                    } else {
+                        (Monitor::detect().await?, None)
+                    };
+                #[cfg(not(target_os = "linux"))]
+                let monitor = {
+                    let _ = compositor;
+                    Monitor::detect().await?
+                };
+                let renderer = if !opts.no_overlay {
+                    open_linux_overlay(&monitor).await
                 } else {
                     None
                 };
                 let capture = Capture::Linux(monitor.clone());
                 let screen = monitor.screen;
                 let input = if opts.live_input {
-                    Input::Linux(Box::new(Linux::new(monitor)))
+                    #[cfg(target_os = "linux")]
+                    let linux = Linux::with_portal(monitor, portal_input);
+                    #[cfg(not(target_os = "linux"))]
+                    let linux = Linux::new(monitor);
+                    Input::Linux(Box::new(linux))
                 } else {
                     Input::Disabled
                 };
@@ -325,10 +381,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn linux_x11_and_generic_wayland_default_to_dry_run_without_touching_host() -> Result<()>
-    {
+    async fn linux_x11_gnome_kde_and_generic_wayland_default_to_dry_run_without_touching_host()
+    -> Result<()> {
         for compositor in [
             capture::Compositor::X11,
+            capture::Compositor::GnomeWayland,
+            capture::Compositor::KdeWayland,
             capture::Compositor::GenericWayland,
         ] {
             let monitor = Monitor::default_for(compositor);

@@ -6,6 +6,7 @@ pub mod bar;
 pub mod browser;
 mod cursor;
 pub mod demo;
+pub mod gnome_overlay;
 mod ink;
 pub mod native;
 pub mod options;
