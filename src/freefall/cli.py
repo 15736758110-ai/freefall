@@ -29,12 +29,15 @@ import urllib.error
 import urllib.request
 import uuid
 from dataclasses import dataclass, field
+from importlib.resources import files
 from typing import Any, Optional
 
-from aiohttp import web
+from aiohttp import ClientSession, ClientTimeout, web
 from PIL import Image, ImageDraw
 
 from .ink import InkLayer
+from .transport import BrowserPeer, NativePeer, native_peer
+from .wayland import BUTTONS, SHIFTED, VirtualInput, modifier_mask
 
 
 def load_codex_auth() -> tuple[str, str]:
@@ -482,6 +485,8 @@ class LinuxDesktopBackend(BaseBackend):
         self.wayland = bool(os.environ.get("WAYLAND_DISPLAY")) and shutil.which("grim") is not None
         self.hyprland = bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")) and shutil.which("hyprctl") is not None
         self.sway = bool(os.environ.get("SWAYSOCK")) and not self.hyprland
+        self.devices: VirtualInput | None = None
+        self.held_buttons: set[str] = set()
         self.launcher: subprocess.Popen[bytes] | None = None
         self._legacy_dispatch = False
         self._dms_launcher = False
@@ -524,6 +529,15 @@ class LinuxDesktopBackend(BaseBackend):
             self.overlay.close()
 
     def reset_input(self) -> None:
+        for button in self.held_buttons.copy():
+            try:
+                self._button(button, False)
+            except (OSError, subprocess.SubprocessError) as exc:
+                print(f"[INPUT] Failed to release {button}: {exc}", flush=True)
+        self.held_buttons.clear()
+        if self.devices:
+            self.devices.close()
+            self.devices = None
         self.held_modifiers.clear()
         self._dms_launcher = False
         if self.launcher and self.launcher.poll() is None:
@@ -619,7 +633,9 @@ class LinuxDesktopBackend(BaseBackend):
         self.cursor_x = max(0, min(self.width - 1, x))
         self.cursor_y = max(0, min(self.height - 1, y))
         sx, sy = self._scale(self.cursor_x, self.cursor_y)
-        if self.hyprland:
+        if self.devices:
+            self.devices.send("move", x=self.cursor_x, y=self.cursor_y, width=self.width, height=self.height)
+        elif self.hyprland:
             self._dispatch(f"hl.dsp.cursor.move({{x={sx},y={sy}}})", "movecursor", str(sx), str(sy))
         elif self.sway:
             self._run(["swaymsg", "seat", "seat0", "cursor", "set", str(sx), str(sy)])
@@ -629,6 +645,26 @@ class LinuxDesktopBackend(BaseBackend):
             self._run(["xdotool", "mousemove", str(sx), str(sy)])
         else:
             raise OSError("No pointer backend available")
+
+    def _button(self, button: str, down: bool) -> None:
+        code = BUTTONS[button]
+        if self.devices:
+            self.devices.send("button", code=code, down=down)
+        elif self.sway:
+            name = {"left": "button1", "right": "button3", "middle": "button2"}[button]
+            self._run(["swaymsg", "seat", "seat0", "cursor", "press" if down else "release", name])
+        elif self.wayland:
+            self._ydotool("click", hex((0x40 if down else 0x80) + code - 272))
+        elif shutil.which("xdotool"):
+            self._run(
+                ["xdotool", "mousedown" if down else "mouseup", {"left": "1", "middle": "2", "right": "3"}[button]]
+            )
+        else:
+            raise OSError("No pointer backend available")
+        if down:
+            self.held_buttons.add(button)
+        else:
+            self.held_buttons.discard(button)
 
     def _ydotool(self, *args: str) -> None:
         if self.sway:
@@ -662,7 +698,7 @@ class LinuxDesktopBackend(BaseBackend):
 
     def _with_held_modifiers(self, fn: Any) -> None:
         mod_codes = [EVDEV_KEYCODES[m.lower()] for m in self.held_modifiers if m.lower() in EVDEV_KEYCODES]
-        if mod_codes and self.wayland and shutil.which("ydotool"):
+        if mod_codes and self.wayland and not self.sway and shutil.which("ydotool"):
             self._ydotool("key", *[f"{mc}:1" for mc in mod_codes])
             try:
                 fn()
@@ -693,6 +729,12 @@ class LinuxDesktopBackend(BaseBackend):
                 self._wait_for_launcher(require_match=True)
             self._dms_launcher = False
         code = EVDEV_KEYCODES.get(lower)
+        if self.devices:
+            shifted = key_or_char in SHIFTED or (len(key_or_char) == 1 and key_or_char.isupper())
+            code = EVDEV_KEYCODES.get(SHIFTED.get(key_or_char, lower))
+            if code is not None:
+                self.devices.send("press", code=code, mods=modifier_mask(mods) | int(shifted))
+                return
         if (
             not self.sway
             and code is not None
@@ -798,6 +840,9 @@ class LinuxDesktopBackend(BaseBackend):
 
         print(f"  [LINUX LIVE] {json.dumps(cmd)}", flush=True)
 
+        if self.sway and self.devices is None and shutil.which("freefall-wayland"):
+            self.devices = VirtualInput()
+
         if ctype == "computer.move":
             x_obj = cmd.get("x", {})
             y_obj = cmd.get("y", {})
@@ -811,68 +856,80 @@ class LinuxDesktopBackend(BaseBackend):
                     await asyncio.to_thread(self._move_cursor, int(cmd["x"]["absolute"]), int(cmd["y"]["absolute"]))
             btn = cmd.get("button", "left")
             count = int(cmd.get("count") or cmd.get("clicks") or 1)
-            if self.sway:
-                button = {"left": "button1", "right": "button3", "middle": "button2"}[btn]
-                for _ in range(max(1, count)):
-                    for action in ("press", "release"):
-                        await asyncio.to_thread(self._run, ["swaymsg", "seat", "seat0", "cursor", action, button])
-            elif self.wayland:
-                code = {"left": "0xC0", "right": "0xC1", "middle": "0xC2"}.get(btn, "0xC0")
+            if not 1 <= count <= 3:
+                raise ValueError("Invalid click count")
 
-                def do_click() -> None:
-                    for _ in range(max(1, count)):
-                        self._ydotool("click", code)
+            def do_click() -> None:
+                for _ in range(count):
+                    self._button(btn, True)
+                    self._button(btn, False)
 
-                await asyncio.to_thread(self._with_held_modifiers, do_click)
-            elif shutil.which("xdotool"):
-                code = {"left": "1", "middle": "2", "right": "3"}.get(btn, "1")
-                await asyncio.to_thread(self._run, ["xdotool", "click", "--repeat", str(max(1, count)), code])
+            await asyncio.to_thread(self._with_held_modifiers, do_click)
         elif ctype == "computer.text":
             txt = str(cmd.get("text") or "")
             await asyncio.to_thread(self._type_text, txt)
         elif ctype == "computer.drag":
             frm = cmd.get("from") or {}
             to = cmd.get("to") or cmd
+            if "x" not in to and "y" not in to:
+                await asyncio.to_thread(self._button, cmd.get("button", "left"), True)
+                return "succeeded", None
             if "x" in frm and "y" in frm:
                 fx = int(frm["x"]["absolute"]) if isinstance(frm["x"], dict) else int(frm["x"])
                 fy = int(frm["y"]["absolute"]) if isinstance(frm["y"], dict) else int(frm["y"])
                 await asyncio.to_thread(self._move_cursor, fx, fy)
-            if self.wayland:
-                await asyncio.to_thread(self._ydotool, "click", "0x40")
-                await asyncio.sleep(0.05)
-                if "x" in to and "y" in to:
-                    tx = int(to["x"]["absolute"]) if isinstance(to["x"], dict) else int(to["x"])
-                    ty = int(to["y"]["absolute"]) if isinstance(to["y"], dict) else int(to["y"])
-                    await asyncio.to_thread(self._move_cursor, tx, ty)
-                await asyncio.sleep(0.05)
-                await asyncio.to_thread(self._ydotool, "click", "0x80")
+
+            def target(value, start):
+                if isinstance(value, dict):
+                    return int(value["absolute"]) if "absolute" in value else start + int(value["relative"])
+                return int(value)
+
+            x, y = self.cursor_x, self.cursor_y
+            tx, ty = target(to["x"], x), target(to["y"], y)
+            button = cmd.get("button", "left")
+            await asyncio.to_thread(self._button, button, True)
+            try:
+                for i in range(1, 9):
+                    await asyncio.sleep(0.015)
+                    await asyncio.to_thread(self._move_cursor, round(x + (tx - x) * i / 8), round(y + (ty - y) * i / 8))
+            finally:
+                await asyncio.to_thread(self._button, button, False)
         elif ctype == "computer.scroll":
             dx = int(round(float(cmd.get("dx") or cmd.get("delta_x") or 0)))
             dy = int(round(float(cmd.get("dy") or cmd.get("delta_y") or cmd.get("y") or 0)))
             if self.wayland:
                 wx = max(-10, min(10, dx // 40 if abs(dx) >= 40 else dx))
                 wy = max(-10, min(10, dy // 40 if abs(dy) >= 40 else dy))
-                await asyncio.to_thread(
-                    self._with_held_modifiers,
-                    lambda: self._ydotool("mousemove", "-w", "--", str(wx), str(wy)),
-                )
+                if self.devices:
+                    self.devices.send("scroll", dx=wx, dy=wy)
+                else:
+                    await asyncio.to_thread(
+                        self._with_held_modifiers,
+                        lambda: self._ydotool("mousemove", "-w", "--", str(wx), str(wy)),
+                    )
+            else:
+                return "failed", "No scrolling backend"
         elif ctype == "computer.hold":
             key = cmd.get("key") or cmd.get("button")
             if key:
-                if key in ("left", "right", "middle") and self.wayland:
-                    code = {"left": "0x40", "right": "0x41", "middle": "0x42"}[key]
-                    await asyncio.to_thread(self._ydotool, "click", code)
+                if key in BUTTONS:
+                    await asyncio.to_thread(self._button, key, True)
                 elif key not in self.held_modifiers:
+                    if self.devices:
+                        self.devices.send("modifiers", mods=modifier_mask([*self.held_modifiers, key]))
                     self.held_modifiers.append(key)
         elif ctype == "computer.release":
             key = cmd.get("key") or cmd.get("button")
-            if key in ("left", "right", "middle") and self.wayland:
-                code = {"left": "0x80", "right": "0x81", "middle": "0x82"}[key]
-                await asyncio.to_thread(self._ydotool, "click", code)
+            if key in BUTTONS:
+                await asyncio.to_thread(self._button, key, False)
             elif key and key in self.held_modifiers:
                 self.held_modifiers.remove(key)
-            else:
+            elif not key:
+                for button in self.held_buttons.copy():
+                    await asyncio.to_thread(self._button, button, False)
                 self.held_modifiers.clear()
+            if self.devices:
+                self.devices.send("modifiers", mods=modifier_mask(self.held_modifiers))
         elif ctype == "computer.press":
             target = cmd.get("character") or cmd.get("key") or ""
             if target:
@@ -896,6 +953,7 @@ class LinuxDesktopBackend(BaseBackend):
         elif ctype == "computer.confirm":
             title = str(cmd.get("title") or cmd.get("text") or "Action confirmation requested")
             self.set_status(f"Confirm: {title}", tone="warn")
+            return "failed", "Human confirmation required"
         elif ctype == "computer.confirm.cancel":
             self.set_status("")
         elif ctype not in ("computer.stop", "computer.hangup"):
@@ -968,429 +1026,18 @@ class AndroidAdbBackend(BaseBackend):
 
 def build_html(width: int, height: int, use_mic: bool, auto_connect: bool = True) -> str:
     init_status = "Connecting..." if auto_connect else "Disconnected (click Connect to start)"
-    return f"""<!doctype html>
-<html>
-<head>
-<meta charset="utf-8" />
-<title>Freefall</title>
-<style>
-  body {{ background:#111; color:#eee; font-family:monospace; margin:16px; }}
-  canvas {{ border:1px solid #444; max-width:100%; height:auto; display:block; }}
-  #topbar {{ display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:10px; }}
-  #statusPill {{
-    padding:6px 12px; border-radius:999px; background:#1c2430;
-    border:1px solid #39a; color:#8ef; font-weight:bold;
-  }}
-  #statusPill.warn {{ background:#332611; border-color:#ea2; color:#fd6; }}
-  #statusPill.error {{ background:#341414; border-color:#e44; color:#f99; }}
-  #audioStats {{ font-size:12px; color:#aaa; }}
-  #controls {{ margin:12px 0; display:flex; gap:8px; }}
-  input {{ flex:1; padding:8px; background:#222; color:#fff; border:1px solid #555; }}
-  button {{ padding:8px 14px; background:#2a8; color:#fff; border:none; cursor:pointer; border-radius:4px; }}
-  button.danger {{ background:#c33; }}
-  button.secondary {{ background:#445; }}
-  button:disabled {{ opacity:0.45; cursor:not-allowed; }}
-  pre {{ background:#1a1a1a; padding:10px; max-height:240px; overflow:auto; font-size:12px; }}
-</style>
-</head>
-<body>
-<div id="topbar">
-  <strong>Freefall ({width}x{height})</strong>
-  <button id="connectBtn">Connect</button>
-  <button id="disconnectBtn" class="danger" disabled>Disconnect</button>
-  <button id="muteMicBtn" class="secondary" disabled>Mute Mic</button>
-  <button id="clearAudioBtn" class="secondary" disabled>Interrupt Audio</button>
-  <button id="testOverlayBtn" class="secondary">Test Overlay</button>
-  <button id="clearOverlayBtn" class="secondary">Clear Overlay</button>
-  <button id="unmuteBtn" class="secondary" style="display:none;">Enable Audio</button>
-  <span id="statusPill">{init_status}</span>
-  <audio id="remoteAudio" controls autoplay style="height:28px;"></audio>
-  <span id="audioStats">idle</span>
-</div>
-<canvas id="screen" width="{width}" height="{height}"></canvas>
-<div id="controls">
-  <input id="promptInput" placeholder="Send live mid-session text steering (input.text.append)..." />
-  <button id="sendBtn">Send</button>
-</div>
-<pre id="log"></pre>
-<script>
-const W = {width}, H = {height};
-const USE_MIC = {"true" if use_mic else "false"};
-const AUTO_CONNECT = {"true" if auto_connect else "false"};
-const canvas = document.getElementById('screen');
-const ctx = canvas.getContext('2d');
-const logEl = document.getElementById('log');
-const statusPill = document.getElementById('statusPill');
-const audioEl = document.getElementById('remoteAudio');
-const audioStatsEl = document.getElementById('audioStats');
-const unmuteBtn = document.getElementById('unmuteBtn');
-const muteMicBtn = document.getElementById('muteMicBtn');
-const clearAudioBtn = document.getElementById('clearAudioBtn');
-const testOverlayBtn = document.getElementById('testOverlayBtn');
-const clearOverlayBtn = document.getElementById('clearOverlayBtn');
-const connectBtn = document.getElementById('connectBtn');
-const disconnectBtn = document.getElementById('disconnectBtn');
-
-let ws = null;
-let dc = null;
-let pc = null;
-let micTrack = null;
-let localTracks = [];
-let timers = [];
-let connected = false;
-let connecting = false;
-let lastRxMs = 0;
-
-function drawDisconnectedCanvas(label) {{
-  ctx.fillStyle = '#14171f';
-  ctx.fillRect(0, 0, W, H);
-  ctx.fillStyle = '#8899aa';
-  ctx.font = 'bold 28px monospace';
-  ctx.textAlign = 'center';
-  ctx.fillText(label || 'DISCONNECTED', W / 2, H / 2);
-}}
-
-function setStatus(text, tone) {{
-  statusPill.textContent = text;
-  statusPill.className = tone || '';
-}}
-
-function uiLog(line) {{
-  logEl.textContent += line + '\\n';
-  if (logEl.textContent.length > 60000) {{
-    logEl.textContent = logEl.textContent.slice(-40000);
-  }}
-  logEl.scrollTop = logEl.scrollHeight;
-  console.log(line);
-  if (ws && ws.readyState === WebSocket.OPEN) {{
-    ws.send(JSON.stringify({{ kind: 'log', message: line }}));
-  }} else {{
-    fetch('/log', {{
-      method: 'POST',
-      headers: {{ 'Content-Type': 'application/json' }},
-      body: JSON.stringify({{ message: line }}),
-      keepalive: true,
-    }}).catch(() => {{}});
-  }}
-}}
-
-window.addEventListener('error', (e) => uiLog('[JS ERR] ' + (e.message || e)));
-window.addEventListener('unhandledrejection', (e) => uiLog('[JS REJECT] ' + (e.reason && e.reason.stack || e.reason)));
-
-function setActiveControls(active) {{
-  connectBtn.disabled = active || connecting;
-  disconnectBtn.disabled = !(active || connecting || pc || dc || ws);
-  muteMicBtn.disabled = !active || !micTrack;
-  clearAudioBtn.disabled = !active;
-}}
-
-function cleanup(reason, tone) {{
-  connected = false;
-  connecting = false;
-  lastRxMs = 0;
-  for (const t of timers) clearInterval(t);
-  timers = [];
-  for (const tr of localTracks) {{
-    try {{ tr.stop(); }} catch {{}}
-  }}
-  localTracks = [];
-  micTrack = null;
-  if (dc) {{
-    dc.onclose = null;
-    try {{ dc.close(); }} catch {{}}
-    dc = null;
-  }}
-  if (pc) {{
-    pc.onconnectionstatechange = null;
-    try {{ pc.close(); }} catch {{}}
-    pc = null;
-  }}
-  if (ws) {{
-    ws.onclose = null;
-    try {{ ws.close(); }} catch {{}}
-    ws = null;
-  }}
-  audioEl.srcObject = null;
-  unmuteBtn.style.display = 'none';
-  muteMicBtn.textContent = 'Mute Mic';
-  setActiveControls(false);
-  audioStatsEl.textContent = 'idle';
-  setStatus(reason || 'Disconnected', tone || '');
-  drawDisconnectedCanvas(reason || 'DISCONNECTED');
-}}
-
-async function tryPlayAudio() {{
-  try {{
-    audioEl.muted = false;
-    await audioEl.play();
-    unmuteBtn.style.display = 'none';
-  }} catch (err) {{
-    unmuteBtn.style.display = 'inline-block';
-    uiLog('[AUDIO] Autoplay blocked — click "Enable Audio": ' + err.message);
-  }}
-}}
-unmuteBtn.onclick = () => tryPlayAudio();
-
-muteMicBtn.onclick = () => {{
-  if (!micTrack) return;
-  micTrack.enabled = !micTrack.enabled;
-  muteMicBtn.textContent = micTrack.enabled ? 'Mute Mic' : 'Unmute Mic';
-  uiLog(micTrack.enabled ? '[AUDIO] Mic unmuted' : '[AUDIO] Mic muted');
-}};
-
-clearAudioBtn.onclick = () => {{
-  if (!dc || dc.readyState !== 'open') return;
-  dc.send(JSON.stringify({{ event_id: 'evt_' + crypto.randomUUID(), type: 'audio_clear' }}));
-  uiLog('[USER] Sent audio_clear');
-}};
-
-testOverlayBtn.onclick = async () => {{
-  await fetch('/overlay/test', {{ method: 'POST' }}).catch(() => {{}});
-  uiLog('[USER] Triggered local overlay test');
-}};
-
-clearOverlayBtn.onclick = async () => {{
-  await fetch('/overlay/clear', {{ method: 'POST' }}).catch(() => {{}});
-  uiLog('[USER] Cleared local overlay');
-}};
-
-async function start() {{
-  cleanup('Connecting...');
-  connecting = true;
-  setActiveControls(false);
-
-  ws = new WebSocket(`ws://${{location.host}}/ws`);
-  await new Promise((res, rej) => {{ ws.onopen = res; ws.onerror = rej; }});
-  ws.binaryType = 'arraybuffer';
-  ws.onclose = () => {{
-    if (pc || dc) cleanup('Server stopped', 'warn');
-  }};
-
-  let latestBitmap = null;
-  ws.onmessage = async (ev) => {{
-    if (ev.data instanceof ArrayBuffer) {{
-      const blob = new Blob([ev.data], {{ type: 'image/jpeg' }});
-      latestBitmap = await createImageBitmap(blob);
-      ctx.drawImage(latestBitmap, 0, 0, W, H);
-      return;
-    }}
-    const msg = JSON.parse(ev.data);
-    if (msg.kind === 'failed') {{
-      setStatus(msg.message, 'error');
-      uiLog('[COMMAND FAILED] ' + msg.message);
-    }}
-    if (msg.kind === 'dc_send' && dc && dc.readyState === 'open') {{
-      dc.send(JSON.stringify(msg.event));
-    }}
-  }};
-
-  let tick = 0;
-  timers.push(setInterval(() => {{
-    if (latestBitmap) {{
-      ctx.drawImage(latestBitmap, 0, 0, W, H);
-    }}
-    ctx.fillStyle = (tick++ % 2 === 0) ? '#010101' : '#020202';
-    ctx.fillRect(0, H - 1, 1, 1);
-  }}, 100));
-
-  const videoTrack = canvas.captureStream(15).getVideoTracks()[0];
-  localTracks.push(videoTrack);
-
-  let audioTrack;
-  if (USE_MIC && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {{
-    const mic = await navigator.mediaDevices.getUserMedia({{
-      audio: {{ sampleRate: 48000, channelCount: 2, echoCancellation: true, noiseSuppression: true }}
-    }});
-    audioTrack = mic.getAudioTracks()[0];
-    micTrack = audioTrack;
-    localTracks.push(audioTrack);
-    uiLog('[AUDIO] Using live microphone: ' + audioTrack.label);
-  }} else {{
-    const ac = new AudioContext({{ sampleRate: 48000 }});
-    const dest = ac.createMediaStreamDestination();
-    const osc = ac.createOscillator();
-    const gain = ac.createGain();
-    gain.gain.value = 0.00001;
-    osc.connect(gain);
-    gain.connect(dest);
-    osc.start();
-    audioTrack = dest.stream.getAudioTracks()[0];
-    localTracks.push(audioTrack);
-  }}
-
-  pc = new RTCPeerConnection();
-  pc.addTransceiver(audioTrack, {{ direction: 'sendrecv' }});
-  const videoTx = pc.addTransceiver(videoTrack, {{ direction: 'sendonly' }});
-  const vCaps = RTCRtpSender.getCapabilities('video').codecs;
-  const h264 = vCaps.filter(c => c.mimeType.toLowerCase() === 'video/h264' || c.mimeType.toLowerCase() === 'video/rtx');
-  if (h264.length) videoTx.setCodecPreferences(h264);
-
-  dc = pc.createDataChannel('', {{ negotiated: true, id: 0, ordered: true }});
-  dc.onopen = () => {{
-    connecting = false;
-    connected = true;
-    lastRxMs = Date.now();
-    setStatus('Connected');
-    setActiveControls(true);
-    uiLog('[DC] OPEN');
-    ws.send(JSON.stringify({{ kind: 'dc_open' }}));
-  }};
-  dc.onclose = () => {{
-    uiLog('[DC] CLOSED');
-    if (ws && ws.readyState === WebSocket.OPEN) {{
-      ws.send(JSON.stringify({{ kind: 'dc_closed' }}));
-    }}
-    if (connected) cleanup('Closed', 'warn');
-  }};
-  dc.onmessage = (e) => {{
-    lastRxMs = Date.now();
-    if (ws && ws.readyState === WebSocket.OPEN) {{
-      ws.send(JSON.stringify({{ kind: 'dc_recv', raw: e.data }}));
-    }}
-    try {{
-      const ev = JSON.parse(e.data);
-      if (ev.type === 'telemetry.frame') return;
-      if (ev.type === 'computer.label.updated') {{
-        const lbl = ev.title || ev.text || ev.label || '';
-        if (lbl) setStatus(lbl);
-      }} else if (ev.type === 'computer.safety.started') {{
-        setStatus('Safety check...', 'warn');
-      }} else if (ev.type === 'computer.safety.finished') {{
-        const outcome = ev.outcome || 'done';
-        setStatus('Safety: ' + outcome, outcome === 'blocked' ? 'error' : '');
-      }} else if (ev.type === 'error') {{
-        const errObj = ev.error || ev;
-        const msg = errObj.code || errObj.message || 'unknown';
-        setStatus('Error: ' + msg, 'error');
-      }} else if (ev.type === 'computer.commands') {{
-        for (const u of (ev.updates || [])) {{
-          if (u.op === 'ready' && u.command) {{
-            const c = u.command;
-            const txt = c.text || c.label || c.title || c.label_text;
-            if (txt && c.type !== 'computer.text') {{
-              uiLog('[SKYDIVE TEXT] ' + c.type + ': ' + txt);
-            }}
-          }}
-        }}
-      }} else if (ev.type === 'session.closed') {{
-        uiLog('[SKYDIVE] session.closed: ' + e.data);
-        cleanup('Session closed: ' + (ev.reason || 'done'), 'warn');
-        return;
-      }}
-      uiLog('[SKYDIVE] ' + ev.type + ': ' + e.data.slice(0, 400));
-    }} catch {{
-      uiLog('[SKYDIVE] ' + String(e.data).slice(0, 300));
-    }}
-  }};
-
-  pc.ontrack = (e) => {{
-    uiLog('[PC] Remote track: ' + e.track.kind);
-    if (e.track.kind === 'audio') {{
-      audioEl.srcObject = new MediaStream([e.track]);
-      tryPlayAudio();
-    }}
-  }};
-  pc.onconnectionstatechange = () => {{
-    uiLog('[PC] state=' + pc.connectionState);
-    if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {{
-      setStatus('PC ' + pc.connectionState, 'error');
-    }}
-  }};
-
-  let statsTick = 0;
-  timers.push(setInterval(async () => {{
-    if (!pc) return;
-    try {{
-      const stats = await pc.getStats();
-      let rxPkts = 0, rxEnergy = 0, txPkts = 0, vTxFrames = 0;
-      stats.forEach(s => {{
-        if (s.type === 'inbound-rtp' && s.kind === 'audio') {{
-          rxPkts = s.packetsReceived || 0;
-          rxEnergy = s.totalAudioEnergy || 0;
-        }} else if (s.type === 'outbound-rtp' && s.kind === 'audio') {{
-          txPkts = s.packetsSent || 0;
-        }} else if (s.type === 'outbound-rtp' && s.kind === 'video') {{
-          vTxFrames = s.framesSent || 0;
-        }}
-      }});
-      const energy = rxEnergy.toFixed(3);
-      const ago = lastRxMs ? `${{((Date.now() - lastRxMs) / 1000).toFixed(0)}}s` : '-';
-      const summary =
-        `mic tx: ${{txPkts}} | skydive rx: ${{rxPkts}} (e=${{energy}}) ` +
-        `| vid tx: ${{vTxFrames}} | last ev: ${{ago}}`;
-      audioStatsEl.textContent = summary;
-      if (++statsTick % 5 === 1 && ws && ws.readyState === WebSocket.OPEN) {{
-        ws.send(JSON.stringify({{ kind: 'log', message: '[STATS] ' + summary }}));
-      }}
-    }} catch {{}}
-  }}, 1000));
-
-  const offer = await pc.createOffer();
-  await pc.setLocalDescription(offer);
-  await new Promise(resolve => {{
-    if (pc.iceGatheringState === 'complete') return resolve();
-    pc.onicegatheringstatechange = () => {{ if (pc.iceGatheringState === 'complete') resolve(); }};
-    setTimeout(resolve, 4000);
-  }});
-
-  const resp = await fetch('/offer', {{
-    method: 'POST',
-    headers: {{ 'Content-Type': 'application/json' }},
-    body: JSON.stringify({{ sdp: pc.localDescription.sdp }})
-  }});
-  const text = await resp.text();
-  if (!resp.ok) {{
-    uiLog('[OFFER ERR] ' + resp.status + ' ' + text);
-    cleanup('Offer Error ' + resp.status, 'error');
-    return;
-  }}
-  const ans = JSON.parse(text);
-  uiLog('[SESSION] id=' + (ans.session && ans.session.id));
-  await pc.setRemoteDescription({{ type: 'answer', sdp: ans.transport.sdp }});
-}}
-
-function sendPrompt() {{
-  const input = document.getElementById('promptInput');
-  const text = input.value.trim();
-  if (!text || !dc || dc.readyState !== 'open') return;
-  input.value = '';
-  const evt = {{
-    event_id: 'evt_' + crypto.randomUUID(),
-    type: 'input.text.append',
-    text,
-    source: 'typed',
-    submission_id: crypto.randomUUID(),
-  }};
-  dc.send(JSON.stringify(evt));
-  uiLog('[USER SEND] ' + text);
-}}
-
-document.getElementById('sendBtn').onclick = sendPrompt;
-connectBtn.onclick = () => {{
-  if (connected || connecting) return;
-  start().catch(err => {{
-    uiLog('[FATAL] ' + (err.stack || err));
-    cleanup('Connection failed', 'error');
-  }});
-}};
-disconnectBtn.onclick = () => {{
-  cleanup('Disconnected');
-  uiLog('[USER] Disconnected');
-}};
-document.getElementById('promptInput').addEventListener('keydown', (e) => {{
-  if (e.key === 'Enter') sendPrompt();
-}});
-
-drawDisconnectedCanvas('DISCONNECTED — CLICK CONNECT');
-if (AUTO_CONNECT) {{
-  start().catch(err => uiLog('[FATAL] ' + (err.stack || err)));
-}}
-</script>
-</body>
-</html>"""
+    return (
+        files("freefall")
+        .joinpath("ui.html")
+        .read_text(encoding="utf-8")
+        .replace("@WIDTH@", str(width))
+        .replace("@HEIGHT@", str(height))
+        .replace("@MIC@", json.dumps(use_mic))
+        .replace("@AUTO@", json.dumps(auto_connect))
+        .replace("@STATUS@", init_status)
+    )
 
 
-# ---------------------------------------------------------------------------
 # Main Server & Event Loop
 # ---------------------------------------------------------------------------
 
@@ -1399,7 +1046,7 @@ def build_session(backend: BaseBackend, prompt: str, reasoning_effort: str) -> d
     context = (
         f"You are controlling a {backend.platform_hint}. "
         f"Click coordinates are in image pixels (0..{backend.width}, 0..{backend.height}). "
-        "There is no macOS menu bar. After completing all requested steps, issue computer.stop."
+        "There is no macOS menu bar. When the task is complete, wait for further instructions."
     )
     session_obj: dict[str, Any] = {
         "type": "skydive",
@@ -1430,6 +1077,22 @@ def build_session(backend: BaseBackend, prompt: str, reasoning_effort: str) -> d
             }
         ]
     return session_obj
+
+
+async def signal_offer(session: dict[str, Any], sdp: str) -> tuple[int, str]:
+    access_token, account_id = load_codex_auth()
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "ChatGPT-Account-ID": account_id,
+        "User-Agent": "Skydive/1.0 (macOS) SkydiveEvents/1",
+        "OAI-Client-Version": "26.1213.1002518",
+    }
+    payload = {"session": session, "transport": {"type": "webrtc", "dcid": 0, "sdp": sdp}}
+    async with ClientSession(timeout=ClientTimeout(total=20)) as http:
+        async with http.post(
+            "https://chatgpt.com/realtime/sd", json=payload, headers=headers, allow_redirects=False
+        ) as reply:
+            return reply.status, await reply.text()
 
 
 async def run_poc(args: argparse.Namespace) -> None:
@@ -1469,51 +1132,49 @@ async def run_poc(args: argparse.Namespace) -> None:
             content_type="text/html",
         )
 
-    def _post_offer_sync(req: urllib.request.Request) -> tuple[int, str]:
-        try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                return resp.status, resp.read().decode("utf-8")
-        except urllib.error.HTTPError as e:
-            return e.code, e.read().decode("utf-8")
+    async def post_offer(sdp: str) -> tuple[int, str]:
+        session = build_session(backend, args.prompt, args.reasoning_effort)
+        write_trace(
+            "start",
+            {"mode": args.mode, "transport": args.transport, "prompt": args.prompt, "ink": backend.supports_ink},
+        )
+        return await signal_offer(session, sdp)
 
     async def handle_offer(request: web.Request) -> web.Response:
         body = await request.json()
-        access_token, account_id = load_codex_auth()
-        session_obj = build_session(backend, args.prompt, args.reasoning_effort)
-        write_trace("start", {"mode": args.mode, "prompt": args.prompt, "ink": backend.supports_ink})
-        payload = {
-            "session": session_obj,
-            "transport": {
-                "type": "webrtc",
-                "dcid": 0,
-                "sdp": body["sdp"],
-            },
-        }
-        req = urllib.request.Request(
-            "https://chatgpt.com/realtime/sd",
-            data=json.dumps(payload).encode("utf-8"),
-            method="POST",
-            headers={
-                "Authorization": f"Bearer {access_token}",
-                "ChatGPT-Account-ID": account_id,
-                "Content-Type": "application/json",
-                "User-Agent": "Skydive/1.0 (macOS) SkydiveEvents/1",
-                "OAI-Client-Version": "26.1213.1002518",
-            },
-        )
-        status, text = await asyncio.to_thread(_post_offer_sync, req)
+        status, text = await post_offer(body["sdp"])
         return web.Response(status=status, text=text, content_type="application/json")
 
+    sessions = asyncio.Lock()
+    active: web.WebSocketResponse | None = None
+
     async def handle_ws(request: web.Request) -> web.WebSocketResponse:
+        nonlocal active
+        if sessions.locked():
+            raise web.HTTPConflict(text="Freefall is already connected")
+        async with sessions:
+            ws = web.WebSocketResponse(heartbeat=10)
+            await ws.prepare(request)
+            active = ws
+            try:
+                await exchange(BrowserPeer(ws))
+            finally:
+                active = None
+                await ws.close()
+            return ws
+
+    async def shutdown(_app: web.Application) -> None:
+        if active is not None:
+            await active.close()
+
+    async def exchange(peer: BrowserPeer | NativePeer) -> None:
         nonlocal steering_sent
-        ws = web.WebSocketResponse()
-        await ws.prepare(request)
 
         async def push_frames() -> None:
             try:
-                while not ws.closed:
+                while not finished.is_set():
                     jpg = await asyncio.to_thread(backend.render_jpeg)
-                    await ws.send_bytes(jpg)
+                    await peer.send_bytes(jpg)
                     await asyncio.sleep(1.0 / args.fps)
             except asyncio.CancelledError:
                 pass
@@ -1523,20 +1184,18 @@ async def run_poc(args: argparse.Namespace) -> None:
         frame_task = asyncio.create_task(push_frames())
 
         try:
-            async for ws_msg in ws:
-                if ws_msg.type != web.WSMsgType.TEXT:
-                    continue
-                pkt = json.loads(ws_msg.data)
+            async for pkt in peer:
                 kind = pkt.get("kind")
                 if kind == "log":
                     print(pkt["message"], flush=True)
                     write_trace("ui", {"message": pkt["message"]})
+                elif kind == "sent":
+                    write_trace("out", pkt["event"])
                 elif kind == "clear_overlay":
                     if hasattr(backend, "overlay") and backend.overlay:
                         backend.overlay.send({"op": "clear"})
                 elif kind == "dc_closed":
-                    if not args.ui:
-                        finished.set()
+                    break
                 elif kind == "dc_recv":
                     raw = pkt["raw"]
                     ev = json.loads(raw)
@@ -1548,6 +1207,8 @@ async def run_poc(args: argparse.Namespace) -> None:
                     elif etype != "telemetry.frame":
                         print(f"[{dt:5.2f}s] [SKYDIVE -> CLIENT] {etype}: {raw[:500]}", flush=True)
 
+                    if etype == "session.closed":
+                        break
                     if etype == "computer.label.updated":
                         lbl = str(ev.get("title") or ev.get("text") or ev.get("label") or "")
                         if hasattr(backend, "set_status"):
@@ -1563,9 +1224,8 @@ async def run_poc(args: argparse.Namespace) -> None:
                                 backend.set_status(f"Blocked: {expl}", tone="error")
                             else:
                                 backend.set_status("")
-                    elif etype == "annotations.clear":
-                        if hasattr(backend, "overlay") and backend.overlay:
-                            backend.overlay.send({"op": "clear"})
+                    elif etype == "annotations.clear" and backend.supports_ink:
+                        await backend.execute_command({"type": "annotations.clear"})
                     elif etype == "computer.commands":
                         results = []
                         saw_stop = False
@@ -1583,14 +1243,19 @@ async def run_poc(args: argparse.Namespace) -> None:
                                 status, out_text = "failed", f"{ctype}: {type(exc).__name__}"
                             if status != "succeeded":
                                 print(f"[COMMAND FAILED] {ctype}: {out_text}", flush=True)
-                                await ws.send_json({"kind": "failed", "message": f"{ctype}: {out_text}"})
+                                await peer.send_json({"kind": "failed", "message": f"{ctype}: {out_text}"})
+                            elif ctype == "computer.ink" and cmd.get("tool") == "text1":
+                                print(f"[SKYDIVE TEXT] {cmd.get('text', '')}", flush=True)
                             res_item: dict[str, Any] = {
                                 "command_id": cid,
                                 "status": status,
                                 "timestamp": int((time.monotonic() - t_start) * 1_000_000),
                             }
-                            if out_text is not None:
-                                res_item["output"] = out_text
+                            if status != "succeeded":
+                                res_item["code"] = "execution_failed"
+                                write_trace("failure", {"command_id": cid, "message": out_text})
+                            elif out_text is not None:
+                                print(f"[COMMAND OUTPUT] {out_text}", flush=True)
                             results.append(res_item)
 
                         if results:
@@ -1606,7 +1271,7 @@ async def run_poc(args: argparse.Namespace) -> None:
                                 f"computer.command.results ({len(results)} cmds)",
                                 flush=True,
                             )
-                            await ws.send_json({"kind": "dc_send", "event": ack})
+                            await peer.send_json({"kind": "dc_send", "event": ack})
 
                         if (
                             args.steer_on_step2
@@ -1628,52 +1293,55 @@ async def run_poc(args: argparse.Namespace) -> None:
                                 f"input.text.append: {args.steer_on_step2!r}",
                                 flush=True,
                             )
-                            await ws.send_json({"kind": "dc_send", "event": steer_evt})
+                            await peer.send_json({"kind": "dc_send", "event": steer_evt})
 
-                        if saw_stop and not args.ui:
-                            print("[DONE] Model issued computer.stop!", flush=True)
-                            await asyncio.sleep(1.0)
-                            finished.set()
+                        if saw_stop or (
+                            args.sandbox_task and isinstance(backend, SandboxBackend) and backend.step == 3
+                        ):
+                            print(
+                                "[DONE] Session ended by model" if saw_stop else "[DONE] Both targets clicked",
+                                flush=True,
+                            )
+                            await asyncio.sleep(0.25)
+                            break
         except ConnectionResetError:
             print("[SESSION] Local transport closed", flush=True)
         finally:
             frame_task.cancel()
-            await asyncio.gather(frame_task, return_exceptions=True)
-            write_trace("end", {"reason": "websocket closed"})
+            write_trace("end", {"transport": args.transport})
             if isinstance(backend, LinuxDesktopBackend):
                 backend.reset_input()
+            elif args.ui and isinstance(backend, SandboxBackend):
+                with backend.ink_lock:
+                    backend.ink.clear()
             if not args.ui:
                 finished.set()
             if hasattr(backend, "overlay") and backend.overlay:
                 backend.overlay.send({"op": "clear"})
                 backend.overlay.send({"op": "status", "text": ""})
-        return ws
+            await asyncio.gather(frame_task, return_exceptions=True)
 
     async def handle_overlay_test(_request: web.Request) -> web.Response:
-        if hasattr(backend, "overlay") and backend.overlay:
-            cx, cy = backend.width // 2, backend.height // 2
-            backend.overlay.send(
-                {
-                    "op": "draw",
-                    "cmd": {
-                        "type": "box",
-                        "drawing_id": "test_box",
-                        "origin": {"x": cx - 180, "y": cy - 70},
-                        "size": {"width": 360, "height": 140},
-                        "style": {"color": "cyan", "width": 4},
-                        "label": "Freefall Overlay OK",
-                    },
-                }
-            )
-            backend.overlay.send({"op": "status", "text": "Freefall Overlay Active (click-through)", "tone": "info"})
-            return web.json_response({"ok": True})
-        return web.json_response({"ok": False, "reason": "overlay disabled"})
+        if not backend.supports_ink:
+            return web.json_response({"ok": False, "reason": "Overlay unavailable"})
+        x, y = backend.width // 2, backend.height // 2
+        points = [[x - 180, y - 70], [x + 180, y - 70], [x + 180, y + 70], [x - 180, y + 70], [x - 180, y - 70]]
+        for cmd in (
+            {"tool": "pen", "points": points, "size": 4},
+            {"tool": "text1", "points": [[x - 140, y - 18]], "size": 26, "text": "Freefall Overlay OK"},
+        ):
+            result, reason = await backend.execute_command({"type": "computer.ink", "color": "cyan", **cmd})
+            if result != "succeeded":
+                return web.json_response({"ok": False, "reason": reason})
+        return web.json_response({"ok": True})
 
     async def handle_overlay_clear(_request: web.Request) -> web.Response:
-        if hasattr(backend, "overlay") and backend.overlay:
-            backend.overlay.send({"op": "clear"})
-            backend.overlay.send({"op": "status", "text": ""})
-        return web.json_response({"ok": True})
+        if not backend.supports_ink:
+            return web.json_response({"ok": False, "reason": "Overlay unavailable"})
+        result, reason = await backend.execute_command({"type": "annotations.clear"})
+        if isinstance(backend, LinuxDesktopBackend):
+            backend.set_status("")
+        return web.json_response({"ok": result == "succeeded", "reason": reason})
 
     async def handle_log(request: web.Request) -> web.Response:
         try:
@@ -1686,7 +1354,44 @@ async def run_poc(args: argparse.Namespace) -> None:
             pass
         return web.json_response({"ok": True})
 
-    app = web.Application()
+    async def run_native() -> None:
+        async with native_peer() as peer:
+            status, text = await post_offer(await peer.offer())
+            if not 200 <= status < 300:
+                raise RuntimeError(f"Skydive offer failed (HTTP {status})")
+            await peer.send_json({"kind": "answer", "sdp": json.loads(text)["transport"]["sdp"]})
+            await exchange(peer)
+
+    def close_backend() -> None:
+        if hasattr(backend, "close"):
+            backend.close()
+        if trace_fp:
+            trace_fp.close()
+
+    if args.transport == "rust":
+        try:
+            await asyncio.wait_for(run_native(), args.timeout)
+        except TimeoutError:
+            print(f"[TIMEOUT] Reached {args.timeout}s", flush=True)
+        finally:
+            close_backend()
+        return
+
+    @web.middleware
+    async def local_only(request: web.Request, handler):
+        if request.host not in {f"127.0.0.1:{port}", f"localhost:{port}"}:
+            raise web.HTTPForbidden()
+        if request.path != "/" and request.headers.get("Origin") != f"http://{request.host}":
+            raise web.HTTPForbidden()
+        if request.headers.get("Sec-Fetch-Site") == "cross-site":
+            raise web.HTTPForbidden()
+        response = await handler(request)
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    app = web.Application(middlewares=[local_only])
+    app.on_shutdown.append(shutdown)
     app.router.add_get("/", handle_index)
     app.router.add_post("/offer", handle_offer)
     app.router.add_post("/log", handle_log)
@@ -1694,7 +1399,7 @@ async def run_poc(args: argparse.Namespace) -> None:
     app.router.add_post("/overlay/clear", handle_overlay_clear)
     app.router.add_get("/ws", handle_ws)
 
-    runner = web.AppRunner(app)
+    runner = web.AppRunner(app, handler_cancellation=True)
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", args.port)
     await site.start()
@@ -1743,15 +1448,18 @@ async def run_poc(args: argparse.Namespace) -> None:
         if profile is not None:
             profile.cleanup()
         await runner.cleanup()
-        if hasattr(backend, "close"):
-            backend.close()
-        if trace_fp:
-            trace_fp.close()
+        close_backend()
 
 
-def main() -> None:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="freefall", description="Freefall — a Linux/Android WebRTC client for Skydive")
     p.add_argument("--probe", action="store_true", help="Check auth, usage quota, and Linux tools (no live session)")
+    p.add_argument(
+        "--transport",
+        choices=["chrome", "rust"],
+        default="chrome",
+        help="WebRTC transport (Rust is headless and text-only)",
+    )
     p.add_argument("--mode", choices=["sandbox", "linux", "android"], default="sandbox")
     p.add_argument(
         "--prompt",
@@ -1789,13 +1497,25 @@ def main() -> None:
         default="",
         help="Optional JSONL file path to record all DataChannel events for debugging",
     )
-    args = p.parse_args()
+    args = p.parse_args(argv)
+    args.sandbox_task = args.prompt is None and args.mode == "sandbox" and not args.ui and not args.steer_on_step2
+    if not 0 < args.fps <= 30 or not 0 < args.timeout < float("inf"):
+        p.error("Use a positive timeout and a frame rate between 0 and 30")
+    if args.ui and args.transport == "rust":
+        p.error("--ui requires --transport chrome")
+    if args.transport == "rust" and not args.probe and not shutil.which("freefall-rtc"):
+        p.error("freefall-rtc not found on PATH. Build it with just build-native or use the Nix package.")
     if args.prompt is None:
         args.prompt = (
-            "Complete the on-screen task steps in order, then stop when it says ALL STEPS COMPLETE."
+            "Complete the on-screen task steps in order. Wait after ALL STEPS COMPLETE."
             if args.mode == "sandbox" and not args.ui
             else ""
         )
+    return args
+
+
+def main() -> None:
+    args = parse_args()
     if args.probe:
         raise SystemExit(probe_environment())
     try:

@@ -3,18 +3,37 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    fenix = {
+      url = "github:nix-community/fenix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     flake-utils.url = "github:numtide/flake-utils";
   };
 
   outputs = {
     self,
     nixpkgs,
+    fenix,
     flake-utils,
   }:
     flake-utils.lib.eachDefaultSystem (
       system: let
         pkgs = nixpkgs.legacyPackages.${system};
         python = pkgs.python312;
+        toolchain = fenix.packages.${system}.stable.withComponents ["cargo" "clippy" "rustc" "rustfmt"];
+        rustPlatform = pkgs.makeRustPlatform {
+          cargo = toolchain;
+          rustc = toolchain;
+        };
+        manifest = (builtins.fromTOML (builtins.readFile ./native/Cargo.toml)).package;
+        rtc = rustPlatform.buildRustPackage {
+          pname = manifest.name;
+          inherit (manifest) version;
+          src = ./native;
+          cargoLock.lockFile = ./native/Cargo.lock;
+          nativeBuildInputs = [pkgs.nasm pkgs.pkg-config];
+          buildInputs = [pkgs.libopus];
+        };
         giDeps = [
           pkgs.gtk3
           pkgs.gtk-layer-shell
@@ -29,7 +48,24 @@
           ps.pygobject3
           ps.pycairo
         ]);
+        devPackages =
+          [
+            pythonEnv
+            pkgs.ruff
+            pkgs.just
+            pkgs.alejandra
+            toolchain
+            pkgs.nasm
+            pkgs.pkg-config
+            pkgs.libopus
+          ]
+          ++ giDeps;
+        shellHook = ''
+          export GI_TYPELIB_PATH="${pkgs.lib.makeSearchPath "lib/girepository-1.0" giDeps}:''${GI_TYPELIB_PATH:-}"
+          export LD_PRELOAD="${pkgs.gtk-layer-shell}/lib/libgtk-layer-shell.so''${LD_PRELOAD:+:$LD_PRELOAD}"
+        '';
       in {
+        packages.freefall-rtc = rtc;
         packages.default = python.pkgs.buildPythonApplication {
           pname = "freefall";
           version = "0.1.0";
@@ -39,6 +75,13 @@
           build-system = [python.pkgs.setuptools];
           nativeBuildInputs = [pkgs.wrapGAppsHook3 pkgs.gobject-introspection];
           buildInputs = giDeps;
+          preFixup = ''
+            gappsWrapperArgs+=(
+              --prefix PATH : "${pkgs.lib.makeBinPath [rtc pkgs.grim pkgs.wtype pkgs.fuzzel pkgs.pulseaudio]}"
+              --prefix PYTHONPATH : "$out/${python.sitePackages}:${pythonEnv}/${python.sitePackages}"
+              --prefix LD_PRELOAD : "${pkgs.gtk-layer-shell}/lib/libgtk-layer-shell.so"
+            )
+          '';
           dependencies = [
             python.pkgs.aiohttp
             python.pkgs.pillow
@@ -50,20 +93,36 @@
           pythonImportsCheck = ["freefall"];
         };
 
-        devShells.default = pkgs.mkShell {
-          packages =
-            [
-              pythonEnv
-              pkgs.ruff
-              pkgs.just
-              pkgs.alejandra
-            ]
-            ++ giDeps;
-          shellHook = ''
-            export GI_TYPELIB_PATH="${pkgs.lib.makeSearchPath "lib/girepository-1.0" giDeps}:''${GI_TYPELIB_PATH:-}"
-            export LD_PRELOAD="${pkgs.gtk-layer-shell}/lib/libgtk-layer-shell.so''${LD_PRELOAD:+:$LD_PRELOAD}"
-          '';
-        };
+        devShells =
+          {
+            default = pkgs.mkShell {
+              packages = devPackages;
+              inherit shellHook;
+            };
+          }
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            headless = pkgs.mkShell {
+              packages =
+                devPackages
+                ++ [
+                  # libinput 1.32 added a scroll method missing in Sway 1.12's switch.
+                  (pkgs.sway-unwrapped.overrideAttrs (old: {
+                    mesonFlags = old.mesonFlags ++ ["-Dwerror=false"];
+                  }))
+                  pkgs.dbus
+                  pkgs.grim
+                  pkgs.wtype
+                  pkgs.fuzzel
+                  pkgs.mousepad
+                  pkgs.galculator
+                  pkgs.espeak-ng
+                  pkgs.sox
+                  pkgs.pulseaudio
+                  (pkgs.tesseract.override {enableLanguages = ["eng"];})
+                ];
+              inherit shellHook;
+            };
+          };
 
         formatter = pkgs.alejandra;
       }

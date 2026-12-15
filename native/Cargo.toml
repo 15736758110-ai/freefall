@@ -1,0 +1,23 @@
+[package]
+name = "freefall-rtc"
+version = "0.1.0"
+edition = "2024"
+description = "Native headless WebRTC transport for Freefall"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+bytes = "1"
+hound = "3.5"
+jpeg-decoder = { version = "0.3", default-features = false }
+openh264 = "0.9"
+opus = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+wayland-client = "0.31"
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+webrtc = "0.17.4"

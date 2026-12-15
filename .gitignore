@@ -10,3 +10,9 @@ build/
 .pytest_cache/
 result
 result-*
+
+/target/
+/native/target/
+*.jsonl
+.envrc.local
+.envrc.override
