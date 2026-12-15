@@ -21,9 +21,23 @@ pub fn sibling(name: &str) -> Result<PathBuf> {
         .with_context(|| format!("Missing {file_name}. Build with cargo build --release --bins"))
 }
 
+#[cfg(windows)]
+fn console_flags() -> u32 {
+    use windows_sys::Win32::System::{Console::GetConsoleWindow, Threading::CREATE_NO_WINDOW};
+
+    // A detached desktop bar must not create a console for every helper.
+    if unsafe { GetConsoleWindow() }.is_null() {
+        CREATE_NO_WINDOW
+    } else {
+        0
+    }
+}
+
 pub fn command(program: impl AsRef<OsStr>) -> Command {
     let mut cmd = Command::new(program);
     cmd.stdin(Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(console_flags());
     cmd
 }
 
@@ -36,8 +50,8 @@ pub fn isolate_process_group(cmd: &mut Command) -> &mut Command {
     {
         // CREATE_NEW_PROCESS_GROUP so Ctrl+C in the parent console does not
         // tear down workers before graceful cleanup runs.
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        use windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | console_flags());
     }
     cmd
 }

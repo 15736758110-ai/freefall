@@ -54,12 +54,71 @@ fn run(mut opts: Options) -> Result<()> {
 fn main() -> ExitCode {
     #[cfg(windows)]
     enable_windows_dpi_awareness();
-    match run(Options::parse()) {
+
+    #[cfg(windows)]
+    let desktop_launch = windows_desktop_launch();
+    #[cfg(not(windows))]
+    let desktop_launch = false;
+
+    let opts = if desktop_launch {
+        Options::parse_from(["freefall", "--mode", "windows", "--bar"])
+    } else {
+        Options::parse()
+    };
+    match run(opts) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
+            #[cfg(windows)]
+            if desktop_launch {
+                show_windows_startup_error(&e);
+            }
             eprintln!("freefall: {e:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn is_desktop_launch(arg_count: usize, console_processes: u32) -> bool {
+    // Explorer starts a console executable with its own console. An existing
+    // shell shares its console with the child. Zero means the query failed.
+    arg_count == 1 && console_processes == 1
+}
+
+#[cfg(windows)]
+fn windows_desktop_launch() -> bool {
+    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+
+    let mut attached = [0; 2];
+    let count = unsafe { GetConsoleProcessList(attached.as_mut_ptr(), 2) };
+    if !is_desktop_launch(std::env::args_os().len(), count) {
+        return false;
+    }
+    unsafe { FreeConsole() };
+    true
+}
+
+#[test]
+fn only_an_argument_free_private_console_opens_the_bar() {
+    assert!(is_desktop_launch(1, 1));
+    assert!(!is_desktop_launch(1, 0));
+    assert!(!is_desktop_launch(1, 2));
+    assert!(!is_desktop_launch(2, 1));
+}
+
+#[cfg(windows)]
+fn show_windows_startup_error(error: &anyhow::Error) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+
+    let title: Vec<_> = "Freefall".encode_utf16().chain([0]).collect();
+    let message: Vec<_> = format!("{error:#}").encode_utf16().chain([0]).collect();
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            message.as_ptr(),
+            title.as_ptr(),
+            MB_ICONERROR,
+        );
     }
 }
 
