@@ -1,4 +1,5 @@
 //! Shared session and desktop support for freefall.
+pub mod auth;
 pub mod backend;
 pub mod browser;
 mod cursor;

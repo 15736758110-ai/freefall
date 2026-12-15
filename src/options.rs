@@ -29,9 +29,12 @@ pub enum Transport {
     about = "A Linux and Android WebRTC client for Skydive"
 )]
 pub struct Options {
-    /// Check local tools and account access without starting a session.
-    #[arg(long)]
+    /// Check local tools, display session, and account access without starting a session.
+    #[arg(long, visible_alias = "doctor")]
     pub probe: bool,
+    /// Sign in with Codex and verify credentials without starting a session.
+    #[arg(long, conflicts_with = "probe")]
+    pub login: bool,
     /// WebRTC peer. Defaults to Rust or Chrome with --ui.
     #[arg(long, value_enum)]
     transport: Option<Transport>,
@@ -237,5 +240,27 @@ mod tests {
         assert!(
             Options::try_parse_from(["freefall", "--mic", "--audio-input", "mic.wav"]).is_err()
         );
+    }
+
+    #[test]
+    fn probe_doctor_and_login_flags_parse_cleanly() -> Result<()> {
+        let probe = Options::try_parse_from(["freefall", "--probe"])?;
+        assert!(probe.probe);
+        assert!(!probe.login);
+        probe.validate()?;
+
+        let doctor = Options::try_parse_from(["freefall", "--doctor"])?;
+        assert!(doctor.probe);
+        assert!(!doctor.login);
+        doctor.validate()?;
+
+        let login = Options::try_parse_from(["freefall", "--login"])?;
+        assert!(login.login);
+        assert!(!login.probe);
+        login.validate()?;
+
+        assert!(Options::try_parse_from(["freefall", "--login", "--probe"]).is_err());
+        assert!(Options::try_parse_from(["freefall", "--login", "--doctor"]).is_err());
+        Ok(())
     }
 }
