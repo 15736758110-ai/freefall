@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -54,19 +54,28 @@ class NativePeer:
 
 
 @asynccontextmanager
-async def native_peer() -> AsyncIterator[NativePeer]:
+async def native_peer(audio: dict[str, Any], on_stats: Callable[[dict[str, Any]], None]) -> AsyncIterator[NativePeer]:
     proc = await asyncio.create_subprocess_exec(
         "freefall-rtc", stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=512 * 1024
     )
     peer = NativePeer(proc)
+
+    async def drain() -> None:
+        async for message in peer:
+            if message["kind"] == "stats":
+                on_stats(message)
+        await proc.wait()
+
     try:
+        await peer.send_bytes(json.dumps(audio).encode())
         yield peer
     finally:
         peer.writer.close()
         try:
-            await asyncio.wait_for(proc.wait(), 2)
+            await asyncio.wait_for(drain(), 3)
         except TimeoutError:
-            proc.kill()
+            if proc.returncode is None:
+                proc.kill()
             await proc.wait()
     if proc.returncode:
         raise RuntimeError(f"freefall-rtc exited with status {proc.returncode}")

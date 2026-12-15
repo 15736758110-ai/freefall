@@ -36,6 +36,7 @@ from aiohttp import ClientSession, ClientTimeout, web
 from PIL import Image, ImageDraw
 
 from .ink import InkLayer
+from .speech import Readback
 from .transport import BrowserPeer, NativePeer, native_peer
 from .wayland import BUTTONS, SHIFTED, VirtualInput, modifier_mask
 
@@ -1138,7 +1139,19 @@ async def run_poc(args: argparse.Namespace) -> None:
             "start",
             {"mode": args.mode, "transport": args.transport, "prompt": args.prompt, "ink": backend.supports_ink},
         )
-        return await signal_offer(session, sdp)
+        status, text = await signal_offer(session, sdp)
+        if 200 <= status < 300:
+            answer = json.loads(text)["transport"]["sdp"]
+            media = {}
+            kind = ""
+            for line in answer.splitlines():
+                if line.startswith("m="):
+                    kind = line[2:].split()[0]
+                if line in ("a=sendrecv", "a=sendonly", "a=recvonly", "a=inactive"):
+                    media[kind] = line[2:]
+            print(f"[RTC] Server directions {media}", flush=True)
+            write_trace("media", media)
+        return status, text
 
     async def handle_offer(request: web.Request) -> web.Response:
         body = await request.json()
@@ -1182,6 +1195,7 @@ async def run_poc(args: argparse.Namespace) -> None:
                 print(f"[FRAME LOOP ERR] {e}", flush=True)
 
         frame_task = asyncio.create_task(push_frames())
+        readback = Readback() if args.speak_labels else None
 
         try:
             async for pkt in peer:
@@ -1189,8 +1203,15 @@ async def run_poc(args: argparse.Namespace) -> None:
                 if kind == "log":
                     print(pkt["message"], flush=True)
                     write_trace("ui", {"message": pkt["message"]})
+                elif kind == "stats":
+                    on_stats(pkt)
+                elif kind == "fatal":
+                    raise RuntimeError(pkt["message"])
                 elif kind == "sent":
                     write_trace("out", pkt["event"])
+                    if readback and pkt["event"]["type"] == "audio_clear":
+                        await readback.stop()
+                        readback = Readback()
                 elif kind == "clear_overlay":
                     if hasattr(backend, "overlay") and backend.overlay:
                         backend.overlay.send({"op": "clear"})
@@ -1245,7 +1266,10 @@ async def run_poc(args: argparse.Namespace) -> None:
                                 print(f"[COMMAND FAILED] {ctype}: {out_text}", flush=True)
                                 await peer.send_json({"kind": "failed", "message": f"{ctype}: {out_text}"})
                             elif ctype == "computer.ink" and cmd.get("tool") == "text1":
-                                print(f"[SKYDIVE TEXT] {cmd.get('text', '')}", flush=True)
+                                if isinstance(peer, NativePeer):
+                                    print(f"[SKYDIVE TEXT] {cmd.get('text', '')}", flush=True)
+                                if readback:
+                                    readback.add(str(cmd["text"]))
                             res_item: dict[str, Any] = {
                                 "command_id": cid,
                                 "status": status,
@@ -1319,6 +1343,8 @@ async def run_poc(args: argparse.Namespace) -> None:
             if hasattr(backend, "overlay") and backend.overlay:
                 backend.overlay.send({"op": "clear"})
                 backend.overlay.send({"op": "status", "text": ""})
+            if readback:
+                await readback.stop()
             await asyncio.gather(frame_task, return_exceptions=True)
 
     async def handle_overlay_test(_request: web.Request) -> web.Response:
@@ -1354,8 +1380,17 @@ async def run_poc(args: argparse.Namespace) -> None:
             pass
         return web.json_response({"ok": True})
 
+    def on_stats(stats: dict[str, Any]) -> None:
+        write_trace("stats", stats)
+        print(
+            f"[AUDIO] tx={stats['audio_tx']} peak={stats['tx_peak']} "
+            f"rx={stats['audio_rx']} peak={stats['rx_peak']} samples={stats['rx_samples']}",
+            flush=True,
+        )
+
     async def run_native() -> None:
-        async with native_peer() as peer:
+        audio = {"mic": args.mic, "play": args.play_audio, "input": args.audio_input, "output": args.audio_output}
+        async with native_peer(audio, on_stats) as peer:
             status, text = await post_offer(await peer.offer())
             if not 200 <= status < 300:
                 raise RuntimeError(f"Skydive offer failed (HTTP {status})")
@@ -1458,8 +1493,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--transport",
         choices=["chrome", "rust"],
         default="chrome",
-        help="WebRTC transport (Rust is headless and text-only)",
+        help="WebRTC transport (Rust runs without a browser)",
     )
+    source = p.add_mutually_exclusive_group()
+    source.add_argument("--mic", action="store_true", help="Send the default PulseAudio microphone with Rust")
+    source.add_argument("--audio-input", metavar="WAV", help="Send 48 kHz mono PCM16 WAV once with Rust")
+    p.add_argument("--audio-output", metavar="WAV", help="Record incoming WebRTC audio to a new WAV (Rust)")
+    p.add_argument("--play-audio", action="store_true", help="Play incoming WebRTC audio via PulseAudio (Rust)")
+    p.add_argument("--speak-labels", action="store_true", help="Read ink labels locally with eSpeak NG")
     p.add_argument("--mode", choices=["sandbox", "linux", "android"], default="sandbox")
     p.add_argument(
         "--prompt",
@@ -1498,7 +1539,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional JSONL file path to record all DataChannel events for debugging",
     )
     args = p.parse_args(argv)
-    args.sandbox_task = args.prompt is None and args.mode == "sandbox" and not args.ui and not args.steer_on_step2
+    if args.transport != "rust" and (args.mic or args.audio_input or args.audio_output or args.play_audio):
+        p.error("Headless audio flags require --transport rust")
+    if args.audio_output and os.path.exists(args.audio_output):
+        p.error("Choose a new file for --audio-output")
+    if (args.mic or args.play_audio) and not shutil.which("pacat"):
+        p.error("Install pacat for microphone or speaker access")
+    if args.speak_labels and not (shutil.which("espeak-ng") and shutil.which("pacat")):
+        p.error("Local readback requires espeak-ng and pacat")
+    args.sandbox_task = (
+        args.prompt is None
+        and args.mode == "sandbox"
+        and not args.ui
+        and not args.steer_on_step2
+        and not args.mic
+        and not args.audio_input
+    )
     if not 0 < args.fps <= 30 or not 0 < args.timeout < float("inf"):
         p.error("Use a positive timeout and a frame rate between 0 and 30")
     if args.ui and args.transport == "rust":
@@ -1508,7 +1564,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.prompt is None:
         args.prompt = (
             "Complete the on-screen task steps in order. Wait after ALL STEPS COMPLETE."
-            if args.mode == "sandbox" and not args.ui
+            if args.mode == "sandbox" and not args.ui and not args.mic and not args.audio_input
             else ""
         )
     return args

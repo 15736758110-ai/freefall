@@ -1,6 +1,8 @@
 //! Credential-free WebRTC worker. Stdin carries length-prefixed JSON or JPEG,
 //! stdout emits one JSON event per line. The parent owns signaling and input.
 
+mod audio;
+
 use std::io::{self, Read};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,10 +14,10 @@ use openh264::OpenH264API;
 use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, IntraFramePeriod, Profile};
 use openh264::formats::{RgbSliceU8, YUVBuffer};
 use serde_json::{Value, json};
-use tokio::time::{self, MissedTickBehavior};
-use webrtc::api::APIBuilder;
+use tokio::time;
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::{MIME_TYPE_H264, MIME_TYPE_OPUS, MediaEngine};
+use webrtc::api::{API, APIBuilder, setting_engine::SettingEngine};
 use webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 use webrtc::interceptor::registry::Registry;
@@ -57,7 +59,7 @@ fn encoder() -> Result<Encoder> {
         .max_frame_rate(FrameRate::from_hz(15.0))
         .profile(Profile::Baseline)
         .intra_frame_period(IntraFramePeriod::from_num_frames(20))
-        .skip_frames(false);
+        .skip_frames(true);
     Ok(Encoder::with_api_config(
         OpenH264API::from_source(),
         config,
@@ -103,25 +105,11 @@ async fn add_track(
     Ok(track)
 }
 
-async fn silent_audio(audio: Arc<TrackLocalStaticSample>) -> Result<()> {
-    let duration = Duration::from_millis(20);
-    let mut clock = time::interval(duration);
-    clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let sample = Sample {
-        data: Bytes::from_static(&[0xf8, 0xff, 0xfe]),
-        duration,
-        ..Default::default()
-    };
-    loop {
-        clock.tick().await;
-        audio.write_sample(&sample).await?;
-    }
-}
-
 async fn run(
     pc: &RTCPeerConnection,
     opus: RTCRtpCodecCapability,
     h264: RTCRtpCodecCapability,
+    sound: &mut audio::Audio,
 ) -> Result<()> {
     let audio = add_track(pc, opus, "audio", RTCRtpTransceiverDirection::Sendrecv).await?;
     let video = add_track(pc, h264, "screen", RTCRtpTransceiverDirection::Sendonly).await?;
@@ -186,7 +174,7 @@ async fn run(
     let mut encoder = encoder()?;
     let mut previous = Instant::now();
     let mut frames = 0u64;
-    let silence = tokio::spawn(silent_audio(audio));
+    sound.start(audio, dc.clone());
     while let Some(packet) = read_message(&mut reader)? {
         if packet.starts_with(&[0xff, 0xd8]) {
             if dc.ready_state() != RTCDataChannelState::Open {
@@ -216,12 +204,10 @@ async fn run(
             dc.send_text(msg["event"].to_string()).await?;
         }
     }
-    silence.abort();
     Ok(())
 }
 
-#[tokio::main(worker_threads = 3)]
-async fn main() -> Result<()> {
+fn rtc_api(settings: SettingEngine) -> Result<(API, RTCRtpCodecCapability, RTCRtpCodecCapability)> {
     let mut media = MediaEngine::default();
     let opus = RTCRtpCodecCapability {
         mime_type: MIME_TYPE_OPUS.into(),
@@ -253,10 +239,22 @@ async fn main() -> Result<()> {
     let registry = register_default_interceptors(Registry::new(), &mut media)?;
     let api = APIBuilder::new()
         .with_media_engine(media)
+        .with_setting_engine(settings)
         .with_interceptor_registry(registry)
         .build();
+    Ok((api, opus, h264))
+}
+
+#[tokio::main(worker_threads = 3)]
+async fn main() -> Result<()> {
+    let config = read_message(&mut io::stdin().lock())?.context("missing config")?;
+    let options: audio::Options = serde_json::from_slice(&config)?;
+    let mut sound = audio::Audio::open(&options)?;
+    let (api, opus, h264) = rtc_api(SettingEngine::default())?;
     let pc = api.new_peer_connection(Default::default()).await?;
-    let result = run(&pc, opus, h264).await;
+    sound.receive(&pc);
+    let result = run(&pc, opus, h264, &mut sound).await;
+    sound.finish().await?;
     pc.close().await?;
     result
 }

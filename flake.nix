@@ -58,6 +58,8 @@
             pkgs.nasm
             pkgs.pkg-config
             pkgs.libopus
+            pkgs.pulseaudio
+            pkgs.espeak-ng
           ]
           ++ giDeps;
         shellHook = ''
@@ -77,7 +79,7 @@
           buildInputs = giDeps;
           preFixup = ''
             gappsWrapperArgs+=(
-              --prefix PATH : "${pkgs.lib.makeBinPath [rtc pkgs.grim pkgs.wtype pkgs.fuzzel pkgs.pulseaudio]}"
+              --prefix PATH : "${pkgs.lib.makeBinPath [rtc pkgs.grim pkgs.wtype pkgs.fuzzel pkgs.pulseaudio pkgs.espeak-ng]}"
               --prefix PYTHONPATH : "$out/${python.sitePackages}:${pythonEnv}/${python.sitePackages}"
               --prefix LD_PRELOAD : "${pkgs.gtk-layer-shell}/lib/libgtk-layer-shell.so"
             )
@@ -115,9 +117,7 @@
                   pkgs.fuzzel
                   pkgs.mousepad
                   pkgs.galculator
-                  pkgs.espeak-ng
                   pkgs.sox
-                  pkgs.pulseaudio
                   (pkgs.tesseract.override {enableLanguages = ["eng"];})
                 ];
               inherit shellHook;

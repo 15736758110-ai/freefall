@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageOps
+from voice import inject, stop, virtual_audio
 
 ROOT = Path(__file__).resolve().parents[1]
 APPS = {"mousepad": "org.xfce.mousepad", "galculator": "galculator"}
@@ -240,17 +241,27 @@ def live(output, args, app):
             trace,
             "--timeout",
             str(args.timeout),
-            "--prompt",
-            PROMPTS[app],
         ]
     )
+    if args.voice:
+        command.extend(["--mic", "--play-audio", "--speak-labels", "--audio-output", output / "remote.wav"])
+    else:
+        command.extend(["--prompt", PROMPTS[app]])
     expected = "NATIVE" if app == "mousepad" else "TOTAL"
     verified = False
     error = "No labeled box"
     deadline = time.monotonic() + args.timeout + 15
     with (output / "session.log").open("wb") as log:
         proc = subprocess.Popen(command, stdout=log, stderr=log)
+        speech = None
         try:
+            if args.voice:
+                speech = inject(
+                    "Open the calculator app called Galculator, with a G. "
+                    "Use your keyboard to calculate seventeen times six. "
+                    "Put a cyan box around the result display. "
+                    "Below the box, draw a large cyan label saying Total, in capital letters."
+                )
             while proc.poll() is None:
                 require(time.monotonic() < deadline, "Client failed to shut down")
                 time.sleep(0.2)
@@ -281,15 +292,24 @@ def live(output, args, app):
                         result = read_result(image)
                         require(result == "102", f"Expected calculator result 102, saw {result!r}")
                     verified = True
+                    if args.voice:
+                        time.sleep(2)
                     proc.send_signal(signal.SIGINT)
                 except RuntimeError as exc:
                     error = str(exc)
         finally:
+            if speech:
+                stop(speech)
             if proc.poll() is None:
                 proc.terminate()
                 proc.wait(timeout=5)
     require(proc.returncode == 0, f"Client exited with {proc.returncode}")
     events = trace_events(trace)
+    if args.voice:
+        require(all(not item["event"].get("prompt") for item in events if item["dir"] == "start"), "Text prompt sent")
+        stats = next(e["event"] for e in events if e["dir"] == "stats" and e["event"]["final"])
+        require(stats["tx_peak"] > 1000 and stats["audio_tx"] > 100, "No speech sent")
+        print(f"Microphone peak {stats['tx_peak']}, sent {stats['audio_tx']}, received {stats['audio_rx']} packets")
     require(any(e["dir"] == "end" for e in events), "Missing disconnect")
     require(not any(e["event"].get("type") == "error" for e in events), "Protocol error")
     ready = [
@@ -377,6 +397,7 @@ def launch(output, args, app):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true", help="Use a real, metered Skydive session per case")
+    parser.add_argument("--voice", action="store_true", help="Use a virtual mic and record the private readback sink")
     parser.add_argument("--transport", default="rust", choices=["chrome", "rust"])
     parser.add_argument("--case", choices=APPS)
     parser.add_argument("--repeat", type=int, default=1)
@@ -385,13 +406,20 @@ def main():
     parser.add_argument("--artifacts", type=Path, help="Parent directory for private logs and screenshots")
     parser.add_argument("--child", nargs=2, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.voice:
+        if not args.live or args.transport != "rust" or args.case == "mousepad":
+            parser.error("--voice requires --live with the Rust calculator case")
+        args.case = "galculator"
     if args.repeat < 1 or not 0 < args.timeout <= 120:
         parser.error("Use a positive repeat count and a timeout of at most 120 seconds")
     if args.child:
         output, app = args.child
         sys.path.insert(0, str(ROOT / "src"))
         with desktop(Path(output)):
-            if args.live:
+            if args.voice:
+                with virtual_audio(Path(output)):
+                    live(Path(output), args, app)
+            elif args.live:
                 live(Path(output), args, app)
             else:
                 asyncio.run(offline(Path(output)))
