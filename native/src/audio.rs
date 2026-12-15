@@ -80,7 +80,7 @@ fn pulse(record: bool) -> Result<Child> {
             "--rate=48000",
             "--channels=1",
             "--latency-msec=60",
-            "--client-name=Freefall",
+            "--client-name=freefall",
         ])
         .kill_on_drop(true);
     if record {

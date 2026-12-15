@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>Freefall</title>
+<title>freefall</title>
 <style>
   :root { color-scheme:dark; font:14px system-ui,sans-serif; color:#e9eef7; background:#12151b; }
   body { max-width:1400px; margin:0 auto; padding:16px; }
@@ -29,7 +29,7 @@
 </head>
 <body>
 <div id="topbar">
-  <strong>Freefall</strong>
+  <strong>freefall</strong>
   <span>@TARGET@</span>
   <button id="connectBtn">Connect</button>
   <button id="disconnectBtn" class="danger" disabled>Disconnect</button>
@@ -234,7 +234,7 @@ async function connect(s) {
   ws.onclose = e => closeSession(s, e.reason || 'Disconnected', e.code === 1011 ? 'error' : '');
   await new Promise((resolve, reject) => {
     ws.onopen = resolve;
-    ws.onerror = () => reject(new Error('Could not reach Freefall'));
+    ws.onerror = () => reject(new Error('Could not reach freefall'));
   });
   if (s !== current) return;
   let serial = 0;

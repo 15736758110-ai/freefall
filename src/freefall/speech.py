@@ -31,7 +31,7 @@ async def speak(text: str) -> None:
                 "--channels=1",
                 f"--rate={sound.getframerate()}",
                 "--latency-msec=75",
-                "--client-name=Freefall-readback",
+                "--client-name=freefall-readback",
             ],
             sound.readframes(sound.getnframes()),
         )

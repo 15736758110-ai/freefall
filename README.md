@@ -1,6 +1,6 @@
-# Freefall
+# freefall
 
-Freefall connects a Linux desktop to Skydive over WebRTC. Ask a question by voice and it can write an answer, draw a box around a control, or erase a mark. The overlay is transparent to clicks and does not take keyboard focus. You can separately give the session permission to type, click, drag and launch apps.
+freefall connects a Linux desktop to Skydive over WebRTC. Ask a question by voice and it can write an answer, draw a box around a control, or erase a mark. The overlay is transparent to clicks and does not take keyboard focus. You can separately give the session permission to type, click, drag and launch apps.
 
 This is an unofficial client for an undocumented service. You need a signed-in Codex account with Skydive access. A live session sends screen video to the service and consumes account usage, including when keyboard and mouse input are disabled.
 
@@ -8,7 +8,7 @@ This is an unofficial client for an undocumented service. You need a signed-in C
 
 ## Ask by voice and get an overlay
 
-Run from the checkout on a Wayland desktop with Nix flakes enabled. Freefall uses the default PulseAudio or PipeWire-Pulse microphone. Close sensitive windows before connecting.
+Run from the checkout on a Wayland desktop with Nix flakes enabled. freefall uses the default PulseAudio or PipeWire-Pulse microphone. Close sensitive windows before connecting.
 
 ```sh
 nix run . -- --mode linux --mic --interactive --timeout 300

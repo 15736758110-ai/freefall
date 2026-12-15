@@ -2,7 +2,7 @@
 name = "freefall-rtc"
 version = "0.1.0"
 edition = "2024"
-description = "Native headless WebRTC transport for Freefall"
+description = "Native headless WebRTC transport for freefall"
 license = "MIT"
 publish = false
 
@@ -23,5 +23,5 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 webrtc = "0.17.4"
 
 [patch.crates-io]
-# Prepared by the flake, for Freefall's single pre-negotiated channel.
+# Prepared by the flake, for freefall's single pre-negotiated channel.
 webrtc-sctp = { path = ".deps/webrtc-sctp" }

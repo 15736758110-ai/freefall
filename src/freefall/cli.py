@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Freefall signaling, computer backends and session control for Rust and browser WebRTC peers."""
+"""freefall signaling, computer backends and session control for Rust and browser WebRTC peers."""
 
 import argparse
 import asyncio
@@ -39,7 +39,7 @@ def load_codex_auth() -> tuple[str, str]:
 
 def probe_environment() -> int:
     """Check Codex auth, Skydive usage/entitlement endpoints, and local Linux tooling (zero WebRTC usage)."""
-    print("=== Freefall Probe (account checks only, no WebRTC session) ===")
+    print("=== freefall Probe (account checks only, no WebRTC session) ===")
     ydotool_sock = os.environ.get("YDOTOOL_SOCKET") or (
         "/run/ydotoold/socket" if os.path.exists("/run/ydotoold/socket") else "(none)"
     )
@@ -174,7 +174,7 @@ class SandboxBackend(BaseBackend):
         d.rectangle([0, 0, self.width, 44], fill=(15, 18, 25))
         d.text(
             (18, 14),
-            f"Freefall Sandbox  |  Step {self.step}/3  |  frame={self.frame_no}",
+            f"freefall Sandbox  |  Step {self.step}/3  |  frame={self.frame_no}",
             fill=(220, 230, 245),
         )
 
@@ -1231,7 +1231,7 @@ async def run_poc(args: argparse.Namespace) -> None:
     async def handle_ws(request: web.Request) -> web.WebSocketResponse:
         nonlocal active
         if sessions.locked():
-            raise web.HTTPConflict(text="Freefall is already connected")
+            raise web.HTTPConflict(text="freefall is already connected")
         async with sessions:
             ws = web.WebSocketResponse(heartbeat=10)
             await ws.prepare(request)
@@ -1245,7 +1245,7 @@ async def run_poc(args: argparse.Namespace) -> None:
                 await ws.close(message=b"Session time limit reached")
             except RuntimeError as exc:
                 print(f"[SESSION] {exc}", flush=True)
-                await ws.close(code=1011, message=b"Session failed. Check Freefall logs.")
+                await ws.close(code=1011, message=b"Session failed. Check freefall logs.")
             finally:
                 active = None
                 await ws.close()
@@ -1451,7 +1451,7 @@ async def run_poc(args: argparse.Namespace) -> None:
         points = [[x - 180, y - 70], [x + 180, y - 70], [x + 180, y + 70], [x - 180, y + 70], [x - 180, y - 70]]
         for cmd in (
             {"tool": "pen", "points": points, "size": 4},
-            {"tool": "text1", "points": [[x - 140, y - 18]], "size": 26, "text": "Freefall Overlay OK"},
+            {"tool": "text1", "points": [[x - 140, y - 18]], "size": 26, "text": "freefall Overlay OK"},
         ):
             result, reason = await backend.execute_command({"type": "computer.ink", "color": "cyan", **cmd})
             if result != "succeeded":
@@ -1564,7 +1564,7 @@ async def run_poc(args: argparse.Namespace) -> None:
     await site.start()
     port = site._server.sockets[0].getsockname()[1]
     url = f"http://127.0.0.1:{port}/"
-    print(f"[SERVER] Freefall listening on {url} (mode={args.mode})", flush=True)
+    print(f"[SERVER] freefall listening on {url} (mode={args.mode})", flush=True)
 
     profile = None
     try:
@@ -1616,7 +1616,7 @@ async def run_poc(args: argparse.Namespace) -> None:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(prog="freefall", description="Freefall — a Linux/Android WebRTC client for Skydive")
+    p = argparse.ArgumentParser(prog="freefall", description="freefall — a Linux/Android WebRTC client for Skydive")
     p.add_argument("--probe", action="store_true", help="Check auth, usage quota, and Linux tools (no live session)")
     p.add_argument(
         "--transport",
@@ -1715,7 +1715,7 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     except (OSError, RuntimeError, KeyError, ClientError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"Freefall: {exc}") from None
+        raise SystemExit(f"freefall: {exc}") from None
 
 
 if __name__ == "__main__":

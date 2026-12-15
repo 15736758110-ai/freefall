@@ -1,4 +1,4 @@
-"""Run the actual Freefall page in a disposable Chrome profile. Offline unless --live is given."""
+"""Run the actual freefall page in a disposable Chrome profile. Offline unless --live is given."""
 
 import argparse
 import asyncio

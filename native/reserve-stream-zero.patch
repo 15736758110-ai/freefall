@@ -21,7 +21,7 @@
              Arc::clone(&awake_write_loop_ch),
          );
 
-+        // Freefall pre-negotiates stream zero. Reserve it before the reader can
++        // freefall pre-negotiates stream zero. Reserve it before the reader can
 +        // mistake an early application message for an incoming DCEP channel.
 +        let negotiated_zero = if is_client {
 +            Some(ai.open_stream(0, PayloadProtocolIdentifier::Binary)?)

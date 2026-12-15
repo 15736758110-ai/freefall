@@ -1,4 +1,4 @@
-# Freefall
+# freefall
 
 Unofficial Linux and Android client for Skydive.
 

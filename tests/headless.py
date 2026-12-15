@@ -798,7 +798,7 @@ def main():
     parser.add_argument("--case", choices=APPS)
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--timeout", type=float)
-    parser.add_argument("--binary", type=Path, help="Test an installed Freefall executable")
+    parser.add_argument("--binary", type=Path, help="Test an installed freefall executable")
     parser.add_argument("--artifacts", type=Path, help="Parent directory for private logs and screenshots")
     parser.add_argument("--child", nargs=2, help=argparse.SUPPRESS)
     args = parser.parse_args()
