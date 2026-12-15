@@ -138,6 +138,21 @@ nix run . -- --mode linux --live-input --hyprland-bindings --print-context
 }
 ```
 
+## Let Skydive run named local actions
+
+On Linux with a working Wayland overlay, you can give Skydive a short menu of commands. Review [the Hyprland example](examples/hyprland.json), then preview the instructions and start the bar.
+
+```sh
+nix run . -- --mode linux --live-input --session-config examples/hyprland.json --print-context
+nix run . -- --mode linux --bar --session-config examples/hyprland.json
+```
+
+Leave **Overlay** on and enable **Live input + @ff**. Try “Generate a six-digit ticket and tell me the number” or “Switch to workspace 10.” This example also turns on shortcut discovery. It uses `shuf`, `uname` and a Lua dispatcher in `hyprctl`.
+
+Each entry in `actions` has a name, a short `description` and a fixed `argv` array. For example, when Skydive sends `@ff os` as one typing command, Freefall runs `uname -sm` and shows the result near the top left. It accepts only exact names. The model cannot supply extra arguments. With actions configured, typing requests beginning with the word `@ff` are reserved on Linux.
+
+**Actions run automatically as your user.** Only configure commands you trust to run repeatedly. Skydive receives the names and descriptions in the session context. The command lines stay local, and the shared screen shows up to 512 bytes of standard output. Keep sensitive information out of descriptions and output. Commands time out after three seconds. Omit `actions` to keep ordinary typing and shortcut support alone.
+
 ## Diagnostics and authentication
 
 `nix run . -- --probe` (or `--doctor`) checks the installed workers, display session, local tools, Wayland layer-shell support and account endpoints without opening a WebRTC session or capturing the screen. Run `--login` to sign in via Codex and verify credentials. Signaling resolves credentials from `FREEFALL_ACCESS_TOKEN`, `$CODEX_HOME/auth.json` / `~/.codex/auth.json`, or a `codex app-server` fallback. The Rust media worker and the browser never receive the OAuth token.
@@ -146,7 +161,7 @@ Add `--trace /path/to/private/session.jsonl` for timestamped events, command res
 
 ## Develop and verify
 
-The package ships three Rust executables. `freefall` owns the session, commands, native floating bar and overlay, and embeds the optional Chrome control page. `freefall-rtc` handles native media and `freefall-wayland` handles Sway input. Keep the workers next to the client when using a local build. Acceptance test drivers live under `examples/`.
+The package ships three Rust executables. `freefall` owns the session, commands, native floating bar and overlay, and embeds the optional Chrome control page. `freefall-rtc` handles native media and `freefall-wayland` handles Sway input and Hyprland Super shortcuts. Keep the workers next to the client when using a local build. Acceptance test drivers live under `examples/`.
 
 Enter the Nix development shell from the checkout root before using Cargo, or run `./scripts/prepare-deps.sh` (also available as `just prepare-deps`) to prepare the pinned SCTP dependency in `.deps/webrtc-sctp` with [`reserve-stream-zero.patch`](reserve-stream-zero.patch). To build the three executables in `target/release` and also verify the packaged Nix build, run
 

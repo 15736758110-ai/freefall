@@ -6,6 +6,8 @@ use clap::Parser;
 use freefall::{
     backend::Backend,
     options::{Options, executable},
+    protocol::Trace,
+    session::{self, Packet},
 };
 use serde_json::json;
 use tokio::time::timeout;
@@ -168,6 +170,102 @@ fn preview_reads_shortcuts_only_with_live_input_and_opt_in() -> Result<()> {
             Ok(())
         },
     )
+}
+
+#[test]
+fn only_exact_ready_actions_run_once_without_typing_or_faking_user_messages() -> Result<()> {
+    isolated(
+        "only_exact_ready_actions_run_once_without_typing_or_faking_user_messages",
+        local_actions(),
+    )
+}
+
+async fn local_actions() -> Result<()> {
+    fs::write("config.json", json!({"actions":{
+        "blue":{"description":"Visit the blue room","argv":["hyprctl","dispatch","fixed argument"]}
+    }}).to_string())?;
+    let mut opts = Options::parse_from([
+        "freefall",
+        "--mode",
+        "linux",
+        "--no-overlay",
+        "--session-config",
+        "config.json",
+    ]);
+    opts.load_session_config()?;
+    let action = json!({"type":"computer.text","text":"@ff blue"});
+    let mut dry = Backend::open(&opts).await?;
+    dry.execute(&action).await?;
+    opts.live_input = true;
+    let mut desktop = Backend::open(&opts).await?;
+    assert!(desktop.execute(&action).await.is_err());
+    assert!(!fs::read_to_string("calls")?.contains("dispatch"));
+
+    let sandbox = Backend::open(&Options::parse_from(["freefall", "--interactive"])).await?;
+    desktop.renderer = sandbox.renderer;
+    desktop.capture = sandbox.capture;
+    desktop.screen = sandbox.screen;
+    let clean = desktop.capture.jpeg().await?;
+    let trace = Trace::default();
+    let (session, events, mut peer) = session::pair(&opts, &trace);
+    let driver = async {
+        let event = |e: serde_json::Value| json!({"kind":"dc_recv","raw":e.to_string()});
+        peer.incoming
+            .send(event(json!({"type":"session.created"})))
+            .await?;
+        let Packet::Frame(_, delivered) = peer.outgoing.recv().await.unwrap() else {
+            panic!()
+        };
+        delivered.send_replace(Some(std::time::Instant::now()));
+        let ready = json!({"op":"ready","command_id":"ok","command":action});
+        peer.incoming.send(event(json!({"type":"computer.commands","updates":[
+            {"op":"begin","command_id":"partial","command":action},
+            {"op":"ready","command_id":"plain","command":{"type":"computer.text","text":"hello @ff blue"}},
+            {"op":"ready","command_id":"bad","command":{"type":"computer.text","text":"@ff blue; more"}},
+            {"op":"ready","command_id":"extra","command":{"type":"computer.text","text":"@ff blue\n"}},
+            ready, ready
+        ]}))).await?;
+        loop {
+            match peer.outgoing.recv().await.context("Missing results")? {
+                Packet::Frame(_, delivered) => {
+                    delivered.send_replace(Some(std::time::Instant::now()));
+                }
+                Packet::Json(packet) => {
+                    assert_eq!(packet["event"]["type"], "computer.command.results");
+                    let results = packet["event"]["results"].as_array().unwrap();
+                    assert_eq!(
+                        results
+                            .iter()
+                            .map(|r| r["status"].as_str().unwrap())
+                            .collect::<Vec<_>>(),
+                        ["succeeded", "failed", "failed", "succeeded"]
+                    );
+                    break;
+                }
+            }
+        }
+        peer.incoming.send(json!({"kind":"dc_closed"})).await?;
+        Ok::<(), anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::try_join!(session.run(&mut desktop, events), driver)
+    })
+    .await??;
+    assert!(desktop.capture.jpeg().await? != clean);
+    desktop
+        .execute(&json!({"type":"annotations.clear"}))
+        .await?;
+    assert!(desktop.capture.jpeg().await? == clean);
+    let calls = fs::read_to_string("calls")?;
+    let dispatched: Vec<_> = calls.lines().filter(|l| !l.contains("monitors")).collect();
+    assert_eq!(
+        dispatched,
+        [
+            "wtype -s 45 -- hello @ff blue",
+            "hyprctl dispatch fixed argument"
+        ]
+    );
+    Ok(())
 }
 
 #[test]

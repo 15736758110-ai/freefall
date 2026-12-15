@@ -7,11 +7,14 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
 
+use crate::actions::Actions;
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct SessionConfig {
     context: Option<String>,
     hyprland_bindings: bool,
+    actions: Actions,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
@@ -97,6 +100,8 @@ pub struct Options {
     /// Read session settings from JSON instead of $XDG_CONFIG_HOME/freefall/session.json.
     #[arg(long, value_name = "FILE")]
     pub session_config: Option<PathBuf>,
+    #[arg(skip)]
+    pub(crate) actions: Actions,
     /// Send an additional instruction on reaching the second sandbox button.
     #[arg(long, default_value = "")]
     pub steer_on_step2: String,
@@ -117,7 +122,7 @@ pub struct Options {
     /// Connect immediately when the control page loads.
     #[arg(long)]
     pub auto_connect: bool,
-    /// Allow real keyboard, pointer and launcher input on Linux or Android.
+    /// Allow real keyboard, pointer and launcher input, plus configured Linux actions.
     #[arg(long)]
     pub live_input: bool,
     /// Disable the transparent Wayland annotation layer.
@@ -129,6 +134,10 @@ pub struct Options {
 }
 
 impl Options {
+    pub(crate) fn has_local_actions(&self) -> bool {
+        self.mode == Mode::Linux && !self.actions.is_empty()
+    }
+
     pub fn load_session_config(&mut self) -> Result<()> {
         if self.login || self.probe || self.demo {
             return Ok(());
@@ -149,6 +158,8 @@ impl Options {
         };
         let config: SessionConfig =
             serde_json::from_slice(&data).with_context(|| format!("Parsing {}", path.display()))?;
+        config.actions.validate()?;
+        self.actions = config.actions;
         self.context = self.context.take().or(config.context);
         self.hyprland_bindings |= config.hyprland_bindings;
         Ok(())

@@ -59,6 +59,9 @@ fn page(opts: &Options, screen: Screen) -> String {
         } else {
             " · Input disabled"
         });
+        if opts.live_input && screen.ink && opts.has_local_actions() {
+            target.push_str(" · @ff actions");
+        }
     }
     include_str!("ui.html")
         .replace("@WIDTH@", &screen.width.to_string())
@@ -455,6 +458,27 @@ pub async fn run(opts: Options, backend: Backend, trace: Trace) -> Result<()> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn local_actions_are_visible_only_when_available() -> Result<()> {
+        let mut opts = Options::parse_from([
+            "freefall",
+            "--ui",
+            "--mode",
+            "linux",
+            "--session-config",
+            "examples/hyprland.json",
+        ]);
+        opts.load_session_config()?;
+        let mut screen = crate::sandbox::SCREEN;
+        assert!(!page(&opts, screen).contains("@ff actions"));
+        opts.live_input = true;
+        assert!(page(&opts, screen).contains("Live input · @ff actions"));
+        screen.ink = false;
+        assert!(!page(&opts, screen).contains("@ff actions"));
+        Ok(())
+    }
+
     #[test]
     fn browser_defaults_and_preview_follow_the_target() {
         let opts = Options::parse_from(["freefall", "--ui", "--mode", "linux"]);

@@ -15,6 +15,7 @@ use serde_json::Value;
 use tokio::time::sleep;
 
 use crate::{
+    actions::Actions,
     ink::{Tone, is_drawing},
     options::{Mode, Options},
     protocol::Screen,
@@ -38,6 +39,7 @@ pub struct Backend {
     pub capture: Capture,
     pub renderer: Option<Renderer>,
     input: Input,
+    actions: Actions,
     pub step: u8,
 }
 
@@ -96,6 +98,7 @@ impl Backend {
             capture,
             renderer,
             input,
+            actions: opts.actions.clone(),
             step: 1,
         })
     }
@@ -167,7 +170,20 @@ impl Backend {
                     .await?
             }
             Input::Disabled => println!("[DRY-RUN] {kind}"),
-            Input::Linux(linux) => linux.execute(kind, cmd).await?,
+            Input::Linux(linux) => {
+                if kind == "computer.text"
+                    && let Some(text) = cmd["text"].as_str()
+                    && let Some(name) = self.actions.request(text)
+                {
+                    let renderer = self
+                        .renderer
+                        .as_ref()
+                        .context("Local actions require an overlay")?;
+                    self.actions.run(name, renderer).await?;
+                } else {
+                    linux.execute(kind, cmd).await?;
+                }
+            }
             Input::Android(android) => android.execute(kind, cmd).await?,
         }
         Ok(())
@@ -276,6 +292,7 @@ mod tests {
                 capture: Capture::Linux(monitor),
                 renderer: None,
                 input: Input::Disabled,
+                actions: Actions::default(),
                 step: 1,
             };
             backend

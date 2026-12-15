@@ -1257,17 +1257,20 @@ impl eframe::App for BarApp {
                     toggle_chip(ui, &p, &mut self.state.mic, "Mic", !session_running, false)
                         .on_hover_text("Stream PulseAudio microphone (applies on next Connect)");
 
+                    let actions = self.state.base_opts.has_local_actions() && self.state.overlay;
                     toggle_chip(
                         ui,
                         &p,
                         &mut self.state.live_input,
-                        "Live input",
+                        if actions { "Live input + @ff" } else { "Live input" },
                         !session_running,
                         true,
                     )
-                    .on_hover_text(
-                        "OFF by default (dry-run). Enable to allow real keyboard/mouse input.",
-                    );
+                    .on_hover_text(if actions {
+                        "Allow keyboard and mouse input and run configured @ff commands automatically. Results appear on the shared overlay."
+                    } else {
+                        "OFF by default (dry-run). Enable to allow real keyboard/mouse input."
+                    });
 
                     let overlay_supported = self.state.base_opts.mode != Mode::Android;
                     toggle_chip(

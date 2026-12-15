@@ -76,7 +76,12 @@ impl Screen {
         });
         if self.ink {
             computer["drawing"] = json!({"supported":["ink","annotations.clear"]});
-            context.push_str(" Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. Use pen for outlines and boxes, and text1 for visible labels. Answer spoken or typed questions on screen with a brief, readable text1 ink reply. Leave room for the reply and keep it visible until the next request. Use text for typing into an app only.");
+            context.push_str(" Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. Use pen for outlines and boxes, and text1 for visible labels. Answer spoken or typed questions on screen with a brief, readable text1 ink reply. Leave room for the reply and keep it visible until the next request.");
+            if opts.live_input && opts.has_local_actions() {
+                opts.actions.describe(&mut context);
+            } else {
+                context.push_str(" Use text for typing into an app only.");
+            }
             if view_only {
                 context.push_str(" This desktop is view-only with overlays. Do not type, click, or open apps. If asked how to do something, point out the relevant controls with ink and explain with text1.");
             }
