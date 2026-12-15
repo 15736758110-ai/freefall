@@ -26,7 +26,8 @@ async fn run_async(opts: Options) -> Result<()> {
     }
 }
 
-fn run(opts: Options) -> Result<()> {
+fn run(mut opts: Options) -> Result<()> {
+    opts.load_session_config()?;
     opts.validate()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(3)

@@ -1,5 +1,6 @@
 //! Capture runs independently of the serial input queue, including during long drags.
 mod android;
+pub(crate) mod bindings;
 mod capture;
 mod keys;
 mod linux;

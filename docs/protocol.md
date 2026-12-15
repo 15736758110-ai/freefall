@@ -33,6 +33,8 @@ An abbreviated offer for a voice-only question looks like this.
 
 The platform selects the command vocabulary. The context describes the actual display dimensions, Linux shortcuts, available ink tools and whether input is allowed. A question spoken through the microphone needs no `session.input`. An initial text prompt adds a user message with an `input_text` content item. The successful response contains `transport.sdp`. Wait for `session.created` before submitting further instructions.
 
+`--context` extends `session.context` independently of the initial user message. With `--hyprland-bindings` and live Linux input, the client adds described Super shortcuts from the running Hyprland instance to that same field. In a live test, a request to toggle a scratchpad elicited `hold cmd`, `hold option`, `press t`, `release` for the advertised Super+Alt+T binding.
+
 ## Media and command channel
 
 | Stream | Client behavior |

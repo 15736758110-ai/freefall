@@ -3,9 +3,16 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SessionConfig {
+    context: Option<String>,
+    hyprland_bindings: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
@@ -78,6 +85,15 @@ pub struct Options {
     /// Initial instruction. Without options freefall runs a two-click sandbox task.
     #[arg(long)]
     prompt: Option<String>,
+    /// Extra session instructions, separate from the initial user message.
+    #[arg(long, value_name = "TEXT")]
+    pub context: Option<String>,
+    /// Share described Hyprland Super shortcuts with live Linux input.
+    #[arg(long)]
+    pub hyprland_bindings: bool,
+    /// Read session settings from JSON instead of $XDG_CONFIG_HOME/freefall/session.json.
+    #[arg(long, value_name = "FILE")]
+    pub session_config: Option<PathBuf>,
     /// Send an additional instruction on reaching the second sandbox button.
     #[arg(long, default_value = "")]
     pub steer_on_step2: String,
@@ -110,6 +126,31 @@ pub struct Options {
 }
 
 impl Options {
+    pub fn load_session_config(&mut self) -> Result<()> {
+        if self.login || self.probe || self.demo {
+            return Ok(());
+        }
+        let default = env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .map(|dir| dir.join("freefall/session.json"));
+        let Some(path) = self.session_config.as_ref().or(default.as_ref()) else {
+            return Ok(());
+        };
+        let data = match std::fs::read(path) {
+            Err(e) if self.session_config.is_none() && e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(());
+            }
+            result => result.with_context(|| format!("Reading {}", path.display()))?,
+        };
+        let config: SessionConfig =
+            serde_json::from_slice(&data).with_context(|| format!("Parsing {}", path.display()))?;
+        self.context = self.context.take().or(config.context);
+        self.hyprland_bindings |= config.hyprland_bindings;
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.fps > 0.0
@@ -237,6 +278,29 @@ pub fn ydotool_socket() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_file_supplies_context_but_cannot_enable_input() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        let parse =
+            || Options::parse_from(["freefall", "--session-config", path.to_str().unwrap()]);
+        assert!(parse().load_session_config().is_err());
+        std::fs::write(
+            &path,
+            r#"{"context":"Speak briefly","hyprland_bindings":true}"#,
+        )?;
+        let mut opts = parse();
+        opts.load_session_config()?;
+        assert_eq!(opts.context.as_deref(), Some("Speak briefly"));
+        assert!(opts.hyprland_bindings && !opts.live_input);
+        opts.context = Some("Override".into());
+        opts.load_session_config()?;
+        assert_eq!(opts.context.as_deref(), Some("Override"));
+        std::fs::write(&path, r#"{"live_input":true}"#)?;
+        assert!(parse().load_session_config().is_err());
+        Ok(())
+    }
 
     #[test]
     fn defaults_do_not_prompt_on_microphone_or_manual_sessions() {

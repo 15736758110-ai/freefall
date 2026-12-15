@@ -44,6 +44,16 @@ fn env_non_empty(key: &str) -> bool {
     env::var_os(key).is_some_and(|v| !v.is_empty())
 }
 
+pub(super) fn current_compositor() -> Compositor {
+    detect_compositor(
+        env_non_empty("SWAYSOCK"),
+        env_non_empty("HYPRLAND_INSTANCE_SIGNATURE"),
+        executable("hyprctl").is_some(),
+        env_non_empty("WAYLAND_DISPLAY"),
+        env_non_empty("DISPLAY"),
+    )
+}
+
 fn detect_compositor(
     has_swaysock: bool,
     has_hyprland_sig: bool,
@@ -144,13 +154,7 @@ impl Monitor {
     }
 
     pub async fn detect() -> Result<Self> {
-        let compositor = detect_compositor(
-            env_non_empty("SWAYSOCK"),
-            env_non_empty("HYPRLAND_INSTANCE_SIGNATURE"),
-            executable("hyprctl").is_some(),
-            env_non_empty("WAYLAND_DISPLAY"),
-            env_non_empty("DISPLAY"),
-        );
+        let compositor = current_compositor();
         match compositor {
             Compositor::Hyprland => {
                 let data = run("hyprctl", &["monitors", "-j"]).await?;

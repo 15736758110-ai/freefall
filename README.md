@@ -113,6 +113,25 @@ ANDROID_SERIAL=emulator-5554 nix run . -- --mode android --interactive --live-in
 
 The client scales captures to a 540×1200 portrait stream and maps gestures back to the device resolution. It sends a drag as one straight swipe on release. Disconnecting cancels a pending swipe.
 
+## Teach Skydive your shortcuts
+
+Launch the bar with shortcut discovery, enable **Live input** and connect. Ask to switch workspaces or open your terminal by name.
+
+```sh
+nix run . -- --mode linux --bar --hyprland-bindings
+```
+
+With live Linux input on Hyprland, this reads `hyprctl -j binds` on each connection. Freefall sends a bounded list of Super shortcuts and their descriptions to Skydive. Descriptions can reveal which apps you use. It leaves out command arguments, Lua callbacks, submaps, mouse bindings and shortcuts without descriptions. Set descriptions on your bindings to help the model choose the right one.
+
+`--context 'Keep answers brief.'` adds instructions to the session. Use `--prompt` for the first user request. To reuse settings, save JSON in `$XDG_CONFIG_HOME/freefall/session.json` (default `~/.config/freefall/session.json`) or pass `--session-config FILE`. An explicit `--context` overrides the file. Live input still requires the flag or the bar toggle.
+
+```json
+{
+  "hyprland_bindings": true,
+  "context": "Use my terminal binding for a new terminal. Ask before closing windows."
+}
+```
+
 ## Diagnostics and authentication
 
 `nix run . -- --probe` (or `--doctor`) checks the installed workers, display session, local tools, Wayland layer-shell support and account endpoints without opening a WebRTC session or capturing the screen. Run `--login` to sign in via Codex and verify credentials. Signaling resolves credentials from `FREEFALL_ACCESS_TOKEN`, `$CODEX_HOME/auth.json` / `~/.codex/auth.json`, or a `codex app-server` fallback. The Rust media worker and the browser never receive the OAuth token.
