@@ -16,6 +16,8 @@
 
 [Watch two spoken requests](https://drive.google.com/file/d/11KsSPFSgt5A0PW3ROkW3tcYDNkO2HjT8/view) · [See the browser, editor, and drawing demos](https://drive.google.com/drive/folders/1OHyPtXl04xBm7VXD9hBJHuG6OQ30b1xZ)
 
+[**Download Freefall for Linux or Windows**](https://github.com/colonelpanic8/freefall/releases/latest)
+
 ---
 
 ## Supported environments
@@ -93,9 +95,9 @@ Open the printed loopback URL in Chrome or Chromium. **Test Overlay** and **Clea
 
 ## Install
 
-### Prebuilt Linux packages (GitHub Releases)
+Download the package for your `x86_64` system from the [latest GitHub Release](https://github.com/colonelpanic8/freefall/releases/latest).
 
-Tagged GitHub Releases publish Linux `x86_64` packages built by [the release workflow](.github/workflows/release.yml):
+### Prebuilt Linux packages
 
 - **Ubuntu / Debian (`.deb`)**:
   ```sh
@@ -110,7 +112,7 @@ Tagged GitHub Releases publish Linux `x86_64` packages built by [the release wor
   chmod +x freefall-*-linux-x86_64.AppImage
   ./freefall-*-linux-x86_64.AppImage --mode linux --bar
   ```
-- **Arch Linux (AUR `freefall-bin`)**: each release attaches a pinned `PKGBUILD` and `.SRCINFO` (templated from [`packaging/aur/PKGBUILD`](packaging/aur/PKGBUILD)) targeting the release tarball.
+- **Arch Linux (AUR `freefall-bin`)**. The `freefall-*-aur.tar.gz` archive contains a `PKGBUILD` and `.SRCINFO` targeting the release tarball.
 - **Nix Flake**:
   ```sh
   nix run github:colonelpanic8/freefall -- --mode linux --bar
@@ -118,7 +120,13 @@ Tagged GitHub Releases publish Linux `x86_64` packages built by [the release wor
 
 ### Prebuilt Windows binaries
 
-CI builds and uploads `freefall.exe` and `freefall-rtc.exe` as the `freefall-windows-x86_64` workflow artifact on [GitHub Actions](https://github.com/colonelpanic8/freefall/actions/workflows/ci.yml). Keep `freefall-rtc.exe` in the same directory as `freefall.exe`.
+Extract `freefall-*-windows-x86_64.zip`, keep `freefall.exe` and `freefall-rtc.exe` together, and launch the control bar from PowerShell:
+
+```powershell
+.\freefall.exe --mode windows --bar
+```
+
+The [release workflow](.github/workflows/release.yml) publishes automatically when a push to `main` contains a new version in `Cargo.toml`. It creates the version tag and uploads the packages and `SHA256SUMS` to GitHub Releases.
 
 ### Build from source
 

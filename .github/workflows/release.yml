@@ -2,6 +2,8 @@ name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
   workflow_dispatch:
@@ -12,12 +14,21 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  release:
-    name: Build & release (linux-x86_64)
+  metadata:
+    name: Determine release metadata
     runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      build: ${{ steps.meta.outputs.build }}
+      publish: ${{ steps.meta.outputs.publish }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -27,21 +38,50 @@ jobs:
         env:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+          BUILD=true
+          PUBLISH=true
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "tag" ]]; then
             TAG="${GITHUB_REF_NAME}"
-            PUBLISH="true"
           elif [[ -n "${INPUT_TAG}" ]]; then
             TAG="${INPUT_TAG}"
-            PUBLISH="true"
           else
-            VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
-            TAG="v${VERSION}-${GITHUB_SHA::7}"
-            PUBLISH="false"
+            VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+            TAG="v${VERSION}"
+            if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+              TAG="${TAG}-${GITHUB_SHA::7}"
+              PUBLISH=false
+            fi
           fi
-          PKG_VERSION="${TAG#v}"
-          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
-          echo "version=${PKG_VERSION}" >> "${GITHUB_OUTPUT}"
-          echo "publish=${PUBLISH}" >> "${GITHUB_OUTPUT}"
+
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "Expected a version tag such as v0.1.0 or v0.1.0-rc.1" >&2
+            exit 1
+          fi
+
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "branch" ]]; then
+            EXISTING_TAG="$(git ls-remote --refs origin "refs/tags/${TAG}")"
+            if [[ -n "${EXISTING_TAG}" ]]; then
+              echo "${TAG} is already tagged. Skipping this release."
+              BUILD=false
+              PUBLISH=false
+            fi
+          fi
+
+          {
+            echo "tag=${TAG}"
+            echo "version=${TAG#v}"
+            echo "build=${BUILD}"
+            echo "publish=${PUBLISH}"
+          } >> "${GITHUB_OUTPUT}"
+
+  linux:
+    name: Build and package Linux x86_64
+    needs: metadata
+    if: needs.metadata.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Install system dependencies
         run: |
@@ -93,8 +133,8 @@ jobs:
 
       - name: Package tarball, .deb, .rpm, AppImage, AUR files, and checksums
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
-          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ needs.metadata.outputs.tag }}
+          VERSION: ${{ needs.metadata.outputs.version }}
           BIN_DIR: target/x86_64-unknown-linux-gnu/release
         run: |
           ARCHIVE_NAME="freefall-${TAG}-linux-x86_64"
@@ -123,6 +163,7 @@ jobs:
           # Render ready-to-push AUR PKGBUILD and .SRCINFO pinned to this release tarball
           TARBALL_SHA="$(sha256sum "dist/${ARCHIVE_NAME}.tar.gz" | awk '{print $1}')"
           ./packaging/aur/render-pkgbuild.sh "${TAG}" "${TARBALL_SHA}" dist/aur
+          tar -C dist/aur -czf "dist/freefall-${TAG}-aur.tar.gz" PKGBUILD .SRCINFO
 
           (
             cd dist
@@ -130,36 +171,120 @@ jobs:
               "${ARCHIVE_NAME}.tar.gz" \
               "freefall_${VERSION}_amd64.deb" \
               "freefall-${VERSION}-1.x86_64.rpm" \
-              "${ARCHIVE_NAME}.AppImage" > SHA256SUMS
+              "${ARCHIVE_NAME}.AppImage" \
+              "freefall-${TAG}-aur.tar.gz" > SHA256SUMS
           )
-          ls -la dist dist/aur
           cat dist/SHA256SUMS
 
-      - name: Upload workflow artifact (dry-run)
-        if: steps.meta.outputs.publish != 'true'
+      - name: Upload Linux packages
         uses: actions/upload-artifact@v4
         with:
-          name: freefall-${{ steps.meta.outputs.tag }}-linux-x86_64
+          name: freefall-${{ needs.metadata.outputs.tag }}-linux-x86_64
           path: |
-            dist/freefall-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz
-            dist/freefall_${{ steps.meta.outputs.version }}_amd64.deb
-            dist/freefall-${{ steps.meta.outputs.version }}-1.x86_64.rpm
-            dist/freefall-${{ steps.meta.outputs.tag }}-linux-x86_64.AppImage
-            dist/aur/PKGBUILD
-            dist/aur/.SRCINFO
+            dist/freefall-${{ needs.metadata.outputs.tag }}-linux-x86_64.tar.gz
+            dist/freefall_${{ needs.metadata.outputs.version }}_amd64.deb
+            dist/freefall-${{ needs.metadata.outputs.version }}-1.x86_64.rpm
+            dist/freefall-${{ needs.metadata.outputs.tag }}-linux-x86_64.AppImage
+            dist/freefall-${{ needs.metadata.outputs.tag }}-aur.tar.gz
             dist/SHA256SUMS
+          if-no-files-found: error
+          overwrite: true
+
+  windows:
+    name: Build and package Windows x86_64
+    needs: metadata
+    if: needs.metadata.outputs.build == 'true'
+    runs-on: windows-latest
+    env:
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install NASM
+        run: |
+          choco install nasm -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Prepare patched webrtc-sctp dependency
+        run: pwsh -File scripts/prepare-deps.ps1
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release --locked --bin freefall --bin freefall-rtc
+
+      - name: Package and smoke test Windows binaries
+        env:
+          TAG: ${{ needs.metadata.outputs.tag }}
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          $archive = "dist/freefall-${env:TAG}-windows-x86_64.zip"
+          Compress-Archive -Path target/release/freefall.exe,target/release/freefall-rtc.exe,README.md,LICENSE -DestinationPath $archive
+          $smoke = Join-Path $env:RUNNER_TEMP freefall-smoke
+          Expand-Archive -LiteralPath $archive -DestinationPath $smoke
+          & "$smoke/freefall.exe" --help
+
+      - name: Upload Windows package
+        uses: actions/upload-artifact@v4
+        with:
+          name: freefall-${{ needs.metadata.outputs.tag }}-windows-x86_64
+          path: dist/freefall-${{ needs.metadata.outputs.tag }}-windows-x86_64.zip
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    name: Publish GitHub Release
+    needs: [metadata, linux, windows]
+    if: needs.metadata.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-release-${{ needs.metadata.outputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: freefall-${{ needs.metadata.outputs.tag }}-*
+          merge-multiple: true
+          path: dist
 
       - name: Publish GitHub Release
-        if: steps.meta.outputs.publish == 'true'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          generate_release_notes: true
-          files: |
-            dist/freefall-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz
-            dist/freefall_${{ steps.meta.outputs.version }}_amd64.deb
-            dist/freefall-${{ steps.meta.outputs.version }}-1.x86_64.rpm
-            dist/freefall-${{ steps.meta.outputs.tag }}-linux-x86_64.AppImage
-            dist/aur/PKGBUILD
-            dist/aur/.SRCINFO
-            dist/SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.metadata.outputs.tag }}
+          VERSION: ${{ needs.metadata.outputs.version }}
+        run: |
+          COMMIT="$(git rev-parse HEAD)"
+          TAG_REFS="$(git ls-remote --sort=refname origin "refs/tags/${TAG}" "refs/tags/${TAG}^{}")"
+          TAG_COMMIT="$(awk 'END { print $1 }' <<< "${TAG_REFS}")"
+          if [[ -n "${TAG_COMMIT}" && "${TAG_COMMIT}" != "${COMMIT}" ]]; then
+            echo "${TAG} points to ${TAG_COMMIT}, but the packages were built from ${COMMIT}." >&2
+            exit 1
+          fi
+
+          cd dist
+          sha256sum -c SHA256SUMS
+          sha256sum "freefall-${TAG}-windows-x86_64.zip" >> SHA256SUMS
+
+          OPTIONS=(--target "${COMMIT}" --title "${TAG}" --generate-notes)
+          if [[ "${TAG}" == *-* ]]; then
+            OPTIONS+=(--prerelease)
+          fi
+          gh release create "${TAG}" "${OPTIONS[@]}" \
+            "freefall-${TAG}-linux-x86_64.tar.gz" \
+            "freefall_${VERSION}_amd64.deb" \
+            "freefall-${VERSION}-1.x86_64.rpm" \
+            "freefall-${TAG}-linux-x86_64.AppImage" \
+            "freefall-${TAG}-windows-x86_64.zip" \
+            "freefall-${TAG}-aur.tar.gz" SHA256SUMS
