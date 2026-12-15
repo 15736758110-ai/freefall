@@ -107,7 +107,7 @@ Download the package for your `x86_64` system from the [latest GitHub Release](h
   ```sh
   sudo dnf install ./freefall-*.x86_64.rpm
   ```
-- **Single-file AppImage (any Linux distro)**:
+- **Single-file AppImage**:
   ```sh
   chmod +x freefall-*-linux-x86_64.AppImage
   ./freefall-*-linux-x86_64.AppImage --mode linux --bar
@@ -125,6 +125,8 @@ Extract `freefall-*-windows-x86_64.zip`, keep `freefall.exe` and `freefall-rtc.e
 ```powershell
 .\freefall.exe --mode windows --bar
 ```
+
+If Windows reports that `VCRUNTIME140.dll` is missing, install the [Microsoft Visual C++ Redistributable for x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/).
 
 The [release workflow](.github/workflows/release.yml) publishes automatically when a push to `main` contains a new version in `Cargo.toml`. It creates the version tag and uploads the packages and `SHA256SUMS` to GitHub Releases.
 
