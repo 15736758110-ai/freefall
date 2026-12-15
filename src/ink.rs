@@ -23,6 +23,11 @@ struct TextEngine {
     swash_cache: SwashCache,
 }
 
+#[cfg(windows)]
+pub(crate) fn prepare_fonts() {
+    text_engine();
+}
+
 fn text_engine() -> &'static Mutex<TextEngine> {
     static ENGINE: OnceLock<Mutex<TextEngine>> = OnceLock::new();
     ENGINE.get_or_init(|| {
