@@ -15,7 +15,7 @@ pub enum OutputTarget {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{Overlay, layer_shell_version};
+pub use linux::{Overlay, WaylandOutputs, layer_shell_version};
 
 #[cfg(windows)]
 pub use windows_overlay::WinOverlay;
@@ -30,12 +30,15 @@ mod linux {
 
     use anyhow::{Context as _, Result, anyhow, ensure};
     use tiny_skia::Pixmap;
-    use tokio::{io::unix::AsyncFd, sync::mpsc};
+    use tokio::{
+        io::unix::AsyncFd,
+        sync::{mpsc, oneshot},
+    };
     use wayland_client::{
         Connection, Dispatch, EventQueue, QueueHandle,
         backend::WaylandError,
-        delegate_noop,
-        globals::{GlobalListContents, registry_queue_init},
+        delegate_dispatch, delegate_noop,
+        globals::{GlobalList, GlobalListContents, registry_queue_init},
         protocol::{
             wl_buffer::{self, WlBuffer},
             wl_compositor::WlCompositor,
@@ -74,14 +77,20 @@ mod linux {
 
     #[derive(Clone, Debug)]
     struct OutputInfo {
+        global_name: u32,
         output: WlOutput,
         name: Option<String>,
         logical_pos: Option<(i32, i32)>,
         logical_size: Option<(u32, u32)>,
     }
 
-    struct State {
+    #[derive(Default)]
+    pub struct WaylandOutputs {
         outputs: Vec<OutputInfo>,
+    }
+
+    struct State {
+        outputs: WaylandOutputs,
         dimensions: (u32, u32),
         scale_120: u32,
         resized: bool,
@@ -91,7 +100,7 @@ mod linux {
     impl Default for State {
         fn default() -> Self {
             Self {
-                outputs: Vec::new(),
+                outputs: WaylandOutputs::default(),
                 dimensions: (0, 0),
                 scale_120: 120,
                 resized: false,
@@ -100,6 +109,14 @@ mod linux {
         }
     }
 
+    impl AsMut<WaylandOutputs> for State {
+        fn as_mut(&mut self) -> &mut WaylandOutputs {
+            &mut self.outputs
+        }
+    }
+
+    delegate_dispatch!(State: [WlOutput: usize] => WaylandOutputs);
+    delegate_dispatch!(State: [ZxdgOutputV1: usize] => WaylandOutputs);
     delegate_noop!(State: ignore WlCompositor);
     delegate_noop!(State: ignore WlSurface);
     delegate_noop!(State: ignore WlRegion);
@@ -123,33 +140,39 @@ mod linux {
         }
     }
 
-    impl Dispatch<WlOutput, usize> for State {
+    impl<D> Dispatch<WlOutput, usize, D> for WaylandOutputs
+    where
+        D: Dispatch<WlOutput, usize> + AsMut<WaylandOutputs>,
+    {
         fn event(
-            state: &mut Self,
+            state: &mut D,
             _: &WlOutput,
             event: wl_output::Event,
             &idx: &usize,
             _: &Connection,
-            _: &QueueHandle<Self>,
+            _: &QueueHandle<D>,
         ) {
             if let wl_output::Event::Name { name } = event
-                && let Some(info) = state.outputs.get_mut(idx)
+                && let Some(info) = state.as_mut().outputs.get_mut(idx)
             {
                 info.name = Some(name);
             }
         }
     }
 
-    impl Dispatch<ZxdgOutputV1, usize> for State {
+    impl<D> Dispatch<ZxdgOutputV1, usize, D> for WaylandOutputs
+    where
+        D: Dispatch<ZxdgOutputV1, usize> + AsMut<WaylandOutputs>,
+    {
         fn event(
-            state: &mut Self,
+            state: &mut D,
             _: &ZxdgOutputV1,
             event: zxdg_output_v1::Event,
             &idx: &usize,
             _: &Connection,
-            _: &QueueHandle<Self>,
+            _: &QueueHandle<D>,
         ) {
-            let Some(info) = state.outputs.get_mut(idx) else {
+            let Some(info) = state.as_mut().outputs.get_mut(idx) else {
                 return;
             };
             match event {
@@ -263,6 +286,63 @@ mod linux {
         }
     }
 
+    impl WaylandOutputs {
+        pub fn discover<D>(
+            globals: &GlobalList,
+            queue: &mut EventQueue<D>,
+            state: &mut D,
+        ) -> Result<()>
+        where
+            D: Dispatch<WlOutput, usize>
+                + Dispatch<ZxdgOutputV1, usize>
+                + Dispatch<ZxdgOutputManagerV1, ()>
+                + AsMut<Self>
+                + 'static,
+        {
+            let q = queue.handle();
+            let outputs = &mut state.as_mut().outputs;
+            let xdg_output_mgr: Option<ZxdgOutputManagerV1> = globals.bind(&q, 1..=3, ()).ok();
+            let mut xdg_outputs = Vec::new();
+            globals.contents().with_list(|list| {
+                for g in list.iter().filter(|g| g.interface == "wl_output") {
+                    let version = g.version.min(4);
+                    let idx = outputs.len();
+                    let wl_out: WlOutput = globals.registry().bind(g.name, version, &q, idx);
+                    if let Some(mgr) = &xdg_output_mgr {
+                        xdg_outputs.push(mgr.get_xdg_output(&wl_out, &q, idx));
+                    }
+                    outputs.push(OutputInfo {
+                        global_name: g.name,
+                        output: wl_out,
+                        name: None,
+                        logical_pos: None,
+                        logical_size: None,
+                    });
+                }
+            });
+            queue.roundtrip(state)?;
+            for xdg in xdg_outputs {
+                xdg.destroy();
+            }
+            Ok(())
+        }
+
+        fn find(&self, target: &OutputTarget) -> Option<&OutputInfo> {
+            let summary: Vec<_> = self
+                .outputs
+                .iter()
+                .map(|o| (o.name.as_deref(), o.logical_pos, o.logical_size))
+                .collect();
+            select_output_index(&summary, target).map(|idx| &self.outputs[idx])
+        }
+
+        pub fn named(&self, name: &str) -> Result<(&WlOutput, u32)> {
+            self.find(&OutputTarget::Name(name.to_owned()))
+                .map(|info| (&info.output, info.global_name))
+                .with_context(|| format!("Output {name} missing from Wayland registry"))
+        }
+    }
+
     pub struct Overlay {
         conn: Connection,
         queue: EventQueue<State>,
@@ -296,44 +376,14 @@ mod linux {
             let shell: ZwlrLayerShellV1 = globals
                 .bind(&q, 1..=4, ())
                 .context("Missing wlr-layer-shell")?;
-            let xdg_output_mgr: Option<ZxdgOutputManagerV1> = globals.bind(&q, 1..=3, ()).ok();
             let mut state = State::default();
-
             let output = if let Some(target) = target {
-                let mut xdg_outputs = Vec::new();
-                for g in globals.contents().clone_list() {
-                    if g.interface == "wl_output" {
-                        let version = g.version.min(4);
-                        let idx = state.outputs.len();
-                        let wl_out: WlOutput = globals.registry().bind(g.name, version, &q, idx);
-                        if let Some(mgr) = &xdg_output_mgr {
-                            xdg_outputs.push(mgr.get_xdg_output(&wl_out, &q, idx));
-                        }
-                        state.outputs.push(OutputInfo {
-                            output: wl_out,
-                            name: None,
-                            logical_pos: None,
-                            logical_size: None,
-                        });
+                WaylandOutputs::discover(&globals, &mut queue, &mut state)?;
+                match target {
+                    OutputTarget::Name(name) => Some(state.outputs.named(name)?.0),
+                    OutputTarget::Rect { .. } => {
+                        state.outputs.find(target).map(|info| &info.output)
                     }
-                }
-                queue.roundtrip(&mut state)?;
-                for xdg in xdg_outputs {
-                    xdg.destroy();
-                }
-                let summary: Vec<_> = state
-                    .outputs
-                    .iter()
-                    .map(|o| (o.name.as_deref(), o.logical_pos, o.logical_size))
-                    .collect();
-                match select_output_index(&summary, target) {
-                    Some(idx) => Some(state.outputs[idx].output.clone()),
-                    None => match target {
-                        OutputTarget::Name(name) => {
-                            anyhow::bail!("Output {name} missing from Wayland registry")
-                        }
-                        OutputTarget::Rect { .. } => None,
-                    },
                 }
             } else {
                 None
@@ -357,7 +407,7 @@ mod linux {
 
             let layer = shell.get_layer_surface(
                 &surface,
-                output.as_ref(),
+                output,
                 Layer::Overlay,
                 "freefall-overlay".into(),
                 &q,
@@ -433,11 +483,35 @@ mod linux {
             Ok(())
         }
 
-        pub async fn run(mut self, mut requests: mpsc::Receiver<Request>) -> Result<()> {
+        pub async fn run(
+            mut self,
+            screen: Screen,
+            mut requests: mpsc::Receiver<Request>,
+        ) -> Result<()> {
+            // Keep the command queue across surfaces so every renderer clone follows the switch.
+            while let Some((name, reply)) = self.serve(&mut requests).await? {
+                match Self::open(screen, Some(&OutputTarget::Name(name))) {
+                    Ok(next) => {
+                        self = next;
+                        let _ = reply.send(Ok(()));
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        async fn serve(
+            mut self,
+            requests: &mut mpsc::Receiver<Request>,
+        ) -> Result<Option<(String, oneshot::Sender<Result<()>>)>> {
             let fd = self.conn.as_fd().try_clone_to_owned()?;
             // SAFETY: AsyncFd exclusively owns this duplicate for the entire registration.
             let socket = unsafe { AsyncFd::register(fd)? };
-            loop {
+            let next = loop {
                 self.queue.dispatch_pending(&mut self.state)?;
                 ensure!(!self.state.closed, "Overlay closed by the compositor");
                 if self.state.resized {
@@ -459,7 +533,8 @@ mod linux {
                     request = requests.recv() => {
                         drop(read);
                         match request {
-                            None => break,
+                            None => break None,
+                            Some(Request::Retarget(name,reply)) => break Some((name,reply)),
                             Some(Request::Apply(cmd,reply)) => {
                                 let result = self.ink.apply(&cmd).and_then(|_|self.redraw()).map(|_|0);
                                 let _ = reply.send(result);
@@ -478,7 +553,7 @@ mod linux {
                         }
                     }
                 }
-            }
+            };
             if let Some(fs) = self.fractional.take() {
                 fs.destroy();
             }
@@ -487,8 +562,12 @@ mod linux {
             }
             self.layer.destroy();
             self.surface.destroy();
-            self.queue.flush()?;
-            Ok(())
+            if next.is_some() {
+                self.queue.roundtrip(&mut self.state)?;
+            } else {
+                self.queue.flush()?;
+            }
+            Ok(next)
         }
     }
 

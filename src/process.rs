@@ -1,4 +1,4 @@
-//! Bounded subprocesses. Dropping an in-flight action terminates its helper.
+//! Subprocesses with explicit shutdown policies.
 use std::{env, ffi::OsStr, path::PathBuf, process::Stdio, time::Duration};
 
 use anyhow::{Context, Result, ensure};
@@ -101,9 +101,24 @@ pub struct Worker {
 }
 
 impl Worker {
-    pub fn start(name: &str) -> Result<Self> {
+    pub fn start<'a>(name: &str, args: impl IntoIterator<Item = &'a str>) -> Result<Self> {
+        Self::spawn(name, args, true)
+    }
+
+    pub fn start_graceful<'a>(name: &str, args: impl IntoIterator<Item = &'a str>) -> Result<Self> {
+        Self::spawn(name, args, false)
+    }
+
+    fn spawn<'a>(
+        name: &str,
+        args: impl IntoIterator<Item = &'a str>,
+        kill_on_drop: bool,
+    ) -> Result<Self> {
         let mut cmd = command(sibling(name)?);
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+        cmd.args(args)
+            .kill_on_drop(kill_on_drop)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
         isolate_process_group(&mut cmd);
         let mut child = cmd.spawn().with_context(|| format!("Starting {name}"))?;
         let writer = child.stdin.take();

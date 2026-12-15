@@ -17,7 +17,10 @@ use tokio::{runtime::Handle, sync::mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    backend::Backend,
+    backend::{
+        Backend,
+        capture::{Compositor, current_compositor},
+    },
     brand, demo,
     ink::Tone,
     options::{BarTheme, Mode, Options},
@@ -142,6 +145,7 @@ enum BarEvent {
 #[derive(Debug)]
 pub struct BarState {
     pub base_opts: Options,
+    compositor: Compositor,
     pub connection: ConnectionState,
     pub prompt_draft: String,
     pub mic: bool,
@@ -172,6 +176,11 @@ impl BarState {
             String::new()
         };
         Self {
+            compositor: if opts.mode == Mode::Linux {
+                current_compositor()
+            } else {
+                Compositor::None
+            },
             base_opts: opts,
             connection: ConnectionState::Disconnected,
             prompt_draft,
@@ -1191,8 +1200,7 @@ impl BarApp {
             prefs_changed |= overlay_btn.clicked();
 
             if self.state.base_opts.mode == Mode::Linux
-                && crate::backend::capture::current_compositor()
-                    == crate::backend::capture::Compositor::Hyprland
+                && self.state.compositor == Compositor::Hyprland
             {
                 let shortcuts_btn = toggle_chip(
                     ui,

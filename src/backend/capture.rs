@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     env,
     sync::{
         Arc, RwLock,
@@ -9,6 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use image::{ImageFormat, RgbaImage, codecs::jpeg::JpegEncoder, imageops::FilterType};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[cfg(target_os = "linux")]
@@ -31,6 +33,7 @@ const WAYLAND_CAPTURE_XCAP: u8 = 2;
 pub enum Compositor {
     Hyprland,
     Sway,
+    Niri,
     GnomeWayland,
     KdeWayland,
     GenericWayland,
@@ -45,6 +48,7 @@ impl Compositor {
             self,
             Self::Hyprland
                 | Self::Sway
+                | Self::Niri
                 | Self::GnomeWayland
                 | Self::KdeWayland
                 | Self::GenericWayland
@@ -64,16 +68,111 @@ fn env_string(key: &str) -> Option<String> {
     env::var(key).ok().filter(|v| !v.is_empty())
 }
 
+#[derive(Default)]
+struct DisplayEnv<'a> {
+    has_swaysock: bool,
+    has_hyprland_sig: bool,
+    has_hyprctl: bool,
+    has_niri_socket: bool,
+    has_niri: bool,
+    has_wayland_display: bool,
+    has_x11_display: bool,
+    xdg_current_desktop: Option<&'a str>,
+    desktop_session: Option<&'a str>,
+}
+
+#[cfg(target_os = "linux")]
+fn matching_sockets(display: &std::path::Path, ipc: &std::path::Path) -> Result<bool> {
+    use rustix::net::{
+        AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
+    };
+    use std::{
+        fs,
+        os::unix::fs::{FileTypeExt, MetadataExt},
+        path::Path,
+    };
+    use tokio::{
+        net::UnixStream,
+        runtime::{Builder, Handle},
+    };
+
+    fn peer(path: &Path) -> Result<tokio::net::unix::UCred> {
+        // Setting O_NONBLOCK after connect would hang on a full listen queue.
+        let fd = socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+            None,
+        )?;
+        connect(&fd, &SocketAddrUnix::new(path)?)?;
+        Ok(UnixStream::from_std(fd.into())?.peer_cred()?)
+    }
+
+    let a = fs::metadata(display)?;
+    let b = fs::metadata(ipc)?;
+    if !a.file_type().is_socket()
+        || !b.file_type().is_socket()
+        || (a.dev(), a.ino()) == (b.dev(), b.ino())
+    {
+        return Ok(false);
+    }
+
+    let runtime = if Handle::try_current().is_err() {
+        Some(Builder::new_current_thread().enable_io().build()?)
+    } else {
+        None
+    };
+    let _guard = runtime.as_ref().map(|rt| rt.enter());
+    let a = peer(display)?;
+    let b = peer(ipc)?;
+    Ok(a.pid().is_some_and(|pid| pid > 0) && a.pid() == b.pid() && a.uid() == b.uid())
+}
+
+fn niri_socket_present() -> Option<bool> {
+    let path = env::var_os("NIRI_SOCKET").filter(|path| !path.is_empty())?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::path::PathBuf;
+        let Some(display) = env::var_os("WAYLAND_DISPLAY").filter(|d| !d.is_empty()) else {
+            return Some(false);
+        };
+        if env::var_os("WAYLAND_SOCKET").is_some() {
+            return Some(false);
+        }
+        let mut display = PathBuf::from(display);
+        if !display.is_absolute() {
+            let Some(dir) = env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty()) else {
+                return Some(false);
+            };
+            display = PathBuf::from(dir).join(display);
+        }
+        Some(matching_sockets(&display, path.as_ref()).unwrap_or(false))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        Some(false)
+    }
+}
+
 pub(crate) fn current_compositor() -> Compositor {
-    detect_compositor(
-        env_non_empty("SWAYSOCK"),
-        env_non_empty("HYPRLAND_INSTANCE_SIGNATURE"),
-        executable("hyprctl").is_some(),
-        env_non_empty("WAYLAND_DISPLAY"),
-        env_non_empty("DISPLAY"),
-        env_string("XDG_CURRENT_DESKTOP").as_deref(),
-        env_string("DESKTOP_SESSION").as_deref(),
-    )
+    display_info().0
+}
+
+pub(crate) fn display_info() -> (Compositor, Option<bool>) {
+    let socket = niri_socket_present();
+    let compositor = detect_compositor(DisplayEnv {
+        has_swaysock: env_non_empty("SWAYSOCK"),
+        has_hyprland_sig: env_non_empty("HYPRLAND_INSTANCE_SIGNATURE"),
+        has_hyprctl: executable("hyprctl").is_some(),
+        has_niri_socket: socket == Some(true),
+        has_niri: executable("niri").is_some(),
+        has_wayland_display: env_non_empty("WAYLAND_DISPLAY"),
+        has_x11_display: env_non_empty("DISPLAY"),
+        xdg_current_desktop: env_string("XDG_CURRENT_DESKTOP").as_deref(),
+        desktop_session: env_string("DESKTOP_SESSION").as_deref(),
+    });
+    (compositor, socket)
 }
 
 fn desktop_matches(value: Option<&str>, needle: &str) -> bool {
@@ -88,33 +187,25 @@ fn desktop_matches(value: Option<&str>, needle: &str) -> bool {
     })
 }
 
-pub(crate) fn detect_compositor(
-    has_swaysock: bool,
-    has_hyprland_sig: bool,
-    has_hyprctl: bool,
-    has_wayland_display: bool,
-    has_x11_display: bool,
-    xdg_current_desktop: Option<&str>,
-    desktop_session: Option<&str>,
-) -> Compositor {
-    if has_swaysock {
+fn detect_compositor(env: DisplayEnv<'_>) -> Compositor {
+    let desktop = |name| {
+        desktop_matches(env.xdg_current_desktop, name) || desktop_matches(env.desktop_session, name)
+    };
+    if env.has_swaysock {
         Compositor::Sway
-    } else if has_hyprland_sig && has_hyprctl {
+    } else if env.has_hyprland_sig && env.has_hyprctl {
         Compositor::Hyprland
-    } else if has_wayland_display {
-        if desktop_matches(xdg_current_desktop, "gnome")
-            || desktop_matches(desktop_session, "gnome")
-        {
+    } else if env.has_wayland_display && env.has_niri_socket && env.has_niri {
+        Compositor::Niri
+    } else if env.has_wayland_display {
+        if desktop("gnome") {
             Compositor::GnomeWayland
-        } else if desktop_matches(xdg_current_desktop, "kde")
-            || desktop_matches(desktop_session, "plasma")
-            || desktop_matches(desktop_session, "kde")
-        {
+        } else if desktop("kde") || desktop("plasma") {
             Compositor::KdeWayland
         } else {
             Compositor::GenericWayland
         }
-    } else if has_x11_display {
+    } else if env.has_x11_display {
         Compositor::X11
     } else {
         Compositor::None
@@ -172,8 +263,33 @@ fn xcap_geometry(
     })
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub enum OutputTransform {
+    Normal,
+    #[serde(rename = "90")]
+    Rotate90,
+    #[serde(rename = "180")]
+    Rotate180,
+    #[serde(rename = "270")]
+    Rotate270,
+    Flipped,
+    Flipped90,
+    Flipped180,
+    Flipped270,
+}
+
+pub(super) struct GrimOutput<'a> {
+    compositor: Compositor,
+    name: &'a str,
+    offset: (i32, i32),
+    dimensions: (u32, u32),
+    screen: Screen,
+    transform: OutputTransform,
+}
+
 #[derive(Clone)]
 pub struct Monitor {
+    pub transform: OutputTransform,
     pub compositor: Compositor,
     pub output: Option<String>,
     pub logical_rect: Option<(i32, i32, u32, u32)>,
@@ -194,6 +310,7 @@ impl Monitor {
         Self {
             compositor,
             output: None,
+            transform: OutputTransform::Normal,
             logical_rect: None,
             offset: (0, 0),
             dimensions: Arc::new(RwLock::new((1280, 720))),
@@ -218,6 +335,7 @@ impl Monitor {
         Self {
             compositor,
             output: None,
+            transform: OutputTransform::Normal,
             logical_rect: opened.logical_rect,
             offset,
             dimensions: Arc::new(RwLock::new(opened.dimensions)),
@@ -228,12 +346,21 @@ impl Monitor {
         }
     }
 
-    pub async fn detect() -> Result<Self> {
-        let compositor = current_compositor();
+    pub async fn detect(compositor: Compositor) -> Result<Self> {
         match compositor {
             Compositor::Hyprland => {
                 let data = run("hyprctl", &["monitors", "-j"]).await?;
                 Self::hyprland(&serde_json::from_str(&data)?)
+            }
+            Compositor::Niri => {
+                let target = Self::focused_output().await?;
+                if !target.is_null()
+                    && let Some(output) = Self::niri(&target, None)?
+                {
+                    return Ok(Self::grim_output(output));
+                }
+                let data = run("niri", &["msg", "-j", "outputs"]).await?;
+                Self::niri_outputs(&data)
             }
             Compositor::X11 => {
                 tokio::task::spawn_blocking(move || Self::detect_xcap_sync(Compositor::X11))
@@ -308,6 +435,7 @@ impl Monitor {
         Ok(Self {
             compositor,
             output: None,
+            transform: OutputTransform::Normal,
             logical_rect: None,
             offset,
             dimensions: Arc::new(RwLock::new((w, h))),
@@ -345,13 +473,125 @@ impl Monitor {
             target["x"].as_i64().unwrap_or(0) as i32,
             target["y"].as_i64().unwrap_or(0) as i32,
         );
-        let screen = scale_screen(w, h)?;
+        Ok(Self::grim_output(GrimOutput {
+            compositor: Compositor::Hyprland,
+            name,
+            offset,
+            dimensions: (w, h),
+            screen: scale_screen(w, h)?,
+            transform: OutputTransform::Normal,
+        }))
+    }
+
+    pub(super) async fn focused_output() -> Result<Value> {
+        let data = run("niri", &["msg", "-j", "focused-output"]).await?;
+        serde_json::from_str(&data).context("Invalid Niri focused output")
+    }
+
+    pub(super) fn niri_change(&self, target: &Value) -> Result<Option<Self>> {
+        let output = Self::niri(target, None)?.context("Focused Niri output is disabled")?;
+        Ok(self.niri_replacement(output))
+    }
+
+    pub(super) fn pinned_output<'a>(
+        &self,
+        outputs: &'a BTreeMap<String, Value>,
+    ) -> Result<Option<GrimOutput<'a>>> {
+        let name = self.output.as_deref().context("Missing Niri output name")?;
+        match outputs.get(name) {
+            Some(target) => Self::niri(target, Some(name)),
+            None => Ok(None),
+        }
+    }
+
+    pub(super) fn niri_replacement(&self, mut output: GrimOutput<'_>) -> Option<Self> {
+        let (x, y) = output.offset;
+        let (w, h) = output.dimensions;
+        if self.output.as_deref() == Some(output.name)
+            && self.logical_rect == Some((x, y, w, h))
+            && self.transform == output.transform
+        {
+            return None;
+        }
+        output.screen = self.screen;
+        Some(Self::grim_output(output))
+    }
+
+    fn niri_outputs(data: &str) -> Result<Self> {
+        let outputs = serde_json::from_str(data)?;
+        let first = Self::enabled_outputs(&outputs)?
+            .into_iter()
+            .next()
+            .context("No enabled Niri output")?;
+        Ok(Self::grim_output(first))
+    }
+
+    fn enabled_outputs(outputs: &BTreeMap<String, Value>) -> Result<Vec<GrimOutput<'_>>> {
+        outputs
+            .iter()
+            .filter_map(|(name, output)| Self::niri(output, Some(name)).transpose())
+            .collect()
+    }
+
+    pub(crate) fn niri_names(data: &str) -> Result<Vec<String>> {
+        let outputs = serde_json::from_str(data)?;
+        Ok(Self::enabled_outputs(&outputs)?
+            .into_iter()
+            .map(|output| output.name.to_owned())
+            .collect())
+    }
+
+    fn niri<'a>(target: &'a Value, key: Option<&str>) -> Result<Option<GrimOutput<'a>>> {
+        #[derive(Deserialize)]
+        struct Logical {
+            x: i32,
+            y: i32,
+            width: u32,
+            height: u32,
+            transform: OutputTransform,
+        }
+        let name = target["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("Missing Niri output name")?;
+        ensure!(
+            key.is_none_or(|key| key == name),
+            "Mismatched Niri output name"
+        );
+        let logical = target
+            .get("logical")
+            .context("Missing Niri logical geometry")?;
+        if logical.is_null() {
+            return Ok(None);
+        }
+        ensure!(logical.is_object(), "Invalid Niri logical geometry");
+        let logical = Logical::deserialize(logical).context("Invalid Niri logical geometry")?;
+        Ok(Some(GrimOutput {
+            compositor: Compositor::Niri,
+            name,
+            offset: (logical.x, logical.y),
+            dimensions: (logical.width, logical.height),
+            screen: scale_screen(logical.width, logical.height)?,
+            transform: logical.transform,
+        }))
+    }
+
+    fn grim_output(output: GrimOutput<'_>) -> Self {
+        let GrimOutput {
+            compositor,
+            name,
+            offset,
+            dimensions: (w, h),
+            screen,
+            transform,
+        } = output;
         println!(
-            "[LINUX] Hyprland monitor {name}: {w}x{h} at {offset:?} -> {}x{}",
+            "[LINUX] {compositor:?} monitor {name}: {w}x{h} at {offset:?} -> {}x{}",
             screen.width, screen.height
         );
-        Ok(Self {
-            compositor: Compositor::Hyprland,
+        Self {
+            compositor,
+            transform,
             output: Some(name.to_owned()),
             logical_rect: Some((offset.0, offset.1, w, h)),
             offset,
@@ -364,7 +604,7 @@ impl Monitor {
             #[cfg(target_os = "linux")]
             portal: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_GRIM)),
-        })
+        }
     }
 
     fn has_xcap(&self) -> bool {
@@ -388,17 +628,85 @@ impl Monitor {
 }
 
 #[derive(Clone)]
+pub struct DisplayTarget {
+    pub(crate) epoch: u64,
+    pub(crate) monitor: Arc<Monitor>,
+}
+
+pub(crate) enum CaptureTarget {
+    Linux(DisplayTarget),
+    Fixed,
+}
+
+impl CaptureTarget {
+    pub(crate) fn epoch(&self) -> u64 {
+        match self {
+            Self::Linux(target) => target.epoch,
+            Self::Fixed => 0,
+        }
+    }
+}
+
+type Display = tokio::sync::watch::Receiver<Option<DisplayTarget>>;
+
+#[derive(Clone)]
 pub enum Capture {
     #[cfg(test)]
     Unavailable(Arc<std::sync::atomic::AtomicUsize>),
     Sandbox(Renderer),
-    Linux(Monitor),
+    Linux(Display),
     Windows(Monitor),
     Android(Screen, Dimensions),
 }
 
 impl Capture {
+    pub(crate) fn current_epoch(&self) -> Option<u64> {
+        match self {
+            Self::Linux(display) if display.is_closed() => None,
+            Self::Linux(display) => display.borrow().as_ref().map(|target| target.epoch),
+            _ => Some(0),
+        }
+    }
+
+    pub(crate) async fn wait_target(&mut self) -> Result<CaptureTarget> {
+        let Self::Linux(display) = self else {
+            return Ok(CaptureTarget::Fixed);
+        };
+        let target = display
+            .wait_for(Option::is_some)
+            .await
+            .context("Display unavailable")?
+            .clone()
+            .unwrap();
+        ensure!(!display.is_closed(), "Display unavailable");
+        Ok(CaptureTarget::Linux(target))
+    }
+
+    pub(crate) fn niri_output(&self) -> Result<Option<String>> {
+        let Self::Linux(target) = self else {
+            return Ok(None);
+        };
+        ensure!(!target.is_closed(), "Display unavailable");
+        let current = target.borrow();
+        let monitor = &current.as_ref().context("Display unavailable")?.monitor;
+        Ok(monitor
+            .output
+            .clone()
+            .filter(|_| monitor.compositor == Compositor::Niri))
+    }
+
     pub async fn jpeg(&self) -> Result<Vec<u8>> {
+        let target = match self {
+            Self::Linux(display) => {
+                ensure!(!display.is_closed(), "Display unavailable");
+                CaptureTarget::Linux(display.borrow().clone().context("Display unavailable")?)
+            }
+            _ => CaptureTarget::Fixed,
+        };
+        self.jpeg_target(&target).await
+    }
+
+    pub(crate) async fn jpeg_target(&self, target: &CaptureTarget) -> Result<Vec<u8>> {
         let (data, format, screen, dimensions) = match self {
             #[cfg(test)]
             Self::Unavailable(attempts) => {
@@ -406,35 +714,43 @@ impl Capture {
                 anyhow::bail!("No display")
             }
             Self::Sandbox(renderer) => return renderer.frame().await,
-            Self::Linux(monitor) => match monitor.compositor {
-                Compositor::None => {
-                    bail!("Wayland display required (or X11 DISPLAY) for Linux capture");
-                }
-                Compositor::Sway | Compositor::Hyprland => return capture_grim(monitor).await,
-                Compositor::GnomeWayland | Compositor::KdeWayland => {
-                    #[cfg(target_os = "linux")]
-                    {
-                        let portal = monitor.portal.as_ref().context(
-                            "XDG Desktop Portal PipeWire capture session not initialized",
-                        )?;
-                        return portal
-                            .jpeg(monitor.screen, monitor.dimensions.clone())
-                            .await;
+            Self::Linux(_) => {
+                let CaptureTarget::Linux(target) = target else {
+                    bail!("Missing Linux display target");
+                };
+                let monitor = &target.monitor;
+                match monitor.compositor {
+                    Compositor::None => {
+                        bail!("Wayland display required (or X11 DISPLAY) for Linux capture");
                     }
-                    #[cfg(not(target_os = "linux"))]
-                    bail!("Wayland portal capture is only supported on Linux");
-                }
-                Compositor::X11 | Compositor::Windows => return capture_xcap(monitor).await,
-                Compositor::GenericWayland => {
-                    #[cfg(target_os = "linux")]
-                    if let Some(portal) = &monitor.portal {
-                        return portal
-                            .jpeg(monitor.screen, monitor.dimensions.clone())
-                            .await;
+                    Compositor::Sway | Compositor::Hyprland | Compositor::Niri => {
+                        return capture_grim(monitor).await;
                     }
-                    return capture_generic_wayland(monitor).await;
+                    Compositor::GnomeWayland | Compositor::KdeWayland => {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let portal = monitor.portal.as_ref().context(
+                                "XDG Desktop Portal PipeWire capture session not initialized",
+                            )?;
+                            return portal
+                                .jpeg(monitor.screen, monitor.dimensions.clone())
+                                .await;
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        bail!("Wayland portal capture is only supported on Linux");
+                    }
+                    Compositor::X11 | Compositor::Windows => return capture_xcap(monitor).await,
+                    Compositor::GenericWayland => {
+                        #[cfg(target_os = "linux")]
+                        if let Some(portal) = &monitor.portal {
+                            return portal
+                                .jpeg(monitor.screen, monitor.dimensions.clone())
+                                .await;
+                        }
+                        return capture_generic_wayland(monitor).await;
+                    }
                 }
-            },
+            }
             Self::Windows(monitor) => return capture_xcap(monitor).await,
             Self::Android(screen, dimensions) => {
                 let bytes = output(
@@ -641,6 +957,93 @@ mod tests {
     }
 
     #[test]
+    fn niri_uses_signed_logical_geometry_without_rescaling_or_rotating() -> Result<()> {
+        let output = json!({"name":"DP-1", "logical":{
+            "x":-1080, "y":-120, "width":1080, "height":1920, "scale":1.5, "transform":"90"
+        }});
+        let monitor = Monitor::grim_output(Monitor::niri(&output, None)?.unwrap());
+        assert_eq!(monitor.transform, OutputTransform::Rotate90);
+        assert_eq!(monitor.output.as_deref(), Some("DP-1"));
+        assert_eq!(monitor.logical_rect, Some((-1080, -120, 1080, 1920)));
+        assert_eq!(*monitor.dimensions.read().unwrap(), (1080, 1920));
+        assert_eq!((monitor.screen.width, monitor.screen.height), (406, 720));
+        assert_eq!(monitor.position(Cursor { x: 203, y: 360 }), (-540, 840));
+        Ok(())
+    }
+
+    #[test]
+    fn niri_switch_preserves_stream_and_checks_every_target_property() -> Result<()> {
+        let mut target = json!({"name":"DP-1", "logical":{
+            "x":0, "y":0, "width":1920, "height":1080, "transform":"Normal"
+        }});
+        let first = Monitor::grim_output(Monitor::niri(&target, None)?.unwrap());
+        assert!(first.niri_change(&target)?.is_none());
+        for invalid in [
+            Value::Null,
+            json!({"name":"DP-1","logical":null}),
+            json!({}),
+        ] {
+            assert!(first.niri_change(&invalid).is_err());
+        }
+        target["name"] = json!("DP-2");
+        let second = first.niri_change(&target)?.unwrap();
+        target["logical"]["transform"] = json!("90");
+        let rotated = second.niri_change(&target)?.unwrap();
+        assert_eq!(rotated.transform, OutputTransform::Rotate90);
+        target["logical"]["x"] = json!(-1080);
+        let moved = rotated.niri_change(&target)?.unwrap();
+        target["logical"]["width"] = json!(1080);
+        target["logical"]["height"] = json!(1920);
+        let portrait = moved.niri_change(&target)?.unwrap();
+        assert_eq!((portrait.screen.width, portrait.screen.height), (1280, 720));
+        assert_eq!(portrait.position(Cursor { x: 640, y: 360 }), (-540, 960));
+        Ok(())
+    }
+
+    #[test]
+    fn niri_fallback_skips_disabled_outputs_and_validates_geometry() -> Result<()> {
+        let mut outputs = json!({
+            "HDMI-A-1":{"name":"HDMI-A-1","logical":{"x":1920,"y":0,"width":1920,"height":1080,"transform":"Normal"}},
+            "DP-2":{"name":"DP-2","logical":{"x":0,"y":0,"width":1920,"height":1080,"transform":"Normal"}},
+            "DP-1":{"name":"DP-1","logical":null}
+        });
+        assert_eq!(
+            Monitor::niri_outputs(&outputs.to_string())?
+                .output
+                .as_deref(),
+            Some("DP-2")
+        );
+        for invalid in [
+            json!({"logical":outputs["HDMI-A-1"]["logical"]}),
+            json!({"name":"DP-2"}),
+            json!({"name":"DP-2","logical":false}),
+            json!({"logical":null}),
+            json!({"name":"","logical":null}),
+            json!({"name":"DP-2","logical":[0,0,1920,1080,"Normal"]}),
+            json!({"name":"DP-1","logical":null}),
+            json!({"name":"DP-1","logical":outputs["HDMI-A-1"]["logical"]}),
+        ] {
+            outputs["DP-2"] = invalid;
+            assert!(Monitor::niri_outputs(&outputs.to_string()).is_err());
+        }
+        outputs["DP-2"] = json!({"name":"DP-2","logical":null});
+        assert_eq!(
+            Monitor::niri_outputs(&outputs.to_string())?.offset,
+            (1920, 0)
+        );
+        outputs["DP-2"]["logical"] = outputs["HDMI-A-1"]["logical"].clone();
+        outputs["HDMI-A-1"]["logical"]["transform"] = json!("unknown");
+        assert!(Monitor::niri_outputs(&outputs.to_string()).is_err());
+        outputs["HDMI-A-1"]["logical"]["transform"] = json!("Normal");
+        outputs["HDMI-A-1"]["logical"]["width"] = json!(0);
+        assert!(Monitor::niri_outputs(&outputs.to_string()).is_err());
+        outputs["DP-2"]["logical"] = Value::Null;
+        outputs["HDMI-A-1"]["logical"] = Value::Null;
+        assert!(Monitor::niri_outputs(&outputs.to_string()).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn adb_frames_are_rgb_jpegs_and_bad_captures_never_reuse_the_previous_frame() -> Result<()> {
         let dims = Arc::new(RwLock::new((0, 0)));
         let screen = Screen {
@@ -666,64 +1069,171 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn compositor_detection_prioritizes_sway_hyprland_gnome_kde_wayland_x11_and_none() {
+    fn niri_requires_distinct_live_sockets_from_the_same_process() -> Result<()> {
+        use std::{
+            os::unix::{fs::symlink, net::UnixListener},
+            process::Command,
+        };
+
+        if let Ok(desktop) = env::var("FREEFALL_SOCKET_TEST") {
+            let _display = UnixListener::bind("display")?;
+            let _ipc = matches!(desktop.as_str(), "niri" | "inherited")
+                .then(|| UnixListener::bind("ipc"))
+                .transpose()?;
+            let expected = match desktop.as_str() {
+                "GNOME" => Compositor::GnomeWayland,
+                "KDE" => Compositor::KdeWayland,
+                "inherited" => Compositor::GenericWayland,
+                _ => Compositor::Niri,
+            };
+            assert_eq!(current_compositor(), expected);
+            return Ok(());
+        }
+
+        for desktop in ["niri", "GNOME", "KDE", "inherited"] {
+            let dir = tempfile::tempdir()?;
+            let exe = env::current_exe()?;
+            symlink(&exe, dir.path().join("niri"))?;
+            let mut child = Command::new(exe);
+            child
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .current_dir(dir.path())
+                .env_clear()
+                .env("FREEFALL_SOCKET_TEST", desktop)
+                .env("PATH", dir.path())
+                .env("XDG_CURRENT_DESKTOP", desktop)
+                .env("NIRI_SOCKET", "ipc")
+                .env("WAYLAND_DISPLAY", dir.path().join("display"));
+            if desktop == "inherited" {
+                child.env("WAYLAND_SOCKET", "");
+            }
+            let _ipc = matches!(desktop, "GNOME" | "KDE")
+                .then(|| UnixListener::bind(dir.path().join("ipc")))
+                .transpose()?;
+            assert!(child.status()?.success());
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn niri_rejects_dead_aliased_and_backlogged_sockets() -> Result<()> {
+        use std::os::unix::net::{UnixListener, UnixStream};
+        let dir = tempfile::tempdir()?;
+        let display = dir.path().join("display");
+        let ipc = dir.path().join("ipc");
+        let _display = UnixListener::bind(&display)?;
+        std::fs::hard_link(&display, &ipc)?;
+        assert!(!matching_sockets(&display, &ipc)?);
+        let dead = dir.path().join("dead");
+        // A parallel fork can keep a dropped listener connectable until exec.
+        tokio::net::UnixSocket::new_stream()?.bind(&dead)?;
+        assert!(matching_sockets(&display, &dead).is_err());
+        let full = dir.path().join("full");
+        let socket = tokio::net::UnixSocket::new_stream()?;
+        socket.bind(&full)?;
+        let _listener = socket.listen(0)?;
+        let _pending = UnixStream::connect(&full)?;
+        assert!(matching_sockets(&display, &full).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn compositor_detection_prioritizes_sockets_then_desktops() {
+        let wayland = DisplayEnv {
+            has_wayland_display: true,
+            ..Default::default()
+        };
+        let niri = DisplayEnv {
+            has_niri: true,
+            has_niri_socket: true,
+            ..wayland
+        };
+        let hypr = DisplayEnv {
+            has_hyprland_sig: true,
+            has_hyprctl: true,
+            ..niri
+        };
         assert_eq!(
-            detect_compositor(true, true, true, true, true, Some("GNOME"), Some("gnome")),
+            detect_compositor(DisplayEnv {
+                has_swaysock: true,
+                ..hypr
+            }),
             Compositor::Sway
         );
+        assert_eq!(detect_compositor(hypr), Compositor::Hyprland);
         assert_eq!(
-            detect_compositor(false, true, true, true, true, Some("KDE"), Some("plasma")),
-            Compositor::Hyprland
-        );
-        assert_eq!(
-            detect_compositor(false, false, false, true, true, Some("ubuntu:GNOME"), None),
-            Compositor::GnomeWayland
-        );
-        assert_eq!(
-            detect_compositor(
-                false,
-                false,
-                false,
-                true,
-                false,
-                None,
-                Some("gnome-wayland")
-            ),
-            Compositor::GnomeWayland
-        );
-        assert_eq!(
-            detect_compositor(false, false, false, true, true, Some("KDE"), None),
-            Compositor::KdeWayland
-        );
-        assert_eq!(
-            detect_compositor(
-                false,
-                false,
-                false,
-                true,
-                false,
-                None,
-                Some("plasmawayland")
-            ),
-            Compositor::KdeWayland
-        );
-        assert_eq!(
-            detect_compositor(false, true, false, true, true, None, None),
-            Compositor::GenericWayland
-        );
-        assert_eq!(
-            detect_compositor(false, false, false, true, false, None, None),
-            Compositor::GenericWayland
-        );
-        assert_eq!(
-            detect_compositor(false, false, false, false, true, Some("GNOME"), None),
+            detect_compositor(DisplayEnv {
+                has_wayland_display: false,
+                has_x11_display: true,
+                ..niri
+            }),
             Compositor::X11
         );
+        assert_eq!(detect_compositor(niri), Compositor::Niri);
+        for (xdg_current_desktop, desktop_session) in [(Some("niri"), None), (None, Some("Niri"))] {
+            let desktop = DisplayEnv {
+                xdg_current_desktop,
+                desktop_session,
+                has_niri: true,
+                ..wayland
+            };
+            assert_eq!(
+                detect_compositor(DisplayEnv {
+                    has_niri: false,
+                    has_niri_socket: true,
+                    ..desktop
+                }),
+                Compositor::GenericWayland
+            );
+            assert_eq!(
+                detect_compositor(DisplayEnv {
+                    has_wayland_display: false,
+                    ..desktop
+                }),
+                Compositor::None
+            );
+            assert_eq!(detect_compositor(desktop), Compositor::GenericWayland);
+        }
+        for (xdg_current_desktop, desktop_session, expected) in [
+            (Some("ubuntu:GNOME"), None, Compositor::GnomeWayland),
+            (None, Some("gnome-wayland"), Compositor::GnomeWayland),
+            (Some("KDE"), None, Compositor::KdeWayland),
+            (Some("Plasma"), None, Compositor::KdeWayland),
+            (None, Some("plasmawayland"), Compositor::KdeWayland),
+            (None, None, Compositor::GenericWayland),
+        ] {
+            assert_eq!(
+                detect_compositor(DisplayEnv {
+                    xdg_current_desktop,
+                    desktop_session,
+                    has_niri: true,
+                    ..wayland
+                }),
+                expected
+            );
+        }
         assert_eq!(
-            detect_compositor(false, false, false, false, false, None, None),
-            Compositor::None
+            detect_compositor(DisplayEnv {
+                has_hyprland_sig: true,
+                has_x11_display: true,
+                ..wayland
+            }),
+            Compositor::GenericWayland
         );
+        assert_eq!(
+            detect_compositor(DisplayEnv {
+                has_x11_display: true,
+                xdg_current_desktop: Some("GNOME"),
+                ..Default::default()
+            }),
+            Compositor::X11
+        );
+        assert_eq!(detect_compositor(DisplayEnv::default()), Compositor::None);
+        assert!(Compositor::Niri.is_wayland());
+        assert!(!Compositor::Niri.uses_portal());
         assert!(Compositor::Sway.is_wayland());
         assert!(Compositor::Hyprland.is_wayland());
         assert!(Compositor::GnomeWayland.is_wayland());

@@ -9,9 +9,14 @@ mod cursor;
 pub mod demo;
 pub mod gnome_overlay;
 mod ink;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "backend/input_fixture.rs"]
+mod input_fixture;
 pub mod native;
 pub mod options;
 mod overlay;
+#[cfg(target_os = "linux")]
+pub use overlay::WaylandOutputs;
 mod process;
 pub mod protocol;
 mod readback;
