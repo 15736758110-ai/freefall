@@ -507,11 +507,13 @@ class LinuxDesktopBackend(BaseBackend):
         )
         self.supports_ink = bool(self.overlay and self.overlay.proc)
 
-        self.platform_hint = (
-            f"{self.width}x{self.height} Linux desktop. Use Ctrl for app shortcuts. "
-            "To open an installed application, use hotkey spotlight to open the app launcher, "
-            "type the application name with text, then press enter. Check the screen for the resulting window"
-        )
+        self.platform_hint = f"{self.width}x{self.height} Linux desktop"
+        if not self.dry_run:
+            self.platform_hint += (
+                ". Use Ctrl for app shortcuts. To open an installed application, use hotkey spotlight "
+                "to open the app launcher, type the application name with text, then press enter. "
+                "Check the screen for the resulting window"
+            )
         self._cancel_input = threading.Event()
 
     def _check_input(self) -> None:
@@ -1053,8 +1055,9 @@ def build_html(width: int, height: int, use_mic: bool, auto_connect: bool = True
 
 
 def build_session(backend: BaseBackend, prompt: str, reasoning_effort: str) -> dict[str, Any]:
+    view_only = isinstance(backend, LinuxDesktopBackend) and backend.dry_run and backend.supports_ink
     context = (
-        f"You are controlling a {backend.platform_hint}. "
+        f"You are {'viewing' if view_only else 'controlling'} a {backend.platform_hint}. "
         f"Click coordinates are in image pixels (0..{backend.width}, 0..{backend.height}). "
         "There is no macOS menu bar. When the task is complete, wait for further instructions. "
         "Use hangup only when asked to end the session."
@@ -1077,9 +1080,16 @@ def build_session(backend: BaseBackend, prompt: str, reasoning_effort: str) -> d
         session_obj["computer"]["drawing"] = {"supported": ["ink", "annotations.clear"]}
         session_obj["context"] += (
             " Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. "
-            "Use pen for outlines and boxes, and text1 for visible labels or replies. "
+            "Use pen for outlines and boxes, and text1 for visible labels. "
+            "Answer spoken or typed questions on screen with a brief, readable text1 ink reply. "
+            "Leave room for the reply and keep it visible until the next request. "
             "Use text for typing into an app only."
         )
+        if view_only:
+            session_obj["context"] += (
+                " This desktop is view-only with overlays. Do not type, click, or open apps. "
+                "If asked how to do something, point out the relevant controls with ink and explain with text1."
+            )
     if prompt:
         session_obj["input"] = [
             {

@@ -13,6 +13,7 @@ dependencies = [
     "aiohttp>=3.10",
     "pillow>=10.0",
     "pycairo>=1.20",
+    "PyGObject>=3.42",
 ]
 
 [project.scripts]

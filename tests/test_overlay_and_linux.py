@@ -3,7 +3,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from freefall.cli import LinuxDesktopBackend, build_html
+from freefall.cli import LinuxDesktopBackend, build_html, build_session
 from freefall.overlay import (
     apply_overlay_item,
     extract_point,
@@ -68,6 +68,22 @@ class TestOverlayHelpers(unittest.TestCase):
 
 
 class TestLinuxBackendAndUi(unittest.TestCase):
+    def test_voice_guidance_cannot_type_or_click_in_overlay_only_mode(self):
+        with patch.dict("os.environ", {}, clear=True):
+            backend = LinuxDesktopBackend()
+        backend.overlay = FakeOverlay()
+        backend.supports_ink = True
+        offer = build_session(backend, "", "low")
+        self.assertNotIn("input", offer)
+        self.assertIn("view-only", offer["context"])
+        self.assertNotIn("hotkey spotlight", offer["context"])
+        label = {"type": "computer.ink", "tool": "text1", "points": ["42,64"], "text": "Here"}
+        with patch.object(backend, "_input_job") as inject:
+            for cmd in ({"type": "computer.text", "text": "Here"}, {"type": "computer.click"}, label):
+                asyncio.run(backend.execute_command(cmd))
+            inject.assert_not_called()
+        self.assertEqual(backend.overlay.messages, [{"op": "draw", "cmd": label}])
+
     def test_scaled_lua_cursor_dispatch_and_legacy_fallback(self):
         with patch.dict("os.environ", {}, clear=True):
             backend = LinuxDesktopBackend(width=1720, height=720, dry_run=False, enable_overlay=False)

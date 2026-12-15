@@ -5,7 +5,11 @@ import math
 from typing import Any
 
 import cairo
+import gi
 from PIL import Image
+
+gi.require_versions({"Pango": "1.0", "PangoCairo": "1.0"})
+from gi.repository import Pango, PangoCairo  # noqa: E402
 
 COLOR_MAP: dict[str, tuple[float, float, float, float]] = {
     "red": (1.0, 0.25, 0.25, 0.92),
@@ -123,30 +127,44 @@ class InkLayer:
         self.positions[tool] = points[-1]
 
     def _text(self, cr: cairo.Context, point: Point, text: str, size: float, color: tuple[float, ...]) -> None:
-        if not text or "\0" in text:
+        if not text.strip() or "\0" in text:
             raise ValueError("Invalid ink text")
-        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-        cr.set_font_size(min(size, self.height / 2))
-        lines = text.splitlines()
-        pad = max(3, size * 0.15)
-        width = max(cr.text_extents(line).x_advance for line in lines)
-        if width > self.width - 2 * pad:
-            cr.set_font_size(max(1, size * (self.width - 2 * pad) / width))
-            width = max(cr.text_extents(line).x_advance for line in lines)
-        ascent, _, line_height, *_ = cr.font_extents()
-        height = line_height * len(lines)
-        x = max(pad, min(point[0], self.width - width - pad))
-        y = max(pad, min(point[1], self.height - height - pad))
-        cr.rectangle(x - pad, y - pad, width + 2 * pad, height + 2 * pad)
-        if sum(color[:3]) < 1.25:
+        size = min(size, self.height / 2, self.width / 2)
+        pad = max(3, round(size * 0.23))
+        layout = PangoCairo.create_layout(cr)
+        layout.set_wrap(Pango.WrapMode.WORD_CHAR)
+        layout.set_width(max(1, self.width - 2 * pad) * Pango.SCALE)
+        layout.set_text(text, -1)
+        font = Pango.FontDescription("Sans Bold")
+        font.set_absolute_size(size * Pango.SCALE)
+        layout.set_font_description(font)
+        width, height = layout.get_pixel_size()
+        # Keep single labels below nearby strokes. Move longer replies up instead of crushing the font.
+        room = self.height
+        if layout.get_line_count() == 1:
+            room = min(room, max(20, self.height - point[1]))
+        scale = min(1.0, room / max(1, height), self.width / (width + 2 * pad))
+        box_w, box_h = (width + 2 * pad) * scale, height * scale
+        x = max(0, min(round(point[0]) - pad * scale, self.width - box_w))
+        y = max(0, min(round(point[1]), self.height - box_h))
+        cr.translate(x, y)
+        cr.scale(scale, scale)
+        radius = min(pad, height / 2)
+        right = width + 2 * pad - radius
+        cr.arc(right, radius, radius, -math.pi / 2, 0)
+        cr.arc(right, height - radius, radius, 0, math.pi / 2)
+        cr.arc(radius, height - radius, radius, math.pi / 2, math.pi)
+        cr.arc(radius, radius, radius, math.pi, 1.5 * math.pi)
+        cr.close_path()
+        luminance = sum(k * c**2.2 for k, c in zip((0.2126, 0.7152, 0.0722), color))
+        if luminance < 0.18:
             cr.set_source_rgba(0.97, 0.98, 1, 0.95)
         else:
-            cr.set_source_rgba(0.04, 0.06, 0.09, 0.94)
+            cr.set_source_rgba(0.035, 0.055, 0.085, 0.97)
         cr.fill()
         cr.set_source_rgba(*color)
-        for i, line in enumerate(lines):
-            cr.move_to(x, y + ascent + i * line_height)
-            cr.show_text(line)
+        cr.move_to(pad, 0)
+        PangoCairo.show_layout(cr, layout)
 
     def paint(self, cr: cairo.Context, sx: float, sy: float) -> None:
         if self.surface is not None:

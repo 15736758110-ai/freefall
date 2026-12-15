@@ -61,6 +61,18 @@ class TestInk(unittest.TestCase):
         self.assertIsNone(layer.surface)
         self.assertEqual(layer.positions, {})
 
+    def test_label_below_a_box_preserves_its_bottom_edge(self):
+        layer = InkLayer(640, 480)
+        layer.apply(BOX)
+        before = Image.new("RGB", (640, 480), "white")
+        after = before.copy()
+        layer.composite(before)
+        layer.apply({**LABEL, "size": 48, "points": ["165,441"], "text": "TOTAL"})
+        layer.composite(after)
+        edge = (165, 434, 310, 439)
+        self.assertEqual(before.crop(edge).tobytes(), after.crop(edge).tobytes())
+        self.assertNotEqual(before.tobytes(), after.tobytes())
+
     def test_points_and_invalid_strokes(self):
         self.assertEqual(ink_point("+20,-5", (10, 12)), (30, 7))
         self.assertEqual(ink_point({"x": {"absolute": 1}, "y": {"relative": 2}}, (3, 4)), (1, 6))
@@ -69,3 +81,13 @@ class TestInk(unittest.TestCase):
             with self.assertRaises(ValueError):
                 layer.apply({**BOX, "points": points})
             self.assertIsNone(layer.surface)
+
+    def test_long_reply_wraps_and_stays_visible_at_screen_edge(self):
+        layer = InkLayer(340, 205)
+        layer.apply({**LABEL, "points": ["324,190"], "text": "A blue planet with an ocean beneath a sheet of ice."})
+        frame = Image.new("RGB", (340, 205), "white")
+        layer.composite(frame)
+        rows = {i // 340 for i, (r, g, b) in enumerate(frame.get_flattened_data()) if r < 100 and g > 150 and b > 150}
+        self.assertGreater(max(rows) - min(rows), 60)
+        self.assertGreater(len(rows), 45)
+        self.assertLess(max(rows), 204)
