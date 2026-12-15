@@ -46,7 +46,8 @@
           postPatch = prepareSctp;
           cargoLock.lockFile = ./native/Cargo.lock;
           nativeBuildInputs = [pkgs.nasm pkgs.pkg-config];
-          buildInputs = [pkgs.libopus];
+          buildInputs = [pkgs.libopus pkgs.cairo pkgs.pango];
+          FONTCONFIG_FILE = pkgs.makeFontsConf {fontDirectories = [pkgs.dejavu_fonts];};
         };
         giDeps = [
           pkgs.gtk3
