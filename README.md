@@ -118,7 +118,9 @@ Download the package for your `x86_64` system from the [latest GitHub Release](h
 
 ### Prebuilt Windows binaries
 
-Extract `freefall-*-windows-x86_64.zip`, keep `freefall.exe` and `freefall-rtc.exe` together, and launch the control bar from PowerShell:
+Extract `freefall-*-windows-x86_64.zip` and double-click `freefall.exe` to open the control bar. Keep `freefall-rtc.exe` in the same folder for audio and video.
+
+You can also launch the control bar from PowerShell:
 
 ```powershell
 .\freefall.exe --mode windows --bar
