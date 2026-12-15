@@ -4,13 +4,14 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt, process::ChildStdin, sync::mpsc, time::timeout};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     backend::Backend,
     options::{Mode, Options},
     process::Worker,
     protocol::{self, Trace},
-    session::{self, Packet},
+    session::{self, ConnectionState, ControlCommand, Packet, SessionEvent},
 };
 
 async fn send(writer: &mut ChildStdin, bytes: &[u8]) -> Result<()> {
@@ -144,6 +145,133 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
     let (closed, ()) = tokio::join!(close, backend.reset());
     result?;
     if !interrupted {
+        closed?;
+    }
+    Ok(())
+}
+
+/// Run the native Rust WebRTC session under external UI control.
+/// Cancellation immediately stops signaling or in-flight actions, terminates
+/// `freefall-rtc`, releases any held input, and clears the overlay.
+pub async fn run_controlled(
+    opts: &Options,
+    mut backend: Backend,
+    trace: Trace,
+    control: mpsc::Receiver<ControlCommand>,
+    observer: mpsc::UnboundedSender<SessionEvent>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let _ = observer.send(SessionEvent::State(ConnectionState::Connecting));
+    let limit = opts.limit();
+    let deadline = limit.map(|d| tokio::time::Instant::now() + d);
+
+    if opts.mode != Mode::Sandbox {
+        let capture_check = async {
+            match deadline {
+                Some(dl) => tokio::time::timeout_at(dl, backend.capture.jpeg())
+                    .await
+                    .context("Timed out checking screen capture")?
+                    .context("Cannot capture the screen before connecting"),
+                None => backend
+                    .capture
+                    .jpeg()
+                    .await
+                    .context("Cannot capture the screen before connecting"),
+            }
+        };
+        let checked = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                backend.reset().await;
+                let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
+                return Ok(());
+            }
+            frame = capture_check => frame,
+        };
+        if let Err(e) = checked {
+            backend.reset().await;
+            let _ = observer.send(SessionEvent::Log(format!("Capture error: {e:#}")));
+            let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
+            return Err(e);
+        }
+    }
+
+    let mut worker = match Worker::start("freefall-rtc") {
+        Ok(worker) => worker,
+        Err(e) => {
+            backend.reset().await;
+            let _ = observer.send(SessionEvent::Log(format!("Media worker error: {e:#}")));
+            let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
+            return Err(e);
+        }
+    };
+
+    let (session, events, peer) = session::pair(opts, &trace);
+    let session = session.with_observer(observer.clone());
+    let ready = peer.ready;
+    let mut writer = None;
+    let mut cancelled = false;
+
+    let limit_wait = async {
+        match deadline {
+            Some(dl) => tokio::time::sleep_until(dl).await,
+            None => std::future::pending().await,
+        }
+    };
+
+    let result = {
+        let exchange = async {
+            handshake(opts, &backend, &mut worker, &trace).await?;
+            let stdin = worker.writer.take().context("Media input closed")?;
+            writer = Some(tokio::spawn(write(stdin, peer.outgoing)));
+            tokio::select! {
+                result = session.run_with_control(&mut backend, events, Some(control)) => result?,
+                result = read(&mut worker, peer.incoming) => result?,
+            }
+            Ok::<(), anyhow::Error>(())
+        };
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                cancelled = true;
+                Ok(())
+            }
+            result = exchange => result,
+            _ = limit_wait => {
+                if *ready.borrow() {
+                    if let Some(limit) = limit {
+                        let msg = format!("Reached {}s session limit", limit.as_secs_f64());
+                        println!("[TIMEOUT] {msg}");
+                        let _ = observer.send(SessionEvent::Log(msg));
+                    }
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("Timed out before the session started"))
+                }
+            }
+        }
+    };
+
+    trace.record("end", &json!({"transport":"rust"}));
+    let close = async {
+        let drained = timeout(Duration::from_secs(3), drain(&mut worker, &trace)).await;
+        if drained.is_err() {
+            let _ = worker.child.kill().await;
+        }
+        if let Some(writer) = writer {
+            let _ = writer.await;
+        }
+        drained.context("Timed out stopping freefall-rtc")?
+    };
+    let (closed, ()) = tokio::join!(close, backend.reset());
+
+    if let Err(e) = &result {
+        let _ = observer.send(SessionEvent::Log(format!("Session error: {e:#}")));
+    }
+    let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
+
+    result?;
+    if !cancelled {
         closed?;
     }
     Ok(())

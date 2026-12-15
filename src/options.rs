@@ -22,7 +22,7 @@ pub enum Transport {
     Chrome,
 }
 
-#[derive(Parser)]
+#[derive(Clone, Debug, Parser)]
 #[command(
     name = "freefall",
     version,
@@ -33,8 +33,14 @@ pub struct Options {
     #[arg(long, visible_alias = "doctor")]
     pub probe: bool,
     /// Sign in with Codex and verify credentials without starting a session.
-    #[arg(long, conflicts_with = "probe")]
+    #[arg(long, conflicts_with_all = ["probe", "demo", "bar"])]
     pub login: bool,
+    /// Run an offline click-through ink overlay demo without an account.
+    #[arg(long)]
+    pub demo: bool,
+    /// Launch the native floating desktop control bar (Rust).
+    #[arg(long)]
+    pub bar: bool,
     /// WebRTC peer. Defaults to Rust or Chrome with --ui.
     #[arg(long, value_enum)]
     transport: Option<Transport>,
@@ -109,6 +115,19 @@ impl Options {
                 "Use a positive, finite timeout"
             );
         }
+        ensure!(!(self.demo && self.bar), "Choose either --demo or --bar");
+        ensure!(
+            !self.demo || (!self.probe && !self.ui && !self.interactive),
+            "--demo cannot be combined with --probe, --ui, or --interactive"
+        );
+        ensure!(
+            !self.bar || (!self.probe && !self.ui && !self.interactive),
+            "--bar cannot be combined with --probe, --ui, or --interactive"
+        );
+        ensure!(
+            !self.bar || self.transport() == Transport::Rust,
+            "--bar requires --transport rust"
+        );
         ensure!(
             !self.ui || self.transport() == Transport::Chrome,
             "--ui requires --transport chrome"
@@ -152,16 +171,22 @@ impl Options {
     pub fn limit(&self) -> Option<Duration> {
         self.timeout
             .map(Duration::from_secs_f64)
-            .or_else(|| (!self.ui).then_some(Duration::from_secs(35)))
+            .or_else(|| (!self.ui && !self.bar).then_some(Duration::from_secs(35)))
     }
 
     pub(crate) fn demo(&self) -> bool {
         self.prompt.is_none()
             && self.mode == Mode::Sandbox
+            && !self.demo
+            && !self.bar
             && !self.ui
             && !self.interactive
             && !self.mic
             && self.audio_input.is_none()
+    }
+
+    pub fn set_prompt(&mut self, prompt: Option<String>) {
+        self.prompt = prompt;
     }
 
     pub fn sandbox_task(&self) -> bool {
@@ -241,7 +266,6 @@ mod tests {
             Options::try_parse_from(["freefall", "--mic", "--audio-input", "mic.wav"]).is_err()
         );
     }
-
     #[test]
     fn probe_doctor_and_login_flags_parse_cleanly() -> Result<()> {
         let probe = Options::try_parse_from(["freefall", "--probe"])?;
@@ -261,6 +285,48 @@ mod tests {
 
         assert!(Options::try_parse_from(["freefall", "--login", "--probe"]).is_err());
         assert!(Options::try_parse_from(["freefall", "--login", "--doctor"]).is_err());
+        assert!(Options::try_parse_from(["freefall", "--login", "--demo"]).is_err());
+        assert!(Options::try_parse_from(["freefall", "--login", "--bar"]).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn demo_and_bar_flags_validate_and_disable_sandbox_auto_prompt() {
+        let demo = Options::parse_from(["freefall", "--demo"]);
+        assert!(demo.demo);
+        assert!(!demo.sandbox_task());
+        assert_eq!(demo.prompt(), "");
+        assert!(demo.validate().is_ok());
+
+        let linux_demo = Options::parse_from(["freefall", "--mode", "linux", "--demo"]);
+        assert!(linux_demo.validate().is_ok());
+
+        let mut bar = Options::parse_from(["freefall", "--bar"]);
+        assert!(bar.bar);
+        assert_eq!(bar.transport(), Transport::Rust);
+        assert_eq!(bar.limit(), None);
+        assert!(!bar.sandbox_task());
+        assert_eq!(bar.prompt(), "");
+        assert!(bar.validate().is_ok());
+        bar.set_prompt(Some("Highlight settings".into()));
+        assert_eq!(bar.prompt(), "Highlight settings");
+
+        for args in [
+            &["--demo", "--bar"][..],
+            &["--demo", "--ui"],
+            &["--demo", "--interactive"],
+            &["--demo", "--probe"],
+            &["--bar", "--ui"],
+            &["--bar", "--interactive"],
+            &["--bar", "--probe"],
+            &["--bar", "--transport", "chrome"],
+        ] {
+            assert!(
+                Options::parse_from(std::iter::once("freefall").chain(args.iter().copied()))
+                    .validate()
+                    .is_err(),
+                "expected error for {args:?}"
+            );
+        }
     }
 }

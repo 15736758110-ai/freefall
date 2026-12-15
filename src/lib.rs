@@ -1,8 +1,10 @@
 //! Shared session and desktop support for freefall.
 pub mod auth;
 pub mod backend;
+pub mod bar;
 pub mod browser;
 mod cursor;
+pub mod demo;
 mod ink;
 pub mod native;
 pub mod options;
@@ -12,7 +14,7 @@ pub mod protocol;
 mod readback;
 mod renderer;
 mod sandbox;
-mod session;
+pub mod session;
 
 async fn interrupt() -> anyhow::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};

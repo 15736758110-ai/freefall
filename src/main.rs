@@ -8,13 +8,15 @@ use freefall::{
 };
 use std::process::ExitCode;
 
-async fn run(opts: Options) -> Result<()> {
-    opts.validate()?;
+async fn run_async(opts: Options) -> Result<()> {
     if opts.login {
         return auth::login().await;
     }
     if opts.probe {
         return protocol::probe().await;
+    }
+    if opts.demo {
+        return freefall::demo::run(&opts).await;
     }
     let trace = Trace::open(opts.trace.as_deref())?;
     let backend = Backend::open(&opts).await?;
@@ -24,9 +26,21 @@ async fn run(opts: Options) -> Result<()> {
     }
 }
 
-#[tokio::main(worker_threads = 3)]
-async fn main() -> ExitCode {
-    match run(Options::parse()).await {
+fn run(opts: Options) -> Result<()> {
+    opts.validate()?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(3)
+        .enable_all()
+        .build()?;
+    if opts.bar {
+        freefall::bar::run(opts, runtime.handle().clone())
+    } else {
+        runtime.block_on(run_async(opts))
+    }
+}
+
+fn main() -> ExitCode {
+    match run(Options::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("freefall: {e:#}");
