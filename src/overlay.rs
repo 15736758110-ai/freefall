@@ -26,6 +26,7 @@ mod linux {
         env,
         io::{ErrorKind, Write},
         os::fd::AsFd,
+        time::{Duration, Instant},
     };
 
     use anyhow::{Context as _, Result, anyhow, ensure};
@@ -273,6 +274,7 @@ mod linux {
         fractional: Option<WpFractionalScaleV1>,
         shm: WlShm,
         ink: Ink,
+        next_frame: Option<Instant>,
     }
 
     pub fn layer_shell_version() -> Result<u32> {
@@ -382,6 +384,7 @@ mod linux {
                 fractional,
                 shm,
                 ink: Ink::new(screen.width, screen.height),
+                next_frame: None,
             };
             overlay.redraw()?;
             overlay.queue.roundtrip(&mut overlay.state)?;
@@ -410,7 +413,16 @@ mod linux {
             let (w, h) = (buf_w as i32, buf_h as i32);
             let mut pixmap =
                 Pixmap::new(buf_w, buf_h).context("Failed to allocate overlay buffer")?;
-            self.ink.paint(&mut pixmap, w, h)?;
+            let now = Instant::now();
+            // The last animated paint schedules a final settled frame even if the commit runs late.
+            self.next_frame = self.ink.paint_animated(&mut pixmap, w, h, now)?.then(|| {
+                let interval = Duration::from_secs_f64(1.0 / 60.0);
+                match self.next_frame {
+                    Some(deadline) if deadline > now => deadline,
+                    Some(deadline) if deadline + interval > now => deadline + interval,
+                    _ => now + interval,
+                }
+            });
             let data = pixmap_to_bgra(&pixmap);
             let stride = w * 4;
             let mut file = match env::var_os("XDG_RUNTIME_DIR") {
@@ -447,10 +459,17 @@ mod linux {
                 let Some(read) = self.queue.prepare_read() else {
                     continue;
                 };
+                let next_frame = self.next_frame;
                 tokio::select! {
+                    _ = async { tokio::time::sleep_until(next_frame.unwrap().into()).await }, if next_frame.is_some() => {
+                        drop(read);
+                        self.redraw()?;
+                    }
                     ready = socket.readable() => {
                         let mut ready = ready?;
                         match read.read() {
+                            // libwayland can report success on EAGAIN or consume only internal events.
+                            Ok(0) if rustix::io::ioctl_fionread(socket.get_ref())? == 0 => ready.clear_ready(),
                             Ok(_) => {}
                             Err(WaylandError::Io(e)) if e.kind()==ErrorKind::WouldBlock => ready.clear_ready(),
                             Err(e) => return Err(e.into()),

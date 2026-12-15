@@ -792,14 +792,14 @@ mod linux {
             (x - 5).max(0),
             y.max(0),
             (x + size * (expected.len() as i32 + 1)).min(mask.width() as i32),
-            (y + (1.2 * size as f64).round() as i32).min(mask.height() as i32),
+            (y + 2 * size).min(mask.height() as i32),
         );
         check_text_pixels(&region, expected)
     }
 
     fn read_line(frame: &RgbImage) -> Result<String> {
-        // The Mousepad document begins just below its menu bar.
-        let cropped = crop_rgb(frame, 5, 57, 178, 76);
+        // Exclude the blinking caret at either end of the fixture's first line.
+        let cropped = crop_rgb(frame, 6, 57, 176, 76);
         let line = GrayImage::from_fn(cropped.width(), cropped.height(), |x, y| {
             let b = cropped.get_pixel(x, y).0[2];
             Luma([if b < 128 { 0 } else { 255 }])
@@ -890,7 +890,7 @@ mod linux {
             "tool": "text1",
             "color": "cyan",
             "size": 28,
-            "points": ["160,250"],
+            "points": ["160,210"],
             "text": "Hello World",
         });
 
@@ -1039,7 +1039,9 @@ mod linux {
             let before = desktop.capture()?;
             replay.perform(box_cmd.clone()).await?;
             replay.perform(label_cmd.clone()).await?;
-            sleep(Duration::from_millis(150)).await;
+            // OCR needs the complete label after the typing dot exits.
+            const SETTLED_LABEL: Duration = Duration::from_millis(500);
+            sleep(SETTLED_LABEL).await;
             let frame = desktop.capture()?;
             frame.save(output.join("ink.png"))?;
             let mask = cyan(&frame);
@@ -1049,7 +1051,7 @@ mod linux {
             sleep(Duration::from_millis(150)).await;
             let diff = difference_rgb(&desktop.capture()?, &before);
             ensure!(
-                bbox_rgb(&crop_rgb(&diff, 130, 240, 500, 460)).is_none(),
+                bbox_rgb(&crop_rgb(&diff, 130, 200, 500, 460)).is_none(),
                 "Clear left marks"
             );
             replay.close().await?;
