@@ -58,6 +58,10 @@
               ./Cargo.toml
               ./Cargo.lock
               ./contrib
+              ./packaging/freefall.desktop
+              ./packaging/freefall.png
+              ./packaging/freefall.svg
+              ./packaging/io.github.colonelpanic8.freefall.appdata.xml
               ./src
               ./examples
               ./tests/input.rs
@@ -73,6 +77,13 @@
           ];
           buildInputs = buildDeps ++ uiLibs;
           FONTCONFIG_FILE = pkgs.makeFontsConf {fontDirectories = [pkgs.dejavu_fonts];};
+          postInstall = ''
+            install -Dm644 packaging/freefall.desktop "$out/share/applications/freefall.desktop"
+            install -Dm644 packaging/freefall.svg "$out/share/icons/hicolor/scalable/apps/freefall.svg"
+            install -Dm644 packaging/freefall.png "$out/share/icons/hicolor/256x256/apps/freefall.png"
+            install -Dm644 packaging/io.github.colonelpanic8.freefall.appdata.xml \
+              "$out/share/metainfo/io.github.colonelpanic8.freefall.appdata.xml"
+          '';
           postFixup = ''
             wrapProgram "$out/bin/freefall" \
               --prefix PATH : "${pkgs.lib.makeBinPath runtimeTools}" \
