@@ -134,6 +134,10 @@
                   pkgs.fuzzel
                   pkgs.mousepad
                   pkgs.galculator
+                  pkgs.kdePackages.kolourpaint
+                  pkgs.ffmpeg
+                  pkgs.wl-clipboard
+                  pkgs.source-serif-pro
                   pkgs.sox
                   (pkgs.tesseract.override {enableLanguages = ["eng"];})
                 ];

@@ -11,10 +11,11 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageOps
+from recording import record_screen
 from voice import inject, stop, virtual_audio
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,14 +47,17 @@ def sway(command):
     return json.loads(run("swaymsg", "-r", "-t", command))
 
 
-def find_app(app):
+def windows():
     nodes = [sway("get_tree")]
     while nodes:
         node = nodes.pop()
-        if node.get("app_id") == APPS[app] and node.get("visible") and node.get("pid"):
-            return node["pid"]
+        if node.get("visible") and node.get("pid"):
+            yield node
         nodes.extend(node["nodes"] + node["floating_nodes"])
-    return None
+
+
+def find_app(app):
+    return next((w["pid"] for w in windows() if w.get("app_id") == APPS[app]), None)
 
 
 def wait_for(condition, message, timeout=4):
@@ -104,10 +108,12 @@ def cyan(image):
     return ImageChops.subtract(ImageChops.darker(green, blue), red).point(lambda value: 255 if value > 110 else 0)
 
 
-def ocr(image):
+def ocr(image, mode=7):
     buf = io.BytesIO()
     ImageOps.expand(image, 10, 255).resize(((image.width + 20) * 3, (image.height + 20) * 3)).save(buf, format="PNG")
-    text = subprocess.check_output(["tesseract", "stdin", "stdout", "--psm", "7"], input=buf.getvalue(), timeout=5)
+    text = subprocess.check_output(
+        ["tesseract", "stdin", "stdout", "--psm", str(mode)], input=buf.getvalue(), timeout=5
+    )
     return " ".join(text.decode().strip().split())
 
 
@@ -256,16 +262,25 @@ def trace_events(path):
     return [json.loads(line) for line in path.read_text().splitlines(keepends=True) if line.endswith("\n")]
 
 
+def ready_updates(events):
+    return [u for item in events if item["dir"] == "in" for u in item["event"].get("updates", []) if u["op"] == "ready"]
+
+
+def verified_commands(events):
+    require(any(e["dir"] == "end" for e in events), "Missing disconnect")
+    require(not any(e["event"].get("type") == "error" for e in events), "Protocol error")
+    ready = ready_updates(events)
+    ids = [u["command_id"] for u in ready]
+    results = [r for e in events if e["dir"] == "out" for r in e["event"].get("results", [])]
+    require(ids and len(set(ids)) == len(ids) and ids == [r["command_id"] for r in results], "Bad acknowledgments")
+    require(all(r["status"] == "succeeded" for r in results), "Command failed")
+    return [u["command"] for u in ready]
+
+
 def check_screen(output, events, app, label, edited):
     from freefall.ink import ink_point
 
-    commands = [
-        u["command"]
-        for item in events
-        if item["dir"] == "in"
-        for u in item["event"].get("updates", [])
-        if u["op"] == "ready"
-    ]
+    commands = [u["command"] for u in ready_updates(events)]
     strokes = [c for c in commands if c.get("tool", "").startswith("pen")]
     labels = [c for c in commands if c.get("tool") == "text1" and c.get("text", "").upper() == label]
     frame = capture()
@@ -287,6 +302,294 @@ def check_screen(output, events, app, label, edited):
     _, label_y = ink_point(labels[-1]["points"][0])
     require(label_y >= bottom, f"Label {label} was not below the box")
     check_label(mask, labels[-1], label)
+
+
+PICTURES = {
+    "house": "Draw a simple colorful house with a triangular red roof, a blue door, two windows and a yellow sun.",
+    "lake": (
+        "Draw a colorful landscape filling the canvas. Include turquoise water along the bottom, two green "
+        "mountains with white snowcaps, a yellow sun, and a little red sailboat with a white sail in the "
+        "foreground. Use bold filled colors. No text."
+    ),
+}
+
+
+def paint(output, args):
+    trace = output / "session.jsonl"
+    command = [args.binary] if args.binary else [sys.executable, "-m", "freefall"]
+    with (output / "session.log").open("wb") as log:
+        subprocess.run(
+            [
+                *command,
+                "--mode",
+                "linux",
+                "--transport",
+                "rust",
+                "--live-input",
+                "--no-overlay",
+                "--trace",
+                trace,
+                "--timeout",
+                str(args.timeout),
+                "--prompt",
+                f"Open KolourPaint. {PICTURES[args.paint]} Use the app's drawing tools and mouse drags. "
+                "Do not save or close the picture. When the drawing is complete, hang up.",
+            ],
+            stdout=log,
+            stderr=log,
+            check=True,
+            timeout=args.timeout + 10,
+        )
+    frame = capture()
+    frame.save(output / "painting.png")
+    (output / "windows.json").write_text(json.dumps(sway("get_tree")))
+    require(find_app("kolourpaint"), "KolourPaint not visible")
+    events = trace_events(trace)
+    commands = [cmd["type"] for cmd in verified_commands(events)]
+    print(f"KolourPaint received {len(commands)} commands including {commands.count('computer.drag')} drags")
+    require("computer.ink" not in commands and "computer.drag" in commands, "Expected drawing in the app")
+    r, g, b = frame.crop((72, 92, 470, 390)).split()
+    color = ImageChops.subtract(
+        ImageChops.lighter(r, ImageChops.lighter(g, b)), ImageChops.darker(r, ImageChops.darker(g, b))
+    )
+    require(sum(color.histogram()[75:]) > 500, "No colored drawing in the canvas")
+
+
+WEB_CASES = {
+    "reply": (
+        ["https://en.wikipedia.org/wiki/Saturn"],
+        "What planet is this page about? Tell me one quick fact about it.",
+    ),
+    "guide": (
+        ["https://en.wikipedia.org/wiki/Saturn"],
+        "Now put a bright cyan rectangle around the photo of the planet, and draw a big cyan label "
+        "saying Rings, in capital letters, below the box.",
+    ),
+    "browse": (
+        ["https://www.wikipedia.org/"],
+        "Use Chrome. On Wikipedia's home page search for Saturn and go to the article about the planet. "
+        "Find the link in that article to Titan, its largest moon. Ctrl-click that link to open it in a new "
+        "tab and switch to that tab. Click the main photo of Titan to enlarge it. "
+        "Leave the large moon photo visible and hang up. Stay on Wikipedia.",
+    ),
+    "haiku": (
+        ["https://en.wikipedia.org/wiki/Mount_Fuji", Path(__file__).with_name("verse.html").resolve().as_uri()],
+        "Use the two open browser windows. Select just the main article heading on Wikipedia on the left by "
+        "dragging across it. Copy it with Ctrl+C and paste with Ctrl+V into the title field on the right. "
+        "Do not type the title manually. Write your own vivid 5-7-5 English haiku about the subject in the "
+        "poem field, exactly three short lines. Then change the font to Serif, center the text and hang up. "
+        "Leave the finished page visible.",
+    ),
+    "todo": (
+        ["https://todomvc.com/examples/react/dist/"],
+        "In this TodoMVC demo, add three separate tasks in this order: Pack the tent, Find a trail, "
+        "Watch the sunrise. Check off the first two and click Active to show just the remaining task. "
+        "Then click All again to display the whole list and hang up.",
+    ),
+    "plot": (
+        ["https://www.desmos.com/calculator"],
+        "In the open Desmos graphing calculator use the expression list to plot a big smiley face with "
+        "a circular head, two circular eyes and an upward-curving smile. Use equations with domain "
+        "restrictions as needed. Fit it nicely in view. Do not save or log in. When finished, hang up.",
+    ),
+}
+
+
+@contextmanager
+def demo_windows(output, which):
+    chrome = shutil.which("google-chrome") or shutil.which("google-chrome-stable") or shutil.which("chromium")
+    require(chrome, "Chrome or Chromium is required")
+    processes = []
+    with (output / "windows.log").open("wb") as log:
+        try:
+            for index, url in enumerate(WEB_CASES[which][0]):
+                proc = subprocess.Popen(
+                    [
+                        chrome,
+                        "--ozone-platform=wayland",
+                        f"--user-data-dir={Path.home()}/browser{index}",
+                        "--no-first-run",
+                        "--no-default-browser-check",
+                        "--disable-background-networking",
+                        "--disable-extensions",
+                        "--password-store=basic",
+                        "--mute-audio",
+                        f"--app={url}" if which == "haiku" else url,
+                    ],
+                    env={k: v for k, v in os.environ.items() if k != "CODEX_HOME"},
+                    stdout=log,
+                    stderr=log,
+                )
+                processes.append(proc)
+                wait_for(lambda: any(w["pid"] == proc.pid for w in windows()), "No browser window", timeout=8)
+            time.sleep(3)
+            capture().save(output / "before.png")
+            yield
+        finally:
+            for proc in reversed(processes):
+                stop(proc)
+
+
+def spans(projection, minimum):
+    start = None
+    for i, active in enumerate([*projection, 0]):
+        if active and start is None:
+            start = i
+        elif not active and start is not None:
+            if i - start >= minimum:
+                yield start, i
+            start = None
+
+
+def read_overlay(frame, before, cleared):
+    # Ignore page text and browser animations. Read only regions that appeared and disappeared with the ink.
+    changed = ImageChops.darker(ImageChops.difference(frame, before), ImageChops.difference(frame, cleared))
+    diff = changed.convert("L").point(lambda n: 255 if n > 24 else 0)
+    lines = []
+    for top, bottom in spans(diff.getprojection()[1], 12):
+        row = diff.crop((0, top, frame.width, bottom))
+        for left, right in spans(row.getprojection()[0], 20):
+            bounds = row.crop((left, 0, right, row.height)).getbbox()
+            region = frame.crop((left + 3, top + bounds[1], right - 3, top + bounds[3])).convert("L")
+            if region.resize((1, 1)).getpixel((0, 0)) < 128:
+                region = ImageOps.invert(region)
+            lines.append(ocr(ImageOps.autocontrast(region, cutoff=3), mode=6).strip("| "))
+    return " ".join(lines)
+
+
+def check_guide(frame, cleared, commands):
+    from freefall.ink import ink_point
+
+    strokes = [cmd for cmd in commands if cmd.get("tool", "").startswith("pen")]
+    labels = [cmd for cmd in commands if cmd.get("tool") == "text1" and cmd["text"].upper() == "RINGS"]
+    require(strokes and labels, "Missing box or RINGS label")
+    mask = cyan(frame)
+    left, top, right, bottom = check_box(mask, strokes[-1]["points"])
+    require(ink_point(labels[-1]["points"][0])[1] >= bottom, "RINGS was not below the photo")
+    check_label(mask, labels[-1], "RINGS")
+    # The Saturn photo has a black background surrounding a lighter disk.
+    require(235 < right - left < 430 and 85 < bottom - top < 215, "Unexpected photo box size")
+    picture = cleared.crop((left + 5, top + 5, right - 5, bottom - 5)).convert("L")
+    dark = sum(picture.histogram()[:25]) / (picture.width * picture.height)
+    require(
+        0.25 < dark < 0.86 and picture.getpixel((picture.width // 2, picture.height // 2)) > 60, "Box missed Saturn"
+    )
+    require(not cyan(cleared).crop((left, top, right, bottom)).getbbox(), "Cyan box remained after clear")
+    print("Verified spoken follow-up marked the planet photo and cleared cleanly", flush=True)
+
+
+def spoken_reply(output, args):
+    trace = output / "session.jsonl"
+    path = output / "session.log"
+    command = [args.binary] if args.binary else [sys.executable, "-m", "freefall"]
+    command.extend(
+        [
+            "--mode",
+            "linux",
+            "--interactive",
+            "--transport",
+            "rust",
+            "--trace",
+            trace,
+            "--mic",
+            "--timeout",
+            str(args.timeout),
+        ]
+    )
+    with virtual_audio(output, record_mic=True), path.open("wb") as log:
+        proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=log, stderr=log)
+        deadline = time.monotonic() + args.timeout
+        try:
+            for turn in ["reply", "guide"] if args.web == "guide" else ["reply"]:
+                mic = inject(WEB_CASES[turn][1], monitors=2)
+                try:
+                    while proc.poll() is None and time.monotonic() < deadline:
+                        replies = [
+                            u["command"]["text"]
+                            for u in ready_updates(trace_events(trace))
+                            if u["command"].get("tool") == "text1"
+                        ]
+                        answer = " ".join(replies).lower()
+                        complete = (
+                            ("saturn" in answer and len(answer.split()) >= 4) if turn == "reply" else "rings" in answer
+                        )
+                        if mic.poll() == 0 and complete:
+                            time.sleep(1.6 if turn == "reply" else 3.2)
+                            capture().save(output / ("after.png" if turn == "reply" else "guide.png"))
+                            break
+                        time.sleep(0.1)
+                    else:
+                        raise RuntimeError(f"No visible {turn} response. Check {path}")
+                finally:
+                    stop(mic)
+            proc.stdin.write(b"/clear\n")
+            proc.stdin.flush()
+            time.sleep(0.35)
+            capture().save(output / "cleared.png")
+            proc.stdin.write(b"/quit\n")
+            proc.stdin.close()
+            require(proc.wait(timeout=5) == 0, "Speech test exited early")
+        finally:
+            stop(proc)
+    events = trace_events(trace)
+    require(
+        not any(e["event"].get("prompt") or e["event"].get("type") == "input.text.append" for e in events),
+        "Spoken test sent text",
+    )
+    commands = verified_commands(events)
+    require(not any(c["type"] == "computer.text" for c in commands), "Response typed into a window")
+    stats = next(e["event"] for e in events if e["dir"] == "stats" and e["event"]["final"])
+    require(stats["tx_peak"] > 1000 and stats["audio_tx"] > 100, "No voice input")
+    cleared = Image.open(output / "cleared.png")
+    answer = read_overlay(Image.open(output / "after.png"), Image.open(output / "before.png"), cleared)
+    require("saturn" in answer.lower() and len(answer.split()) >= 4, f"Could not read the overlay: {answer!r}")
+    print(f"Verified on-screen reply to speech: {answer!r}", flush=True)
+    if args.web == "guide":
+        check_guide(Image.open(output / "guide.png"), cleared, commands)
+    print(f"Microphone sent {stats['audio_tx']} packets, received {stats['audio_rx']} audio packets")
+
+
+def browser_case(output, args):
+    trace = output / "session.jsonl"
+    command = [args.binary] if args.binary else [sys.executable, "-m", "freefall"]
+    with (output / "session.log").open("wb") as log:
+        subprocess.run(
+            [
+                *command,
+                "--mode",
+                "linux",
+                "--transport",
+                "rust",
+                "--live-input",
+                "--no-overlay",
+                "--trace",
+                trace,
+                "--timeout",
+                str(args.timeout),
+                "--prompt",
+                WEB_CASES[args.web][1],
+            ],
+            stdout=log,
+            stderr=log,
+            check=True,
+            timeout=args.timeout + 10,
+        )
+    capture().save(output / "after.png")
+    events = trace_events(trace)
+    commands = verified_commands(events)
+    require(commands and commands[-1]["type"] == "computer.hangup", "No model hangup")
+    if args.web == "haiku":
+        copied = run("wl-paste", "--no-newline").decode().strip()
+        require(copied == "Mount Fuji", f"Unexpected clipboard {copied!r}")
+        require(not any(c.get("text", "").strip() == copied for c in commands), "Retyped the title")
+        shortcuts = [
+            key.get("character")
+            for hold, key in zip(commands, commands[1:])
+            if hold.get("key") == "ctrl" and hold["type"] == "computer.hold" and key["type"] == "computer.press"
+        ]
+        require("c" in shortcuts and "v" in shortcuts[shortcuts.index("c") + 1 :], "Expected Ctrl+C then Ctrl+V")
+        print("Verified the article title on the private Wayland clipboard")
+    print(f"Browser demo completed with {len(commands)} commands", flush=True)
 
 
 def live(output, args, app):
@@ -395,15 +698,8 @@ def live(output, args, app):
         submissions = [e["event"]["event_id"] for e in events if e["event"].get("type") == "input.text.append"]
         accepted = [e["event"]["client_event_id"] for e in events if e["event"].get("type") == "input.accepted"]
         require(submissions == accepted and len(submissions) == len(steps), f"Missing text acknowledgment ({error})")
-    require(any(e["dir"] == "end" for e in events), "Missing disconnect")
     require(not cyan(capture().crop((4, 40, 1276, 714))).getbbox(), "Ink remained after disconnect")
-    require(not any(e["event"].get("type") == "error" for e in events), "Protocol error")
-    ready = [
-        u["command_id"] for e in events if e["dir"] == "in" for u in e["event"].get("updates", []) if u["op"] == "ready"
-    ]
-    results = [r for e in events if e["dir"] == "out" for r in e["event"].get("results", [])]
-    require(ready and ready == [r["command_id"] for r in results], "Missing or duplicate acknowledgments")
-    require(all(r["status"] == "succeeded" for r in results), "Command failed")
+    ready = verified_commands(events)
     require(verified, f"Failed {app} screen check: {error}")
     print(f"{app}: {len(ready)} commands acknowledged, disconnected", flush=True)
 
@@ -487,6 +783,13 @@ def main():
         "--conversation", action="store_true", help="Send three typed tasks across two apps in one session"
     )
     parser.add_argument("--voice", action="store_true", help="Use a virtual mic and record the private readback sink")
+    parser.add_argument(
+        "--record", action="store_true", help="Save screen.mp4 and timestamped frames of the private desktop"
+    )
+    parser.add_argument("--web", choices=WEB_CASES, help="Use disposable browser windows on the private display")
+    parser.add_argument(
+        "--paint", nargs="?", const="house", choices=PICTURES, help="Draw inside KolourPaint with annotations disabled"
+    )
     parser.add_argument("--transport", default="rust", choices=["chrome", "rust"])
     parser.add_argument("--case", choices=APPS)
     parser.add_argument("--repeat", type=int, default=1)
@@ -496,7 +799,16 @@ def main():
     parser.add_argument("--child", nargs=2, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.timeout is None:
-        args.timeout = 30 if args.conversation or args.voice else 20
+        args.timeout = 50 if args.paint or args.web else 30 if args.conversation or args.voice else 20
+    if args.web:
+        if not args.live or args.transport != "rust" or args.conversation or args.voice or args.case or args.paint:
+            parser.error("--web requires a standalone --live Rust session")
+        args.case = args.web
+    if args.paint:
+        if not args.live or args.transport != "rust" or args.conversation or args.voice or args.case:
+            parser.error("--paint requires a standalone --live Rust session")
+        APPS["kolourpaint"] = "org.kde.kolourpaint"
+        args.case = "kolourpaint"
     if args.conversation:
         if not args.live or args.transport != "rust" or args.voice or args.case:
             parser.error("--conversation requires --live with Rust and without --voice or --case")
@@ -510,8 +822,18 @@ def main():
     if args.child:
         output, app = args.child
         sys.path.insert(0, str(ROOT / "src"))
-        with desktop(Path(output)):
-            if args.voice:
+        with (
+            desktop(Path(output)),
+            demo_windows(Path(output), args.web) if args.web else nullcontext(),
+            record_screen(Path(output)) if args.record else nullcontext(),
+        ):
+            if args.web in ("reply", "guide"):
+                spoken_reply(Path(output), args)
+            elif args.web:
+                browser_case(Path(output), args)
+            elif args.paint:
+                paint(Path(output), args)
+            elif args.voice:
                 with virtual_audio(Path(output)):
                     live(Path(output), args, app)
             elif args.live:

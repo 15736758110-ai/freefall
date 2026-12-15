@@ -2,12 +2,13 @@
 
 import array
 import io
+import json
 import os
 import subprocess
 import tempfile
 import time
 import wave
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -16,8 +17,8 @@ def pulse(*args):
     return subprocess.check_output(["pactl", *args], stderr=subprocess.DEVNULL, timeout=3).decode()
 
 
-def wait_for(predicate):
-    deadline = time.monotonic() + 5
+def wait_for(predicate, timeout=5):
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         try:
             if predicate():
@@ -28,8 +29,8 @@ def wait_for(predicate):
     raise RuntimeError("Virtual audio device did not become ready")
 
 
-def inject(instruction):
-    wait_for(lambda: len(pulse("list", "short", "source-outputs").splitlines()) >= 2)
+def inject(instruction, *, monitors=1):
+    wait_for(lambda: len(pulse("list", "short", "source-outputs").splitlines()) > monitors, timeout=12)
     wav = subprocess.check_output(
         ["espeak-ng", "-v", "en-us", "-s", "155", "--stdout", "--stdin"], input=instruction.encode(), timeout=5
     )
@@ -64,7 +65,7 @@ def stop(proc):
 
 
 @contextmanager
-def virtual_audio(output):
+def virtual_audio(output, *, record_mic=False):
     with tempfile.TemporaryDirectory(prefix="sound-") as root:
         socket = Path(root) / "pulse"
         env = dict(
@@ -95,34 +96,46 @@ def virtual_audio(output):
                 sources = {line.split()[1] for line in pulse("list", "short", "sources").splitlines()}
                 if sources != {"instruction.monitor", "readback.monitor"}:
                     raise RuntimeError("Refusing to record outside the isolated audio server")
-                with tempfile.TemporaryFile() as raw:
-                    recorder = subprocess.Popen(
-                        [
-                            "pacat",
-                            "--record",
-                            "--device=readback.monitor",
-                            "--rate=48000",
-                            "--channels=1",
-                            "--format=s16le",
-                            "--raw",
-                            "--latency-msec=50",
-                        ],
-                        stdout=raw,
-                    )
-                    try:
-                        wait_for(lambda: pulse("list", "short", "source-outputs"))
-                        yield
-                    finally:
+                devices = ["readback", "instruction"] if record_mic else ["readback"]
+                clips = {}
+                with ExitStack() as stack:
+                    for device in devices:
+                        raw = stack.enter_context(tempfile.TemporaryFile())
+                        recorder = subprocess.Popen(
+                            [
+                                "pacat",
+                                "--record",
+                                f"--device={device}.monitor",
+                                "--rate=48000",
+                                "--channels=1",
+                                "--format=s16le",
+                                "--raw",
+                                "--latency-msec=50",
+                            ],
+                            stdout=raw,
+                        )
+                        stack.callback(stop, recorder)
+                        clips[device] = (recorder, raw)
+                    wait_for(lambda: len(pulse("list", "short", "source-outputs").splitlines()) == len(devices))
+                    yield
+                    timing = {}
+                    for device, (recorder, raw) in clips.items():
+                        end = time.time()
                         stop(recorder)
-                    raw.seek(0)
-                    samples = array.array("h", raw.read())
-                    with wave.open(str(output / "readback.wav"), "wb") as wav:
-                        wav.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
-                        wav.writeframes(samples.tobytes())
-                    audible = sum(abs(s) > 300 for s in samples)
-                    if audible < 1000:
-                        raise RuntimeError(f"Missing audio ({audible} active samples)")
-                    print(f"Isolated speaker output verified ({audible} active samples)", flush=True)
+                        raw.seek(0)
+                        samples = array.array("h", raw.read())
+                        timing[device] = end - len(samples) / 48000
+                        with wave.open(str(output / f"{device}.wav"), "wb") as wav:
+                            wav.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
+                            wav.writeframes(samples.tobytes())
+                        audible = sum(abs(s) > 300 for s in samples)
+                        if record_mic and device == "readback":
+                            if audible:
+                                raise RuntimeError("Unexpected playback in overlay-only test")
+                        elif audible < 1000:
+                            raise RuntimeError(f"Missing {device} audio ({audible} active samples)")
+                        print(f"Isolated {device} verified ({audible} active samples)", flush=True)
+                    (output / "audio-start.json").write_text(json.dumps(timing))
             finally:
                 stop(server)
 
