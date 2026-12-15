@@ -165,6 +165,11 @@ impl Backend {
             }
         };
         screen.ink = renderer.is_some();
+        // Windows font discovery can exceed the deadline for the first frame.
+        #[cfg(windows)]
+        if screen.ink && !opts.print_context {
+            tokio::task::spawn_blocking(crate::ink::prepare_fonts).await?;
+        }
         Ok(Self {
             screen,
             capture,
