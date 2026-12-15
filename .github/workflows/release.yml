@@ -1,0 +1,112 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag (e.g. v0.1.0). Leave empty to build and upload a dry-run artifact."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & release (linux-x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            PUBLISH="true"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            TAG="${INPUT_TAG}"
+            PUBLISH="true"
+          else
+            VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+            TAG="v${VERSION}-${GITHUB_SHA::7}"
+            PUBLISH="false"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "publish=${PUBLISH}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            nasm \
+            patch \
+            pkg-config \
+            libopus-dev \
+            libcairo2-dev \
+            libpango1.0-dev \
+            libwayland-dev \
+            libxkbcommon-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Prepare patched webrtc-sctp dependency
+        run: ./scripts/prepare-deps.sh
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release --locked --bins --target x86_64-unknown-linux-gnu
+
+      - name: Smoke test freefall binary
+        run: ./target/x86_64-unknown-linux-gnu/release/freefall --help >/dev/null
+
+      - name: Package release archive and checksums
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          ARCHIVE_NAME="freefall-${TAG}-linux-x86_64"
+          STAGE_DIR="dist/${ARCHIVE_NAME}"
+          mkdir -p "${STAGE_DIR}"
+          for bin in freefall freefall-rtc freefall-wayland; do
+            install -m 0755 "target/x86_64-unknown-linux-gnu/release/${bin}" "${STAGE_DIR}/${bin}"
+          done
+          install -m 0644 README.md LICENSE "${STAGE_DIR}/"
+          tar -C dist -czf "dist/${ARCHIVE_NAME}.tar.gz" "${ARCHIVE_NAME}"
+          (
+            cd dist
+            sha256sum "${ARCHIVE_NAME}.tar.gz" > SHA256SUMS
+          )
+          rm -rf "${STAGE_DIR}"
+          ls -la dist
+          cat dist/SHA256SUMS
+
+      - name: Upload workflow artifact (dry-run)
+        if: steps.meta.outputs.publish != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: freefall-${{ steps.meta.outputs.tag }}-linux-x86_64
+          path: |
+            dist/freefall-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz
+            dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.publish == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/freefall-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz
+            dist/SHA256SUMS

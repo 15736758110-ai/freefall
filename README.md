@@ -1,6 +1,11 @@
 # freefall
 
-freefall is a Rust client that connects a Linux desktop to Skydive over WebRTC. Ask a question by voice and it can write an answer, draw a box around a control, or erase a mark. The overlay is transparent to clicks and does not take keyboard focus. You can separately give the session permission to type, click, drag and launch apps.
+[![CI](https://github.com/colonelpanic8/freefall/actions/workflows/ci.yml/badge.svg)](https://github.com/colonelpanic8/freefall/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/rust-edition%202024-orange.svg)](Cargo.toml)
+[![Linux Wayland](https://img.shields.io/badge/platform-Linux%20Wayland-informational.svg)](#enable-computer-control)
+
+freefall is a native Rust client that connects a Linux desktop directly to **OpenAI Skydive's actual WebRTC wire protocol (`/realtime/sd`)**, rather than wrapping a public screenshot API. It streams H.264 video and Opus audio over WebRTC, receives commands on the pre-negotiated SCTP data channel, and renders annotations on a click-through Wayland layer-shell overlay that does not take keyboard focus. Ask a question by voice and it can write an answer, draw a box around a control, or erase a mark. You can separately give the session permission to type, click, drag and launch apps.
 
 This is an unofficial client for an undocumented service. You need a signed-in Codex account with Skydive access. A live session sends screen video to the service and consumes account usage, including when keyboard and mouse input are disabled.
 
@@ -8,7 +13,7 @@ This is an unofficial client for an undocumented service. You need a signed-in C
 
 ## Ask by voice and get an overlay
 
-Run from the checkout on a Wayland desktop with Nix flakes enabled. freefall uses the default PulseAudio or PipeWire-Pulse microphone. Close sensitive windows before connecting.
+Run from the checkout on a Wayland desktop with Nix flakes enabled, or use `target/release/freefall` after following [Build without Nix](#build-without-nix). freefall uses the default PulseAudio or PipeWire-Pulse microphone. Close sensitive windows before connecting.
 
 ```sh
 nix run . -- --mode linux --mic --interactive --timeout 300
@@ -17,6 +22,37 @@ nix run . -- --mode linux --mic --interactive --timeout 300
 Wait for `[READY]`, switch to the app you want to talk about, and ask “What am I looking at?” or “Show me where to click.” The terminal also accepts typed requests. Use `/clear` to erase ink and `/quit`, EOF or Ctrl+C to disconnect. The example stops after five minutes. The default terminal limit is 35 seconds.
 
 Live tests used a synthetic voice routed into a private microphone. The service answered with text ink and drawing commands. We observed no incoming speech packets. Local eSpeak NG readback is available with `--speak-labels` and off by default.
+
+## Build without Nix
+
+freefall builds with a standard stable Rust toolchain (1.85+ for Rust edition 2024), `curl`, `tar`, `patch`, and the native headers for OpenH264, Opus, Cairo, Pango and Wayland.
+
+Install system build packages for your distribution:
+
+- **Ubuntu / Debian**:
+  ```sh
+  sudo apt-get update && sudo apt-get install -y \
+    build-essential nasm pkg-config libopus-dev libcairo2-dev libpango1.0-dev libwayland-dev libxkbcommon-dev
+  ```
+- **Arch Linux**:
+  ```sh
+  sudo pacman -S --needed base-devel nasm pkgconf opus cairo pango wayland libxkbcommon
+  ```
+- **Fedora**:
+  ```sh
+  sudo dnf install -y \
+    gcc gcc-c++ nasm pkgconf-pkg-config opus-devel cairo-devel pango-devel wayland-devel libxkbcommon-devel
+  ```
+
+Prepare the patched `webrtc-sctp` crate in `.deps/webrtc-sctp` (applying [`reserve-stream-zero.patch`](reserve-stream-zero.patch)) and compile all three Rust binaries:
+
+```sh
+./scripts/prepare-deps.sh && cargo build --release --locked --bins
+```
+
+This produces `target/release/freefall`, `target/release/freefall-rtc`, and `target/release/freefall-wayland`. Keep the two worker binaries next to `freefall` when moving or installing them, then run `target/release/freefall` with any of the flags shown below (for example `target/release/freefall --mode linux --mic --interactive --timeout 300`).
+
+For Linux Wayland sessions, install the runtime tools you need on `PATH`: `grim` for screen capture, `pacat` (from `pulseaudio-utils` / `pipewire-pulse`) for `--mic` and audio playback, `wtype` / `ydotool` (with `ydotoold`) / `fuzzel` for `--live-input` on Hyprland, and `espeak-ng` for optional `--speak-labels`.
 
 ## Use the controls in Chrome
 
@@ -58,9 +94,9 @@ Add `--trace /path/to/private/session.jsonl` for timestamped events, command res
 
 ## Develop and verify
 
-The Nix package ships three Rust executables. `freefall` owns the session, commands and overlay. It embeds the optional Chrome control page. `freefall-rtc` handles native media and `freefall-wayland` handles Sway input. Keep the workers next to the client when using a local build. Python is only used by the external test drivers.
+The package ships three Rust executables. `freefall` owns the session, commands and overlay. It embeds the optional Chrome control page. `freefall-rtc` handles native media and `freefall-wayland` handles Sway input. Keep the workers next to the client when using a local build. Python is only used by the external test drivers.
 
-Enter the development shell from the checkout root before using Cargo. It prepares the pinned SCTP dependency in `.deps`. To build the three executables in `target/release` and also verify the packaged build, run
+Enter the Nix development shell from the checkout root before using Cargo, or run `./scripts/prepare-deps.sh` (also available as `just prepare-deps`) to prepare the pinned SCTP dependency in `.deps/webrtc-sctp` with [`reserve-stream-zero.patch`](reserve-stream-zero.patch). To build the three executables in `target/release` and also verify the packaged Nix build, run
 
 ```sh
 direnv allow

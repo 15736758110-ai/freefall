@@ -43,7 +43,7 @@ The platform selects the command vocabulary. The context describes the actual di
 
 A remote audio track and `sendrecv` SDP do not establish that speech was sent. The live voice tests received ink responses with zero incoming audio packets. A local loopback test independently verifies decoding and playback. `--speak-labels` is optional local synthesis.
 
-With webrtc-rs 0.17.4 the service can deliver `session.created` before the worker has opened its pre-negotiated channel. The SCTP receive loop then creates the stream as an inbound channel and local open fails with a duplicate stream error. The flake applies [a small client-specific patch](../reserve-stream-zero.patch) that reserves stream zero before the reader starts and hands it to the first local open. This depends on freefall always negotiating that stream out of band. The regression test sends a message and waits for its SCTP acknowledgment before opening the local data channel.
+With webrtc-rs 0.17.4 the service can deliver `session.created` before the worker has opened its pre-negotiated channel. The SCTP receive loop then creates the stream as an inbound channel and local open fails with a duplicate stream error. Both [`scripts/prepare-deps.sh`](../scripts/prepare-deps.sh) and the Nix flake prepare `.deps/webrtc-sctp` with [a small client-specific patch](../reserve-stream-zero.patch) that reserves stream zero before the reader starts and hands it to the first local open. This depends on freefall always negotiating that stream out of band. The regression test sends a message and waits for its SCTP acknowledgment before opening the local data channel.
 
 ## Input and visual replies
 
