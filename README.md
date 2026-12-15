@@ -46,6 +46,26 @@ Wait for `[READY]`, switch to the app you want to talk about, and ask “What am
 
 Live tests used a synthetic voice routed into a private microphone. The service answered with text ink and drawing commands. We observed no incoming speech packets. Local eSpeak NG readback is available with `--speak-labels` and off by default.
 
+## Install prebuilt Linux packages
+
+Tagged GitHub Releases publish Linux `x86_64` packages built by [the release workflow](.github/workflows/release.yml):
+
+- **Ubuntu / Debian (`.deb`)**:
+  ```sh
+  sudo apt install ./freefall_*_amd64.deb
+  ```
+- **Fedora / RHEL / openSUSE (`.rpm`)**:
+  ```sh
+  sudo dnf install ./freefall-*.x86_64.rpm
+  ```
+- **Single-file AppImage (any Linux distro)**:
+  ```sh
+  chmod +x freefall-*-linux-x86_64.AppImage
+  ./freefall-*-linux-x86_64.AppImage --mode linux --bar
+  ```
+- **Arch Linux (AUR `freefall-bin`)**: each release attaches a ready-to-publish `PKGBUILD` and `.SRCINFO` (templated from [`packaging/aur/PKGBUILD`](packaging/aur/PKGBUILD)) targeting the release tarball.
+- **Nix Flake**: `nix run github:colonelpanic8/freefall -- --mode linux --bar`.
+
 ## Build without Nix
 
 freefall builds with a standard stable Rust toolchain (1.85+ for Rust edition 2024), `curl`, `tar`, `patch`, and the native headers for OpenH264, Opus and Linux Wayland/X11. Ink and sandbox rendering are pure Rust (`tiny-skia` + `cosmic-text`) and do not require Cairo or Pango.

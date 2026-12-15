@@ -17,7 +17,7 @@ permissions:
 jobs:
   release:
     name: Build & release (linux-x86_64)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -38,7 +38,9 @@ jobs:
             TAG="v${VERSION}-${GITHUB_SHA::7}"
             PUBLISH="false"
           fi
+          PKG_VERSION="${TAG#v}"
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${PKG_VERSION}" >> "${GITHUB_OUTPUT}"
           echo "publish=${PUBLISH}" >> "${GITHUB_OUTPUT}"
 
       - name: Install system dependencies
@@ -62,12 +64,20 @@ jobs:
             libx11-dev \
             libxcursor-dev \
             libxi-dev \
-            libxrandr-dev
+            libxrandr-dev \
+            rpm
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-gnu
+
+      - name: Install nFPM
+        run: |
+          NFPM_VERSION="2.49.2"
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
+            | sudo tar -C /usr/local/bin -xz nfpm
+          nfpm --version
 
       - name: Prepare patched webrtc-sctp dependency
         run: ./scripts/prepare-deps.sh
@@ -81,24 +91,48 @@ jobs:
       - name: Smoke test freefall binary
         run: ./target/x86_64-unknown-linux-gnu/release/freefall --help >/dev/null
 
-      - name: Package release archive and checksums
+      - name: Package tarball, .deb, .rpm, AppImage, AUR files, and checksums
         env:
           TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          BIN_DIR: target/x86_64-unknown-linux-gnu/release
         run: |
           ARCHIVE_NAME="freefall-${TAG}-linux-x86_64"
           STAGE_DIR="dist/${ARCHIVE_NAME}"
-          mkdir -p "${STAGE_DIR}"
+          mkdir -p "${STAGE_DIR}" dist/bin dist/aur
+
           for bin in freefall freefall-rtc freefall-wayland; do
-            install -m 0755 "target/x86_64-unknown-linux-gnu/release/${bin}" "${STAGE_DIR}/${bin}"
+            install -m 0755 "${BIN_DIR}/${bin}" "${STAGE_DIR}/${bin}"
+            install -m 0755 "${BIN_DIR}/${bin}" "dist/bin/${bin}"
           done
-          install -m 0644 README.md LICENSE "${STAGE_DIR}/"
+          install -m 0644 packaging/freefall.desktop packaging/freefall.svg README.md LICENSE "${STAGE_DIR}/"
           tar -C dist -czf "dist/${ARCHIVE_NAME}.tar.gz" "${ARCHIVE_NAME}"
+          rm -rf "${STAGE_DIR}"
+
+          # Build .deb and .rpm packages with nFPM
+          nfpm package --config packaging/nfpm.yaml --packager deb --target "dist/freefall_${VERSION}_amd64.deb"
+          nfpm package --config packaging/nfpm.yaml --packager rpm --target "dist/freefall-${VERSION}-1.x86_64.rpm"
+          rm -rf dist/bin
+          dpkg-deb --info "dist/freefall_${VERSION}_amd64.deb"
+          rpm -qip "dist/freefall-${VERSION}-1.x86_64.rpm"
+
+          # Build single-file AppImage (no FUSE required via --appimage-extract-and-run)
+          ./packaging/build-appimage.sh "${BIN_DIR}" "dist/${ARCHIVE_NAME}.AppImage"
+          "dist/${ARCHIVE_NAME}.AppImage" --appimage-extract-and-run --help >/dev/null
+
+          # Render ready-to-push AUR PKGBUILD and .SRCINFO pinned to this release tarball
+          TARBALL_SHA="$(sha256sum "dist/${ARCHIVE_NAME}.tar.gz" | awk '{print $1}')"
+          ./packaging/aur/render-pkgbuild.sh "${TAG}" "${TARBALL_SHA}" dist/aur
+
           (
             cd dist
-            sha256sum "${ARCHIVE_NAME}.tar.gz" > SHA256SUMS
+            sha256sum \
+              "${ARCHIVE_NAME}.tar.gz" \
+              "freefall_${VERSION}_amd64.deb" \
+              "freefall-${VERSION}-1.x86_64.rpm" \
+              "${ARCHIVE_NAME}.AppImage" > SHA256SUMS
           )
-          rm -rf "${STAGE_DIR}"
-          ls -la dist
+          ls -la dist dist/aur
           cat dist/SHA256SUMS
 
       - name: Upload workflow artifact (dry-run)
@@ -108,6 +142,11 @@ jobs:
           name: freefall-${{ steps.meta.outputs.tag }}-linux-x86_64
           path: |
             dist/freefall-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz
+            dist/freefall_${{ steps.meta.outputs.version }}_amd64.deb
+            dist/freefall-${{ steps.meta.outputs.version }}-1.x86_64.rpm
+            dist/freefall-${{ steps.meta.outputs.tag }}-linux-x86_64.AppImage
+            dist/aur/PKGBUILD
+            dist/aur/.SRCINFO
             dist/SHA256SUMS
 
       - name: Publish GitHub Release
@@ -118,4 +157,9 @@ jobs:
           generate_release_notes: true
           files: |
             dist/freefall-${{ steps.meta.outputs.tag }}-linux-x86_64.tar.gz
+            dist/freefall_${{ steps.meta.outputs.version }}_amd64.deb
+            dist/freefall-${{ steps.meta.outputs.version }}-1.x86_64.rpm
+            dist/freefall-${{ steps.meta.outputs.tag }}-linux-x86_64.AppImage
+            dist/aur/PKGBUILD
+            dist/aur/.SRCINFO
             dist/SHA256SUMS

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Freefall
+Comment=Native Linux WebRTC client and click-through ink overlay for Skydive
+Exec=freefall --mode linux --bar
+Icon=freefall
+Terminal=false
+Categories=Utility;
+Keywords=skydive;webrtc;overlay;screen;assistant;
+StartupWMClass=freefall-bar
