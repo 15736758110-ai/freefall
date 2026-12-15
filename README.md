@@ -63,6 +63,8 @@ nix run . -- --mode linux --bar
 freefall.exe --mode windows --bar
 ```
 
+- Opens as a compact prompt with **Connect**; the prompt widens while focused or holding text, and the chevron expands the toggles, overlay tests, status and log.
+- The window is transparent around a rounded panel. On Hyprland, add a rule such as `float`, `decorate = false`, `no_shadow`, `no_blur` for class `freefall-bar` so the compositor does not frame it.
 - **Test overlay** works offline before connecting.
 - **Connect** starts a live session; the button turns into **Cancel** while connecting and **Stop** once connected.
 - **Wake** toggles offline hands-free voice triggering on or off (off by default): say **“hey freefall”** to start a voice session and **“stop freefall”** to immediately stop it locally, release held input, and clear the overlay.
