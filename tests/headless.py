@@ -225,6 +225,9 @@ async def offline(output):
                 print("Verified drag selection, replacement, Ctrl+Home and both scroll directions", flush=True)
             else:
                 await asyncio.sleep(0.2)
+                await perform({**BOX, "points": ["120,550", "140,550"], "size": 36})
+                await asyncio.sleep(0.15)
+                require(cyan(capture()).getpixel((130, 550)), "Missing ink over calculator button 1")
                 await perform({"type": "computer.move", "x": {"absolute": 130}, "y": {"absolute": 550}})
                 await perform({"type": "computer.click", "button": "left"})
                 for ch in "7*6":
@@ -235,7 +238,8 @@ async def offline(output):
                 image.save(output / "calculator.png")
                 result = read_result(image)
                 require(result == "102", f"Expected 17 × 6 = 102, saw {result!r}")
-                print("Verified click and keyboard calculation 17 × 6 = 102", flush=True)
+                await perform({"type": "annotations.clear"})
+                print("Verified click through visible ink and keyboard calculation 17 × 6 = 102", flush=True)
 
         await asyncio.sleep(0.2)
         before = capture()
