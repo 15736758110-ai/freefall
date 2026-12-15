@@ -150,12 +150,14 @@ pub struct Linux {
     monitor: Monitor,
     cursor: Cursor,
     devices: Option<Worker>,
+    hyprland_fallback: bool,
     portal: Option<PortalInput>,
     enigo: Option<Arc<Mutex<Enigo>>>,
     launcher: Option<Child>,
     dms: bool,
     legacy_dispatch: bool,
     buttons: BTreeSet<String>,
+    held_keys: BTreeSet<u32>,
     pub modifiers: Vec<String>,
     pending_keys: Vec<u32>,
     pending_enigo_keys: Vec<EnigoKey>,
@@ -172,12 +174,14 @@ impl Linux {
             cursor: Cursor::center(monitor.screen),
             monitor,
             devices: None,
+            hyprland_fallback: false,
             portal,
             enigo: None,
             launcher: None,
             dms: false,
             legacy_dispatch: false,
             buttons: BTreeSet::new(),
+            held_keys: BTreeSet::new(),
             modifiers: vec![],
             pending_keys: vec![],
             pending_enigo_keys: vec![],
@@ -268,6 +272,25 @@ impl Linux {
         Ok(self.devices.as_mut().unwrap())
     }
 
+    // Negotiate before sending input. Once a button might be down, switching
+    // devices or replaying an unacknowledged event can leave it stuck.
+    async fn use_virtual_input(&mut self) -> bool {
+        if !self.hyprland() {
+            return self.sway();
+        }
+        if self.hyprland_fallback {
+            return false;
+        }
+        if let Err(err) = self.devices().await {
+            eprintln!(
+                "[INPUT] Hyprland virtual devices unavailable: {err:#}. Falling back to ydotool."
+            );
+            self.hyprland_fallback = true;
+            return false;
+        }
+        true
+    }
+
     async fn dispatch(&mut self, expression: &str, legacy: &[&str]) -> Result<()> {
         if !self.legacy_dispatch && run("hyprctl", &["dispatch", expression]).await.is_ok() {
             return Ok(());
@@ -292,7 +315,12 @@ impl Linux {
         if let Some(socket) = ydotool_socket() {
             cmd.env("YDOTOOL_SOCKET", socket);
         }
-        output(cmd.args(args), Duration::from_secs(3)).await?;
+        let result = output(cmd.args(args), Duration::from_secs(3)).await;
+        if self.hyprland_fallback {
+            result.context("Hyprland input needs a working freefall-wayland helper or ydotool with a running ydotoold")?;
+        } else {
+            result?;
+        }
         Ok(())
     }
 
@@ -306,6 +334,9 @@ impl Linux {
                 .input(json!({"op":"move","x":x,"y":y,"width":screen.width,"height":screen.height}))
                 .await?;
         } else if self.hyprland() {
+            // A seat without a mouse needs the virtual pointer before the
+            // first cursor warp can give a window pointer focus.
+            self.use_virtual_input().await;
             self.dispatch(
                 &format!("hl.dsp.cursor.move({{x={sx},y={sy}}})"),
                 &["movecursor", &sx.to_string(), &sy.to_string()],
@@ -337,11 +368,12 @@ impl Linux {
 
     async fn button(&mut self, button: &str, down: bool) -> Result<()> {
         let code = keys::button(button)?;
+        let virtual_input = self.use_virtual_input().await;
         // Register before awaiting the process. Disconnect can interrupt either edge.
         if down {
             self.buttons.insert(button.to_owned());
         }
-        if self.sway() {
+        if virtual_input {
             self.devices()
                 .await?
                 .input(json!({"op":"button","code":code,"down":down}))
@@ -414,7 +446,7 @@ impl Linux {
     }
 
     async fn start_pointer_modifiers(&mut self) -> Result<()> {
-        if self.sway() || self.modifiers.is_empty() {
+        if self.modifiers.is_empty() || self.use_virtual_input().await {
             return Ok(());
         }
         if let Some(portal) = &mut self.portal {
@@ -545,9 +577,11 @@ impl Linux {
             // Hyprland matches physical shortcuts against its keymap. wtype
             // assigns temporary keycodes which can trigger a different binding.
             let ctrl_alt_fn = matches!(code, 59..=68 | 87 | 88) && mask & (4 | 8) == (4 | 8);
+            let shortcut = !mods.is_empty() || key.len() > 1 || key == " ";
             if self.sway()
                 || super_chord
                 || self.hyprland() && (code == keys::KEY_LEFTMETA || ctrl_alt_fn)
+                || shortcut && self.use_virtual_input().await
             {
                 return self
                     .devices()
@@ -560,7 +594,7 @@ impl Linux {
             } else {
                 executable("ydotool").is_some()
             };
-            if (!mods.is_empty() || key.len() > 1 || key == " ") && can_ydotool {
+            if shortcut && can_ydotool {
                 let mut codes = keys::codes(mods)?;
                 if shifted && mask & 1 == 0 {
                     codes.push(42);
@@ -852,12 +886,53 @@ impl Linux {
         self.button(button, false).await
     }
 
-    async fn hold(&mut self, key: &str, down: bool) -> Result<()> {
-        if keys::button(key).is_ok() {
-            return self.button(key, down).await;
+    async fn key_edge(&mut self, code: u32, down: bool) -> Result<()> {
+        if self.held_keys.contains(&code) == down {
+            return Ok(());
         }
+        let virtual_input = self.use_virtual_input().await;
+        if down {
+            // Track even an unacknowledged press so cancellation can release it.
+            self.held_keys.insert(code);
+        } else if (virtual_input && self.devices.is_none()) || (self.x11() && self.enigo.is_none())
+        {
+            // Device startup failed before the press could be sent.
+            self.held_keys.remove(&code);
+            return Ok(());
+        }
+        if virtual_input {
+            self.devices()
+                .await?
+                .input(json!({"op":"key","code":code,"down":down}))
+                .await?;
+        } else if let Some(portal) = &mut self.portal {
+            portal.key_code(code, down).await?;
+        } else if self.x11() {
+            let direction = if down {
+                Direction::Press
+            } else {
+                Direction::Release
+            };
+            // XKB keycodes start eight above the corresponding evdev codes.
+            self.with_enigo(move |enigo| {
+                enigo
+                    .raw((code + 8) as u16, direction)
+                    .map_err(|e| anyhow!("X11 key event failed: {e}"))
+            })
+            .await?;
+        } else {
+            self.send_keys([(code, down)]).await?;
+        }
+        if !down {
+            self.held_keys.remove(&code);
+        }
+        Ok(())
+    }
+
+    async fn hold(&mut self, key: &str, down: bool) -> Result<()> {
+        let had_modifiers = !self.modifiers.is_empty();
         if !down && key.is_empty() {
-            self.release_buttons().await;
+            self.release_held_inputs().await;
             if let Some(portal) = &mut self.portal
                 && let Err(e) = portal.release_all().await
             {
@@ -865,14 +940,18 @@ impl Linux {
             }
             self.modifiers.clear();
         } else {
-            let (_, code, _) = keys::modifier(key)?;
+            let Ok((_, code, _)) = keys::modifier(key) else {
+                let (code, _) =
+                    keys::key(key).with_context(|| format!("Unsupported held key: {key}"))?;
+                return self.key_edge(code, down).await;
+            };
             self.modifiers
                 .retain(|m| !keys::modifier(m).is_ok_and(|(_, held, _)| held == code));
             if down {
                 self.modifiers.push(key.to_owned());
             }
         }
-        if self.sway() {
+        if (had_modifiers || !self.modifiers.is_empty()) && self.use_virtual_input().await {
             let mods = keys::mask(&self.modifiers)?;
             self.devices()
                 .await?
@@ -928,7 +1007,7 @@ impl Linux {
             "computer.drag" => self.drag(cmd, button).await?,
             "computer.scroll" => {
                 let (dx, dy) = keys::scroll(cmd);
-                if self.sway() {
+                if self.use_virtual_input().await {
                     // A negative vertical service delta scrolls down, opposite to Wayland.
                     self.devices()
                         .await?
@@ -968,12 +1047,14 @@ impl Linux {
                 }
             }
             "computer.hold" | "computer.release" => {
-                let key = cmd["key"]
-                    .as_str()
-                    .or_else(|| cmd["button"].as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                self.hold(&key, kind == "computer.hold").await?;
+                let down = kind == "computer.hold";
+                let field = |name: &str| cmd[name].as_str().filter(|s| !s.is_empty());
+                if let Some(button) = field("button") {
+                    self.button(&button.to_ascii_lowercase(), down).await?;
+                } else {
+                    let key = field("key").or_else(|| field("character")).unwrap_or("");
+                    self.hold(&key.to_ascii_lowercase(), down).await?;
+                }
             }
             "computer.press" => {
                 let key = cmd["character"]
@@ -996,7 +1077,7 @@ impl Linux {
     pub async fn execute(&mut self, kind: &str, cmd: &Value) -> Result<()> {
         let result = self.action(kind, cmd).await;
         if result.is_err() {
-            self.release_buttons().await;
+            self.release_held_inputs().await;
             if let Err(e) = self.release_pending_keys().await {
                 eprintln!("[INPUT] Releasing keys: {e:#}");
             }
@@ -1004,7 +1085,13 @@ impl Linux {
         result
     }
 
-    async fn release_buttons(&mut self) {
+    async fn release_held_inputs(&mut self) {
+        for code in self.held_keys.clone() {
+            if let Err(e) = self.key_edge(code, false).await {
+                eprintln!("[INPUT] Releasing key {code}: {e:#}");
+                self.held_keys.remove(&code);
+            }
+        }
         for button in self.buttons.clone() {
             if let Err(e) = self.button(&button, false).await {
                 eprintln!("[INPUT] Releasing {button}: {e:#}");
@@ -1013,7 +1100,8 @@ impl Linux {
     }
 
     pub async fn reset(&mut self) {
-        self.release_buttons().await;
+        self.release_held_inputs().await;
+        self.buttons.clear();
         if let Err(e) = self.release_pending_keys().await {
             eprintln!("[INPUT] Releasing keys: {e:#}");
         }
@@ -1027,6 +1115,7 @@ impl Linux {
         if let Some(enigo) = self.enigo.take() {
             let _ = tokio::task::spawn_blocking(move || drop(enigo)).await;
         }
+        self.hyprland_fallback = false;
         if let Some(mut worker) = self.devices.take() {
             drop(worker.writer.take());
             let _ = timeout(Duration::from_secs(1), worker.child.wait()).await;

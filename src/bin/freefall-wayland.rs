@@ -84,6 +84,10 @@ mod wayland {
             code: u32,
             mods: u32,
         },
+        Key {
+            code: u32,
+            down: bool,
+        },
         Modifiers {
             mods: u32,
         },
@@ -146,6 +150,7 @@ mod wayland {
                     keyboard.key(time, code, 0);
                     keyboard.modifiers(held, 0, 0, 0);
                 }
+                Input::Key { code, down } => keyboard.key(time, code, u32::from(down)),
                 Input::Modifiers { mods } => {
                     held = mods;
                     keyboard.modifiers(held, 0, 0, 0);
