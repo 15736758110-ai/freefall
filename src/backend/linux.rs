@@ -150,6 +150,7 @@ pub struct Linux {
     monitor: Monitor,
     cursor: Cursor,
     devices: Option<Worker>,
+    hyprland_fallback: bool,
     portal: Option<PortalInput>,
     enigo: Option<Arc<Mutex<Enigo>>>,
     launcher: Option<Child>,
@@ -172,6 +173,7 @@ impl Linux {
             cursor: Cursor::center(monitor.screen),
             monitor,
             devices: None,
+            hyprland_fallback: false,
             portal,
             enigo: None,
             launcher: None,
@@ -268,6 +270,25 @@ impl Linux {
         Ok(self.devices.as_mut().unwrap())
     }
 
+    // Negotiate before sending input. Once a button might be down, switching
+    // devices or replaying an unacknowledged event can leave it stuck.
+    async fn use_virtual_input(&mut self) -> bool {
+        if !self.hyprland() {
+            return self.sway();
+        }
+        if self.hyprland_fallback {
+            return false;
+        }
+        if let Err(err) = self.devices().await {
+            eprintln!(
+                "[INPUT] Hyprland virtual devices unavailable: {err:#}. Falling back to ydotool."
+            );
+            self.hyprland_fallback = true;
+            return false;
+        }
+        true
+    }
+
     async fn dispatch(&mut self, expression: &str, legacy: &[&str]) -> Result<()> {
         if !self.legacy_dispatch && run("hyprctl", &["dispatch", expression]).await.is_ok() {
             return Ok(());
@@ -292,7 +313,12 @@ impl Linux {
         if let Some(socket) = ydotool_socket() {
             cmd.env("YDOTOOL_SOCKET", socket);
         }
-        output(cmd.args(args), Duration::from_secs(3)).await?;
+        let result = output(cmd.args(args), Duration::from_secs(3)).await;
+        if self.hyprland_fallback {
+            result.context("Hyprland input needs a working freefall-wayland helper or ydotool with a running ydotoold")?;
+        } else {
+            result?;
+        }
         Ok(())
     }
 
@@ -337,11 +363,12 @@ impl Linux {
 
     async fn button(&mut self, button: &str, down: bool) -> Result<()> {
         let code = keys::button(button)?;
+        let virtual_input = self.use_virtual_input().await;
         // Register before awaiting the process. Disconnect can interrupt either edge.
         if down {
             self.buttons.insert(button.to_owned());
         }
-        if self.sway() {
+        if virtual_input {
             self.devices()
                 .await?
                 .input(json!({"op":"button","code":code,"down":down}))
@@ -414,7 +441,7 @@ impl Linux {
     }
 
     async fn start_pointer_modifiers(&mut self) -> Result<()> {
-        if self.sway() || self.modifiers.is_empty() {
+        if self.modifiers.is_empty() || self.use_virtual_input().await {
             return Ok(());
         }
         if let Some(portal) = &mut self.portal {
@@ -545,9 +572,11 @@ impl Linux {
             // Hyprland matches physical shortcuts against its keymap. wtype
             // assigns temporary keycodes which can trigger a different binding.
             let ctrl_alt_fn = matches!(code, 59..=68 | 87 | 88) && mask & (4 | 8) == (4 | 8);
+            let shortcut = !mods.is_empty() || key.len() > 1 || key == " ";
             if self.sway()
                 || super_chord
                 || self.hyprland() && (code == keys::KEY_LEFTMETA || ctrl_alt_fn)
+                || shortcut && self.use_virtual_input().await
             {
                 return self
                     .devices()
@@ -560,7 +589,7 @@ impl Linux {
             } else {
                 executable("ydotool").is_some()
             };
-            if (!mods.is_empty() || key.len() > 1 || key == " ") && can_ydotool {
+            if shortcut && can_ydotool {
                 let mut codes = keys::codes(mods)?;
                 if shifted && mask & 1 == 0 {
                     codes.push(42);
@@ -872,7 +901,7 @@ impl Linux {
                 self.modifiers.push(key.to_owned());
             }
         }
-        if self.sway() {
+        if self.use_virtual_input().await {
             let mods = keys::mask(&self.modifiers)?;
             self.devices()
                 .await?
@@ -928,7 +957,7 @@ impl Linux {
             "computer.drag" => self.drag(cmd, button).await?,
             "computer.scroll" => {
                 let (dx, dy) = keys::scroll(cmd);
-                if self.sway() {
+                if self.use_virtual_input().await {
                     // A negative vertical service delta scrolls down, opposite to Wayland.
                     self.devices()
                         .await?
@@ -1027,6 +1056,7 @@ impl Linux {
         if let Some(enigo) = self.enigo.take() {
             let _ = tokio::task::spawn_blocking(move || drop(enigo)).await;
         }
+        self.hyprland_fallback = false;
         if let Some(mut worker) = self.devices.take() {
             drop(worker.writer.take());
             let _ = timeout(Duration::from_secs(1), worker.child.wait()).await;

@@ -167,7 +167,9 @@ Prepare the patched `webrtc-sctp` crate in `.deps/webrtc-sctp` (applying [`reser
 
 This produces `target/release/freefall`, `target/release/freefall-rtc`, and `target/release/freefall-wayland`. Keep the two helper binaries next to `freefall` when moving or installing them.
 
-Optional runtime tools on `PATH`: `pacat` (`pulseaudio-utils` / `pipewire-pulse`) for `--mic` and audio playback; `espeak-ng` for `--speak-labels`; `grim`, `wtype`, `ydotool` (with `ydotoold`), and a launcher (`fuzzel`, `rofi`, `wofi`, or `dms`) for Hyprland/Sway. GNOME and KDE Plasma Wayland use XDG Desktop Portals and PipeWire directly.
+On Hyprland, Freefall uses `hyprctl` to position the cursor and prefers the bundled `freefall-wayland` helper for clicks, scrolling and shortcuts. If the helper cannot initialize, clicks and scrolling fall back to `ydotool`, which requires a running `ydotoold`. Super shortcuts still require the helper. Install `wtype` for text entry.
+
+Optional runtime tools on `PATH`: `pacat` (`pulseaudio-utils` / `pipewire-pulse`) for `--mic` and audio playback; `espeak-ng` for `--speak-labels`; `grim`, `wtype`, and a launcher (`fuzzel`, `rofi`, `wofi`, or `dms`) for Hyprland/Sway. GNOME and KDE Plasma Wayland use XDG Desktop Portals and PipeWire directly.
 
 #### Windows
 

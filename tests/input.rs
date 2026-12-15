@@ -264,20 +264,151 @@ async fn local_actions() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn hyprland_super_shortcuts_use_physical_keys() -> Result<()> {
-    isolated("hyprland_super_shortcuts_use_physical_keys", async {
-        fs::write(
-            "freefall-wayland",
-            r#"#!/bin/sh
+fn wayland_stub() -> Result<()> {
+    fs::write(
+        "freefall-wayland",
+        r#"#!/bin/sh
 echo ready
 while IFS= read -r packet; do
     echo "$packet" >> packets
+    if test -e lose_ack; then exit 1; fi
     echo ok
 done
 "#,
+    )?;
+    fs::set_permissions("freefall-wayland", fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+fn wayland_packets() -> Result<Vec<serde_json::Value>> {
+    Ok(fs::read_to_string("packets")?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<serde_json::Result<_>>()?)
+}
+
+#[test]
+fn hyprland_without_ydotoold() -> Result<()> {
+    isolated("hyprland_without_ydotoold", async {
+        wayland_stub()?;
+        // The fixture sets YDOTOOL_SOCKET to a nonexistent path.
+        fs::write("ydotool", "#!/bin/sh\necho ydotool >> calls\nexit 2\n")?;
+        let opts = Options::parse_from(["freefall", "--mode", "linux", "--no-overlay"]);
+        let mut desktop = Backend::open(&opts).await?;
+        for cmd in [
+            json!({"type":"computer.click","x":20,"y":30}),
+            json!({"type":"computer.hold","key":"shift"}),
+            json!({"type":"computer.click","button":"right"}),
+            json!({"type":"computer.release"}),
+            json!({"type":"computer.scroll","dy":-40}),
+            json!({"type":"computer.hotkey","keys":["ctrl","l"]}),
+            json!({"type":"computer.drag","button":"left"}),
+        ] {
+            desktop.execute(&cmd).await?;
+        }
+        // A cancelled drag must release its button on the same device.
+        desktop.reset().await;
+        assert_eq!(
+            wayland_packets()?,
+            [
+                json!({"op":"button","code":272,"down":true}),
+                json!({"op":"button","code":272,"down":false}),
+                json!({"op":"modifiers","mods":1}),
+                json!({"op":"button","code":273,"down":true}),
+                json!({"op":"button","code":273,"down":false}),
+                json!({"op":"modifiers","mods":0}),
+                json!({"op":"scroll","dx":0,"dy":1}),
+                json!({"op":"press","code":38,"mods":4}),
+                json!({"op":"button","code":272,"down":true}),
+                json!({"op":"button","code":272,"down":false}),
+            ]
+        );
+        let calls = fs::read_to_string("calls")?;
+        assert!(calls.contains("hyprctl dispatch hl.dsp.cursor.move({x=40,y=60})"));
+        assert!(!calls.contains("ydotool"));
+        Ok(())
+    })
+}
+
+#[test]
+fn hyprland_without_ydotool_binary() -> Result<()> {
+    isolated("hyprland_without_ydotool_binary", async {
+        wayland_stub()?;
+        fs::remove_file("ydotool")?;
+        let opts = Options::parse_from(["freefall", "--mode", "linux", "--no-overlay"]);
+        let mut desktop = Backend::open(&opts).await?;
+        desktop
+            .execute(&json!({"type":"computer.click","button":"middle"}))
+            .await?;
+        desktop.reset().await;
+        assert_eq!(
+            wayland_packets()?,
+            [
+                json!({"op":"button","code":274,"down":true}),
+                json!({"op":"button","code":274,"down":false}),
+            ]
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn hyprland_falls_back_only_before_input() -> Result<()> {
+    isolated("hyprland_falls_back_only_before_input", async {
+        let opts = Options::parse_from(["freefall", "--mode", "linux", "--no-overlay"]);
+        let click = json!({"type":"computer.click"});
+        wayland_stub()?;
+        fs::write(
+            "freefall-wayland",
+            "#!/bin/sh\necho unavailable >> calls\nexit 1\n",
         )?;
-        fs::set_permissions("freefall-wayland", fs::Permissions::from_mode(0o700))?;
+        let mut desktop = Backend::open(&opts).await?;
+        desktop.execute(&click).await?;
+        desktop.reset().await;
+        assert_eq!(
+            fs::read_to_string("calls")?,
+            "hyprctl monitors -j\nunavailable\nydotool click 0x40\nydotool click 0x80\n"
+        );
+
+        // Once a press may have reached the compositor, never replay it via ydotool.
+        fs::write("calls", "")?;
+        wayland_stub()?;
+        fs::write("lose_ack", "")?;
+        // Reset allows a fresh handshake, even after using the fallback.
+        assert!(desktop.execute(&click).await.is_err());
+        desktop.reset().await;
+        assert_eq!(
+            wayland_packets()?,
+            [json!({"op":"button","code":272,"down":true})]
+        );
+        assert!(!fs::read_to_string("calls")?.contains("ydotool"));
+        Ok(())
+    })
+}
+
+#[test]
+fn hyprland_reports_missing_input_backends() -> Result<()> {
+    isolated("hyprland_reports_missing_input_backends", async {
+        fs::remove_file("ydotool")?;
+        let opts = Options::parse_from(["freefall", "--mode", "linux", "--no-overlay"]);
+        let mut desktop = Backend::open(&opts).await?;
+        let err = desktop
+            .execute(&json!({"type":"computer.click"}))
+            .await
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("freefall-wayland") && message.contains("ydotoold"),
+            "{err:#}"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn hyprland_super_shortcuts_use_physical_keys() -> Result<()> {
+    isolated("hyprland_super_shortcuts_use_physical_keys", async {
+        wayland_stub()?;
         let opts = Options::parse_from(["freefall", "--mode", "linux", "--no-overlay"]);
         let mut desktop = Backend::open(&opts).await?;
         for cmd in [
@@ -293,14 +424,12 @@ done
         }
         assert!(desktop.modifiers().is_empty());
         desktop.reset().await;
-        let packets = fs::read_to_string("packets")?
-            .lines()
-            .map(serde_json::from_str)
-            .collect::<serde_json::Result<Vec<serde_json::Value>>>()?;
         assert_eq!(
-            packets,
+            wayland_packets()?,
             [
+                json!({"op":"modifiers","mods":64}),
                 json!({"op":"press","mods":64,"code":4}),
+                json!({"op":"modifiers","mods":0}),
                 json!({"op":"press","mods":65,"code":28}),
                 json!({"op":"press","mods":72,"code":20}),
                 json!({"op":"press","mods":76,"code":88}),
