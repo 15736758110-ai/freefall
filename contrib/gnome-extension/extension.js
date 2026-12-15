@@ -98,10 +98,8 @@ export default class FreefallOverlayExtension extends Extension {
     SetPng(path) {
         if (!this._area)
             return;
-        const surface = Cairo.ImageSurface.createFromPNG(path);
-        if (surface.status() !== Cairo.Status.SUCCESS)
-            throw new Error(`Cairo PNG load failed: ${surface.status()}`);
-        this._surface = surface;
+        // GJS throws on load errors and does not expose cairo_surface_status().
+        this._surface = Cairo.ImageSurface.createFromPNG(path);
         this._area.show();
         this._area.queue_repaint();
     }

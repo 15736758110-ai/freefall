@@ -289,6 +289,7 @@ mod tests {
         let versions = meta["shell-version"].as_array().context("shell-version")?;
         assert!(versions.iter().any(|v| v == "46"));
         assert!(versions.iter().any(|v| v == "48"));
+        assert!(versions.iter().any(|v| v == "51"));
 
         let js = fs::read_to_string(installed.join("extension.js"))?;
         assert!(js.contains("import Cairo from 'cairo'"));
