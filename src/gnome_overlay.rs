@@ -5,10 +5,9 @@
 //! module renders `Ink` via `tiny-skia` to a private PNG in `$XDG_RUNTIME_DIR`
 //! and asks the extension to composite it onto a non-reactive `St.DrawingArea`
 //! in `Main.uiGroup`.
-use std::{
-    env, fs,
-    path::{Path, PathBuf},
-};
+use std::{env, path::PathBuf};
+#[cfg(any(target_os = "linux", test))]
+use std::{fs, path::Path};
 
 use anyhow::{Context as _, Result};
 
@@ -36,7 +35,9 @@ const DBUS_PATH: &str = "/org/freefall/Overlay";
 #[cfg(target_os = "linux")]
 const DBUS_IFACE: &str = "org.freefall.Overlay";
 
+#[cfg(any(target_os = "linux", test))]
 const EXTENSION_METADATA: &str = include_str!("../contrib/gnome-extension/metadata.json");
+#[cfg(any(target_os = "linux", test))]
 const EXTENSION_JS: &str = include_str!("../contrib/gnome-extension/extension.js");
 
 #[cfg(target_os = "linux")]
@@ -68,6 +69,7 @@ fn extension_base_dir() -> Result<PathBuf> {
     Ok(data.join("gnome-shell/extensions"))
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn install_extension_into(extensions_dir: &Path) -> Result<PathBuf> {
     let target = extensions_dir.join(EXTENSION_UUID);
     fs::create_dir_all(&target).with_context(|| format!("Creating {}", target.display()))?;
