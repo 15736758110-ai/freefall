@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
-use super::capture::Dimensions;
+use super::{capture::Dimensions, keys};
 use crate::{cursor::Cursor, process::run, protocol::Screen};
 
 pub const SCREEN: Screen = Screen {
@@ -11,8 +11,9 @@ pub const SCREEN: Screen = Screen {
 };
 
 pub struct Android {
-    pub cursor: Cursor,
-    pub dimensions: Dimensions,
+    cursor: Cursor,
+    dimensions: Dimensions,
+    drag: Option<Cursor>,
 }
 
 fn text_argument(text: &str) -> Result<String> {
@@ -30,20 +31,98 @@ fn text_argument(text: &str) -> Result<String> {
 }
 
 impl Android {
+    pub fn new(dimensions: Dimensions) -> Self {
+        Self {
+            cursor: Cursor::center(SCREEN),
+            dimensions,
+            drag: None,
+        }
+    }
+
+    pub fn cancel_drag(&mut self) {
+        self.drag = None;
+    }
+
+    fn size(&self) -> Result<(u32, u32)> {
+        let dims = *self.dimensions.read().unwrap();
+        ensure!(dims.0 > 0 && dims.1 > 0, "No device capture yet");
+        Ok(dims)
+    }
+
+    async fn swipe(&self, start: Cursor, end: Cursor) -> Result<()> {
+        ensure!(start != end, "Empty Android swipe");
+        let size = self.size()?;
+        let (x, y) = start.scale(SCREEN, size);
+        let (u, v) = end.scale(SCREEN, size);
+        run(
+            "adb",
+            &[
+                "shell",
+                "input",
+                "swipe",
+                &x.to_string(),
+                &y.to_string(),
+                &u.to_string(),
+                &v.to_string(),
+                "300",
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn execute(&mut self, kind: &str, cmd: &Value) -> Result<()> {
+        // ADB accepts complete swipes. Keep the gesture local until release.
+        let pending = self.drag.take();
+        ensure!(
+            pending.is_none() || matches!(kind, "computer.move" | "computer.release"),
+            "Interrupted Android drag"
+        );
         match kind {
-            "computer.move" | "computer.click" => {
+            "computer.move" => {
                 self.cursor = self.cursor.target(cmd, SCREEN)?;
+                self.drag = pending;
+            }
+            "computer.click" | "computer.drag" => {
+                ensure!(
+                    cmd["button"].is_null() || cmd["button"] == "left",
+                    "Expected a touchscreen gesture"
+                );
                 if kind == "computer.click" {
-                    let dims = *self.dimensions.read().unwrap();
-                    ensure!(dims.0 > 0 && dims.1 > 0, "No device capture yet");
-                    let (x, y) = self.cursor.scale(SCREEN, dims);
+                    let target = self.cursor.target(cmd, SCREEN)?;
+                    let (x, y) = target.scale(SCREEN, self.size()?);
                     run(
                         "adb",
                         &["shell", "input", "tap", &x.to_string(), &y.to_string()],
                     )
                     .await?;
+                    self.cursor = target;
+                } else {
+                    let start = self.cursor.target(&cmd["from"], SCREEN)?;
+                    let target = cmd.get("to").unwrap_or(cmd);
+                    if target.get("x").is_some() || target.get("y").is_some() {
+                        let end = start.target(target, SCREEN)?;
+                        self.swipe(start, end).await?;
+                        self.cursor = end;
+                    } else {
+                        self.cursor = start;
+                        self.drag = Some(start);
+                    }
                 }
+            }
+            "computer.release" => {
+                if let Some(start) = pending {
+                    self.swipe(start, self.cursor).await?;
+                }
+            }
+            "computer.scroll" => {
+                let (dx, dy) = keys::scroll(cmd);
+                let center = Cursor::center(SCREEN);
+                let offset = |sign: i32| Cursor {
+                    x: (center.x as i32 + sign * dx * 20) as u32,
+                    y: (center.y as i32 + sign * dy * 45) as u32,
+                };
+                self.swipe(offset(-1), offset(1)).await?;
             }
             "computer.press" if cmd["key"].is_string() && cmd["character"].is_null() => {
                 let code = match cmd["key"].as_str().unwrap_or_default() {
@@ -67,7 +146,6 @@ impl Android {
                     .context("Missing Android text")?;
                 run("adb", &["shell", "input", "text", &text_argument(text)?]).await?;
             }
-            "computer.release" => {}
             _ => bail!("Unsupported Android command: {kind}"),
         }
         Ok(())

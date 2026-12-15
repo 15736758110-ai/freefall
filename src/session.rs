@@ -250,7 +250,11 @@ impl Session<'_> {
                         let cmd = &update["command"];
                         let kind = cmd["type"].as_str().unwrap_or_default();
                         stop |= matches!(kind, "computer.stop" | "computer.hangup");
-                        let result = if self.fresh()
+                        let fresh = self.fresh();
+                        if !fresh {
+                            backend.discard_pending_gesture();
+                        }
+                        let result = if fresh
                             || matches!(
                                 kind,
                                 "computer.release" | "computer.hangup" | "computer.stop"

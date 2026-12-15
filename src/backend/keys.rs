@@ -105,7 +105,12 @@ pub fn wtype_key(key: &str) -> String {
     }
 }
 
-pub fn ticks(distance: f64) -> i32 {
+pub fn scroll(cmd: &serde_json::Value) -> (i32, i32) {
+    let axis = |fields: &[&str]| ticks(fields.iter().find_map(|k| cmd[*k].as_f64()).unwrap_or(0.0));
+    (axis(&["dx", "delta_x"]), axis(&["dy", "delta_y", "y"]))
+}
+
+fn ticks(distance: f64) -> i32 {
     if distance == 0.0 {
         return 0;
     }

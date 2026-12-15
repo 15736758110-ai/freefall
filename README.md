@@ -38,7 +38,15 @@ Only add `--live-input` when you want Skydive to take actions on that desktop. I
 
 - **Linux** uses grim for capture and draws directly on a Wayland layer-shell surface. On Hyprland it targets the output focused at startup. Live control uses hyprctl, wtype, ydotool with a running ydotoold, and the DMS launcher or a fallback such as fuzzel. Sway uses a compositor-scoped Rust input helper. The Sway tests use one display.
 - **Sandbox** is the default mode. `nix run .` starts a real service session against a generated two-button task without sharing the desktop.
-- **Android** is an experimental ADB backend for screen capture, taps, printable ASCII text and basic navigation keys. It requires `adb` on PATH and an authorized device. Android has no overlay. Live control has yet to be verified on a device.
+- **Android** uses ADB for capture, taps, swipes, printable ASCII text and basic navigation keys. It has no overlay. Live tests on a fresh Android 16 emulator verified Settings search, scrolling and a drag gesture. Physical devices remain untested.
+
+For Android, run `adb devices` and set `ANDROID_SERIAL` to the intended authorized device before starting freefall. For example, on a disposable emulator named `emulator-5554`, run
+
+```sh
+ANDROID_SERIAL=emulator-5554 nix run . -- --mode android --interactive --live-input --timeout 60
+```
+
+The client scales captures to a 540×1200 portrait stream and maps gestures back to the device resolution. It sends a drag as one straight swipe on release. Disconnecting cancels a pending swipe.
 
 ## Diagnostics
 

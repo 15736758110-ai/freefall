@@ -421,10 +421,7 @@ impl Linux {
             }
             "computer.drag" => self.drag(cmd, button).await?,
             "computer.scroll" => {
-                let axis = |fields: &[&str]| {
-                    keys::ticks(fields.iter().find_map(|k| cmd[*k].as_f64()).unwrap_or(0.0))
-                };
-                let (dx, dy) = (axis(&["dx", "delta_x"]), axis(&["dy", "delta_y", "y"]));
+                let (dx, dy) = keys::scroll(cmd);
                 if self.sway() {
                     // A negative vertical service delta scrolls down, opposite to Wayland.
                     self.devices()

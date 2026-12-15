@@ -80,6 +80,7 @@ When the client advertises drawing, `session.created` has returned `style_profil
 freefall logs failure details locally. The service rejected unsupported result fields in testing. The command loop waits for a fresh frame before allowing input and exits on repeated capture failure.
 
 - `computer.move` uses absolute or relative image coordinates. `computer.drag` can start a held button followed by moves and a release. Negative vertical scroll moves down in the tested apps.
+- On Android, a drag can span several command batches. freefall stores its starting point, tracks moves locally and submits a single ADB swipe on release. A scroll command also becomes a swipe. A stale frame or disconnect discards unfinished gestures.
 - `computer.hold`, `computer.press`, `computer.text` and `computer.release` handle keyboard actions. The Linux backend maps the `spotlight` hotkey to a launcher.
 - `computer.safety.started`, `computer.safety.finished` and `computer.label.updated` supply status information. `computer.hangup` is acknowledged before disconnecting.
 - `--trace` records the start, negotiated directions, channel events, command results, audio statistics and shutdown. It can contain private text. Keep traces outside the checkout.

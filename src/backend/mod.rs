@@ -14,7 +14,6 @@ use serde_json::{Value, json};
 use tokio::time::sleep;
 
 use crate::{
-    cursor::Cursor,
     ink::{Tone, is_drawing},
     options::{Mode, Options},
     protocol::Screen,
@@ -83,10 +82,7 @@ impl Backend {
                 let screen = android::SCREEN;
                 let capture = Capture::Android(screen, dimensions.clone());
                 let input = if opts.live_input {
-                    Input::Android(Android {
-                        cursor: Cursor::center(screen),
-                        dimensions,
-                    })
+                    Input::Android(Android::new(dimensions))
                 } else {
                     Input::Disabled
                 };
@@ -176,7 +172,14 @@ impl Backend {
         Ok(())
     }
 
+    pub(crate) fn discard_pending_gesture(&mut self) {
+        if let Input::Android(device) = &mut self.input {
+            device.cancel_drag();
+        }
+    }
+
     pub async fn reset(&mut self) {
+        self.discard_pending_gesture();
         if let Input::Linux(linux) = &mut self.input {
             linux.reset().await;
         }

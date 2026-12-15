@@ -27,22 +27,23 @@ fn missing_display_fails_before_auth_or_signaling() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn hyprland_input_and_cancellation() -> Result<()> {
+fn isolated(test: &str, fixture: impl Future<Output = Result<()>>) -> Result<()> {
     if env::var_os("FREEFALL_INPUT_FIXTURE").is_some() {
+        assert_eq!(env::var("FREEFALL_INPUT_FIXTURE")?, env::var("PATH")?);
         return tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
-            .block_on(fixture());
+            .block_on(fixture);
     }
     let dir = tempfile::tempdir()?;
-    for name in ["hyprctl", "dms", "wtype", "ydotool"] {
+    for name in ["hyprctl", "dms", "wtype", "ydotool", "adb"] {
         let exe = dir.path().join(name);
         fs::write(
             &exe,
             r#"#!/bin/sh
 echo "${0##*/} $*" >> calls
 case "$*" in
+    'exec-out screencap -p') exec "$CAT" screen.png ;;
     'monitors -j') echo '[{"focused":true,"name":"DP-1","width":3440,"height":1440}]' ;;
     'dispatch hl.dsp.cursor.move({x=50,y=80})') exit 1 ;;
     'ipc call island status')
@@ -55,12 +56,13 @@ esac
         fs::set_permissions(exe, fs::Permissions::from_mode(0o700))?;
     }
     let child = Command::new(env::current_exe()?)
-        .args(["--exact", "hyprland_input_and_cancellation", "--nocapture"])
+        .args(["--exact", test, "--nocapture"])
         .current_dir(dir.path())
         .env_clear()
         .env("FREEFALL_INPUT_FIXTURE", dir.path())
         .env("PATH", dir.path())
         .env("SLEEP", executable("sleep").context("missing sleep")?)
+        .env("CAT", executable("cat").context("missing cat")?)
         .env("HYPRLAND_INSTANCE_SIGNATURE", "test")
         .env("YDOTOOL_SOCKET", dir.path().join("blocked"))
         .status()?;
@@ -68,8 +70,73 @@ esac
     Ok(())
 }
 
-async fn fixture() -> Result<()> {
-    assert_eq!(env::var("FREEFALL_INPUT_FIXTURE")?, env::var("PATH")?);
+#[test]
+fn android_capture_and_swipe() -> Result<()> {
+    isolated("android_capture_and_swipe", async {
+        let opts = Options::parse_from(["freefall", "--mode", "android", "--live-input"]);
+        let mut device = Backend::open(&opts).await?;
+        let tap = json!({"type":"computer.click","x":100,"y":200});
+        assert!(device.execute(&tap).await.is_err());
+        image::RgbaImage::from_pixel(270, 600, image::Rgba([200, 80, 5, 255]))
+            .save("screen.png")?;
+        let frame = image::load_from_memory(&device.capture.jpeg().await?)?.to_rgb8();
+        assert_eq!(frame.dimensions(), (540, 1200));
+        device.execute(&tap).await?;
+        device
+            .execute(&json!({"type":"computer.text","text":"screen timeout"}))
+            .await?;
+        device
+            .execute(&json!({"type":"computer.press","key":"escape"}))
+            .await?;
+        let start = json!({"type":"computer.drag","button":"left"});
+        let release = json!({"type":"computer.release"});
+        device
+            .execute(&json!({"type":"computer.move","x":460,"y":1010}))
+            .await?;
+        device.execute(&start).await?;
+        for y in [850, 690, 530, 370] {
+            device
+                .execute(&json!({"type":"computer.move","y":{"absolute":y}}))
+                .await?;
+        }
+        assert!(!fs::read_to_string("calls")?.contains("swipe"));
+        device.execute(&release).await?;
+        device.execute(&start).await?;
+        device
+            .execute(&json!({"type":"computer.move","x":150,"y":250}))
+            .await?;
+        device.reset().await;
+        device.execute(&release).await?;
+        device
+            .execute(&json!({"type":"computer.scroll","delta_y":-240}))
+            .await?;
+        device
+            .execute(&json!({
+                "type":"computer.drag", "from":{"x":200,"y":400}, "to":{"x":80,"y":300}
+            }))
+            .await?;
+        assert_eq!(
+            fs::read_to_string("calls")?,
+            concat!(
+                "adb exec-out screencap -p\n",
+                "adb shell input tap 50 100\n",
+                "adb shell input text 'screen%stimeout'\n",
+                "adb shell input keyevent 4\n",
+                "adb shell input swipe 230 505 230 185 300\n",
+                "adb shell input swipe 135 435 135 165 300\n",
+                "adb shell input swipe 100 200 40 150 300\n"
+            )
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn hyprland_input_and_cancellation() -> Result<()> {
+    isolated("hyprland_input_and_cancellation", hyprland())
+}
+
+async fn hyprland() -> Result<()> {
     let opts = Options::parse_from([
         "freefall",
         "--mode",
