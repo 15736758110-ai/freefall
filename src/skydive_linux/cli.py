@@ -823,8 +823,6 @@ class AndroidAdbBackend(BaseBackend):
 
 def build_html(width: int, height: int, use_mic: bool, auto_connect: bool = True) -> str:
     init_status = "Connecting..." if auto_connect else "Disconnected (click Connect to start)"
-    init_btn_text = "Disconnect" if auto_connect else "Connect"
-    init_btn_class = "danger" if auto_connect else ""
     return f"""<!doctype html>
 <html>
 <head>
@@ -853,14 +851,16 @@ def build_html(width: int, height: int, use_mic: bool, auto_connect: bool = True
 <body>
 <div id="topbar">
   <strong>Skydive Linux ({width}x{height})</strong>
+  <button id="connectBtn">Connect</button>
+  <button id="disconnectBtn" class="danger" disabled>Disconnect</button>
+  <button id="muteMicBtn" class="secondary" disabled>Mute Mic</button>
+  <button id="clearAudioBtn" class="secondary" disabled>Interrupt Audio</button>
+  <button id="testOverlayBtn" class="secondary">Test Overlay</button>
+  <button id="clearOverlayBtn" class="secondary">Clear Overlay</button>
+  <button id="unmuteBtn" class="secondary" style="display:none;">Enable Audio</button>
   <span id="statusPill">{init_status}</span>
   <audio id="remoteAudio" controls autoplay style="height:28px;"></audio>
   <span id="audioStats">idle</span>
-  <button id="unmuteBtn" class="secondary" style="display:none;">Enable Audio</button>
-  <button id="muteMicBtn" class="secondary" disabled>Mute Mic</button>
-  <button id="clearAudioBtn" class="secondary" disabled>Interrupt Audio</button>
-  <button id="clearOverlayBtn" class="secondary" disabled>Clear Overlay</button>
-  <button id="connBtn" class="{init_btn_class}">{init_btn_text}</button>
 </div>
 <canvas id="screen" width="{width}" height="{height}"></canvas>
 <div id="controls">
@@ -881,8 +881,10 @@ const audioStatsEl = document.getElementById('audioStats');
 const unmuteBtn = document.getElementById('unmuteBtn');
 const muteMicBtn = document.getElementById('muteMicBtn');
 const clearAudioBtn = document.getElementById('clearAudioBtn');
+const testOverlayBtn = document.getElementById('testOverlayBtn');
 const clearOverlayBtn = document.getElementById('clearOverlayBtn');
-const connBtn = document.getElementById('connBtn');
+const connectBtn = document.getElementById('connectBtn');
+const disconnectBtn = document.getElementById('disconnectBtn');
 
 let ws = null;
 let dc = null;
@@ -891,7 +893,17 @@ let micTrack = null;
 let localTracks = [];
 let timers = [];
 let connected = false;
+let connecting = false;
 let lastRxMs = 0;
+
+function drawDisconnectedCanvas(label) {{
+  ctx.fillStyle = '#14171f';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#8899aa';
+  ctx.font = 'bold 28px monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText(label || 'DISCONNECTED', W / 2, H / 2);
+}}
 
 function setStatus(text, tone) {{
   statusPill.textContent = text;
@@ -907,17 +919,29 @@ function uiLog(line) {{
   console.log(line);
   if (ws && ws.readyState === WebSocket.OPEN) {{
     ws.send(JSON.stringify({{ kind: 'log', message: line }}));
+  }} else {{
+    fetch('/log', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ message: line }}),
+      keepalive: true,
+    }}).catch(() => {{}});
   }}
 }}
 
+window.addEventListener('error', (e) => uiLog('[JS ERR] ' + (e.message || e)));
+window.addEventListener('unhandledrejection', (e) => uiLog('[JS REJECT] ' + (e.reason && e.reason.stack || e.reason)));
+
 function setActiveControls(active) {{
+  connectBtn.disabled = active || connecting;
+  disconnectBtn.disabled = !(active || connecting || pc || dc || ws);
   muteMicBtn.disabled = !active || !micTrack;
   clearAudioBtn.disabled = !active;
-  clearOverlayBtn.disabled = !active;
 }}
 
 function cleanup(reason, tone) {{
   connected = false;
+  connecting = false;
   lastRxMs = 0;
   for (const t of timers) clearInterval(t);
   timers = [];
@@ -927,14 +951,17 @@ function cleanup(reason, tone) {{
   localTracks = [];
   micTrack = null;
   if (dc) {{
+    dc.onclose = null;
     try {{ dc.close(); }} catch {{}}
     dc = null;
   }}
   if (pc) {{
+    pc.onconnectionstatechange = null;
     try {{ pc.close(); }} catch {{}}
     pc = null;
   }}
   if (ws) {{
+    ws.onclose = null;
     try {{ ws.close(); }} catch {{}}
     ws = null;
   }}
@@ -944,8 +971,7 @@ function cleanup(reason, tone) {{
   setActiveControls(false);
   audioStatsEl.textContent = 'idle';
   setStatus(reason || 'Disconnected', tone || '');
-  connBtn.textContent = 'Connect';
-  connBtn.className = '';
+  drawDisconnectedCanvas(reason || 'DISCONNECTED');
 }}
 
 async function tryPlayAudio() {{
@@ -973,20 +999,20 @@ clearAudioBtn.onclick = () => {{
   uiLog('[USER] Sent audio_clear');
 }};
 
-clearOverlayBtn.onclick = () => {{
-  if (ws && ws.readyState === WebSocket.OPEN) {{
-    ws.send(JSON.stringify({{ kind: 'clear_overlay' }}));
-  }}
-  if (dc && dc.readyState === 'open') {{
-    dc.send(JSON.stringify({{ event_id: 'evt_' + crypto.randomUUID(), type: 'annotations.clear' }}));
-  }}
-  uiLog('[USER] Cleared overlay');
+testOverlayBtn.onclick = async () => {{
+  await fetch('/overlay/test', {{ method: 'POST' }}).catch(() => {{}});
+  uiLog('[USER] Triggered local overlay test');
+}};
+
+clearOverlayBtn.onclick = async () => {{
+  await fetch('/overlay/clear', {{ method: 'POST' }}).catch(() => {{}});
+  uiLog('[USER] Cleared local overlay');
 }};
 
 async function start() {{
   cleanup('Connecting...');
-  connBtn.textContent = 'Disconnect';
-  connBtn.className = 'danger';
+  connecting = true;
+  setActiveControls(false);
 
   ws = new WebSocket(`ws://${{location.host}}/ws`);
   await new Promise((res, rej) => {{ ws.onopen = res; ws.onerror = rej; }});
@@ -1052,6 +1078,7 @@ async function start() {{
 
   dc = pc.createDataChannel('', {{ negotiated: true, id: 0, ordered: true }});
   dc.onopen = () => {{
+    connecting = false;
     connected = true;
     lastRxMs = Date.now();
     setStatus('Connected');
@@ -1083,7 +1110,19 @@ async function start() {{
         const outcome = ev.outcome || 'done';
         setStatus('Safety: ' + outcome, outcome === 'blocked' ? 'error' : '');
       }} else if (ev.type === 'error') {{
-        setStatus('Error: ' + (ev.code || ev.message || 'unknown'), 'error');
+        const errObj = ev.error || ev;
+        const msg = errObj.code || errObj.message || 'unknown';
+        setStatus('Error: ' + msg, 'error');
+      }} else if (ev.type === 'computer.commands') {{
+        for (const u of (ev.updates || [])) {{
+          if (u.op === 'ready' && u.command) {{
+            const c = u.command;
+            const txt = c.text || c.label || c.title || c.label_text;
+            if (txt && c.type !== 'computer.text') {{
+              uiLog('[SKYDIVE TEXT] ' + c.type + ': ' + txt);
+            }}
+          }}
+        }}
       }} else if (ev.type === 'session.closed') {{
         uiLog('[SKYDIVE] session.closed: ' + e.data);
         cleanup('Session closed: ' + (ev.reason || 'done'), 'warn');
@@ -1109,23 +1148,31 @@ async function start() {{
     }}
   }};
 
+  let statsTick = 0;
   timers.push(setInterval(async () => {{
     if (!pc) return;
     try {{
       const stats = await pc.getStats();
-      let rxPkts = 0, rxEnergy = 0, txPkts = 0;
+      let rxPkts = 0, rxEnergy = 0, txPkts = 0, vTxFrames = 0;
       stats.forEach(s => {{
         if (s.type === 'inbound-rtp' && s.kind === 'audio') {{
           rxPkts = s.packetsReceived || 0;
           rxEnergy = s.totalAudioEnergy || 0;
         }} else if (s.type === 'outbound-rtp' && s.kind === 'audio') {{
           txPkts = s.packetsSent || 0;
+        }} else if (s.type === 'outbound-rtp' && s.kind === 'video') {{
+          vTxFrames = s.framesSent || 0;
         }}
       }});
       const energy = rxEnergy.toFixed(3);
       const ago = lastRxMs ? `${{((Date.now() - lastRxMs) / 1000).toFixed(0)}}s` : '-';
-      audioStatsEl.textContent =
-        `mic tx: ${{txPkts}} pkts | skydive rx: ${{rxPkts}} pkts (energy=${{energy}}) | last ev: ${{ago}}`;
+      const summary =
+        `mic tx: ${{txPkts}} | skydive rx: ${{rxPkts}} (e=${{energy}}) ` +
+        `| vid tx: ${{vTxFrames}} | last ev: ${{ago}}`;
+      audioStatsEl.textContent = summary;
+      if (++statsTick % 5 === 1 && ws && ws.readyState === WebSocket.OPEN) {{
+        ws.send(JSON.stringify({{ kind: 'log', message: '[STATS] ' + summary }}));
+      }}
     }} catch {{}}
   }}, 1000));
 
@@ -1170,21 +1217,22 @@ function sendPrompt() {{
 }}
 
 document.getElementById('sendBtn').onclick = sendPrompt;
-connBtn.onclick = () => {{
-  if (connected || ws || pc) {{
-    cleanup('Disconnected');
-    uiLog('[USER] Disconnected');
-  }} else {{
-    start().catch(err => {{
-      uiLog('[FATAL] ' + (err.stack || err));
-      cleanup('Connection failed', 'error');
-    }});
-  }}
+connectBtn.onclick = () => {{
+  if (connected || connecting) return;
+  start().catch(err => {{
+    uiLog('[FATAL] ' + (err.stack || err));
+    cleanup('Connection failed', 'error');
+  }});
+}};
+disconnectBtn.onclick = () => {{
+  cleanup('Disconnected');
+  uiLog('[USER] Disconnected');
 }};
 document.getElementById('promptInput').addEventListener('keydown', (e) => {{
   if (e.key === 'Enter') sendPrompt();
 }});
 
+drawDisconnectedCanvas('DISCONNECTED — CLICK CONNECT');
 if (AUTO_CONNECT) {{
   start().catch(err => uiLog('[FATAL] ' + (err.stack || err)));
 }}
@@ -1317,6 +1365,7 @@ async def run_poc(args: argparse.Namespace) -> None:
                 kind = pkt.get("kind")
                 if kind == "log":
                     print(pkt["message"], flush=True)
+                    write_trace("ui", {"message": pkt["message"]})
                 elif kind == "clear_overlay":
                     if hasattr(backend, "overlay") and backend.overlay:
                         backend.overlay.send({"op": "clear"})
@@ -1424,9 +1473,49 @@ async def run_poc(args: argparse.Namespace) -> None:
                 backend.overlay.send({"op": "status", "text": ""})
         return ws
 
+    async def handle_overlay_test(_request: web.Request) -> web.Response:
+        if hasattr(backend, "overlay") and backend.overlay:
+            cx, cy = backend.width // 2, backend.height // 2
+            backend.overlay.send(
+                {
+                    "op": "draw",
+                    "cmd": {
+                        "type": "box",
+                        "drawing_id": "test_box",
+                        "origin": {"x": cx - 180, "y": cy - 70},
+                        "size": {"width": 360, "height": 140},
+                        "style": {"color": "cyan", "width": 4},
+                        "label": "Skydive Overlay OK",
+                    },
+                }
+            )
+            backend.overlay.send({"op": "status", "text": "Skydive Overlay Active (click-through)", "tone": "info"})
+            return web.json_response({"ok": True})
+        return web.json_response({"ok": False, "reason": "overlay disabled"})
+
+    async def handle_overlay_clear(_request: web.Request) -> web.Response:
+        if hasattr(backend, "overlay") and backend.overlay:
+            backend.overlay.send({"op": "clear"})
+            backend.overlay.send({"op": "status", "text": ""})
+        return web.json_response({"ok": True})
+
+    async def handle_log(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+            msg = str(body.get("message") or "")
+            if msg:
+                print(msg, flush=True)
+                write_trace("ui", {"message": msg})
+        except Exception:
+            pass
+        return web.json_response({"ok": True})
+
     app = web.Application()
     app.router.add_get("/", handle_index)
     app.router.add_post("/offer", handle_offer)
+    app.router.add_post("/log", handle_log)
+    app.router.add_post("/overlay/test", handle_overlay_test)
+    app.router.add_post("/overlay/clear", handle_overlay_clear)
     app.router.add_get("/ws", handle_ws)
 
     runner = web.AppRunner(app)
