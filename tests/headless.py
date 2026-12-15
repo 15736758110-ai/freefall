@@ -162,6 +162,10 @@ def check_label(mask, label, expected):
             min(mask.height, y + round(1.2 * size)),
         )
     )
+    check_text_pixels(region, expected)
+
+
+def check_text_pixels(region, expected):
     bounds = region.getbbox()
     require(bounds, "No visible label")
     actual = ocr(ImageOps.invert(region.crop(bounds)))
@@ -435,8 +439,8 @@ WEB_CASES = {
     ),
     "guide": (
         ["https://en.wikipedia.org/wiki/Saturn"],
-        "Now put a bright cyan rectangle around the photo of the planet, and draw a big cyan label "
-        "saying Rings, in capital letters, below the box.",
+        "Write the word Rings, in all capital letters, directly below the photo of the planet. "
+        "Use large bright cyan lettering. Also draw a bright cyan rectangle around the photo.",
     ),
     "browse": (
         ["https://www.wikipedia.org/"],
@@ -532,12 +536,17 @@ def read_overlay(frame, before, cleared):
 
 def check_guide(frame, cleared, commands):
     strokes = [cmd for cmd in commands if cmd.get("tool", "").startswith("pen")]
-    labels = [cmd for cmd in commands if cmd.get("tool") == "text1" and cmd["text"].upper() == "RINGS"]
-    require(strokes and labels, "Missing box or RINGS label")
+    labels = [cmd for cmd in commands if cmd.get("tool") == "text1"]
+    require(strokes, "Missing photo box")
+    received = [cmd["text"] for cmd in labels]
+    require(received and received[-1] == "RINGS", f"Expected RINGS label, received {received!r}")
     mask = cyan(frame)
-    left, top, right, bottom = check_box(mask, strokes[-1]["points"])
-    require(ink_point(labels[-1]["points"][0])[1] >= bottom, "RINGS was not below the photo")
-    check_label(mask, labels[-1], "RINGS")
+    left, top, right, bottom = map(round, check_box(mask, strokes[-1]["points"]))
+    # The label's background can touch the border. Read only the letters below a visible gap.
+    below = mask.crop((left, bottom, right, frame.height))
+    rows = below.getprojection()[1]
+    require(0 in rows, "No gap below the photo box")
+    check_text_pixels(below.crop((0, rows.index(0) + 1, below.width, below.height)), "RINGS")
     # The Saturn photo has a black background surrounding a lighter disk.
     require(235 < right - left < 430 and 85 < bottom - top < 215, "Unexpected photo box size")
     picture = cleared.crop((left + 5, top + 5, right - 5, bottom - 5)).convert("L")
@@ -545,7 +554,7 @@ def check_guide(frame, cleared, commands):
     require(
         0.25 < dark < 0.86 and picture.getpixel((picture.width // 2, picture.height // 2)) > 60, "Box missed Saturn"
     )
-    require(not cyan(cleared).crop((left, top, right, bottom)).getbbox(), "Cyan box remained after clear")
+    require(not cyan(cleared).crop((left, top, right, frame.height)).getbbox(), "Cyan ink remained after clear")
     print("Verified spoken follow-up marked the planet photo and cleared cleanly", flush=True)
 
 
@@ -572,25 +581,25 @@ def spoken_reply(output, args):
         deadline = time.monotonic() + args.timeout
         try:
             for turn in ["reply", "guide"] if args.web == "guide" else ["reply"]:
+                first = len(ready_updates(trace_events(trace)))
                 mic = inject(WEB_CASES[turn][1], monitors=2)
                 try:
+                    replies = []
                     while proc.poll() is None and time.monotonic() < deadline:
-                        replies = [
-                            u["command"]["text"]
-                            for u in ready_updates(trace_events(trace))
-                            if u["command"].get("tool") == "text1"
-                        ]
+                        commands = [u["command"] for u in ready_updates(trace_events(trace))[first:]]
+                        replies = [c["text"] for c in commands if c.get("tool") == "text1"]
                         answer = " ".join(replies).lower()
-                        complete = (
-                            ("saturn" in answer and len(answer.split()) >= 4) if turn == "reply" else "rings" in answer
-                        )
+                        if turn == "reply":
+                            complete = "saturn" in answer and len(answer.split()) >= 4
+                        else:
+                            complete = replies and any(c.get("tool", "").startswith("pen") for c in commands)
                         if mic.poll() == 0 and complete:
                             time.sleep(1.6 if turn == "reply" else 3.2)
                             capture().save(output / ("after.png" if turn == "reply" else "guide.png"))
                             break
                         time.sleep(0.1)
                     else:
-                        raise RuntimeError(f"No visible {turn} response. Check {path}")
+                        raise RuntimeError(f"Incomplete {turn} response, received {replies!r}. Check {path}")
                 finally:
                     stop(mic)
             proc.stdin.write(b"/clear\n")
@@ -616,7 +625,7 @@ def spoken_reply(output, args):
     require("saturn" in answer.lower() and len(answer.split()) >= 4, f"Could not read the overlay: {answer!r}")
     print(f"Verified on-screen reply to speech: {answer!r}", flush=True)
     if args.web == "guide":
-        check_guide(Image.open(output / "guide.png"), cleared, commands)
+        check_guide(Image.open(output / "guide.png"), cleared, commands[first:])
     print(f"Microphone sent {stats['audio_tx']} packets, received {stats['audio_rx']} audio packets")
 
 
