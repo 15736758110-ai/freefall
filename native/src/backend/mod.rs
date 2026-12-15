@@ -1,0 +1,241 @@
+//! Capture runs independently of the serial input queue, including during long drags.
+mod android;
+mod capture;
+mod keys;
+mod linux;
+
+use std::{
+    sync::{Arc, RwLock},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use tokio::time::sleep;
+
+use crate::{
+    cursor::Cursor,
+    ink::{Tone, is_drawing},
+    options::{Mode, Options},
+    protocol::Screen,
+    renderer::Renderer,
+    sandbox,
+};
+use android::Android;
+pub use capture::Capture;
+use capture::Monitor;
+use linux::Linux;
+
+enum Input {
+    Sandbox,
+    Linux(Box<Linux>),
+    Android(Android),
+    Disabled,
+}
+
+pub struct Backend {
+    pub screen: Screen,
+    pub capture: Capture,
+    pub renderer: Option<Renderer>,
+    input: Input,
+    pub step: u8,
+}
+
+impl Backend {
+    pub async fn open(opts: &Options) -> Result<Self> {
+        let (mut screen, capture, renderer, input) = match opts.mode {
+            Mode::Sandbox => {
+                let renderer = Renderer::sandbox()?;
+                (
+                    sandbox::SCREEN,
+                    Capture::Sandbox(renderer.clone()),
+                    Some(renderer),
+                    Input::Sandbox,
+                )
+            }
+            Mode::Linux => {
+                let monitor = Monitor::detect().await?;
+                let renderer = if !opts.no_overlay {
+                    match Renderer::wayland(monitor.screen, monitor.output.clone()).await {
+                        Ok(renderer) => {
+                            println!("[OVERLAY] Wayland layer ready");
+                            Some(renderer)
+                        }
+                        Err(e) => {
+                            eprintln!("[OVERLAY] Unavailable: {e:#}");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let capture = Capture::Linux(monitor.clone());
+                let screen = monitor.screen;
+                let input = if opts.live_input {
+                    Input::Linux(Box::new(Linux::new(monitor)))
+                } else {
+                    Input::Disabled
+                };
+                (screen, capture, renderer, input)
+            }
+            Mode::Android => {
+                let dimensions = Arc::new(RwLock::new((0, 0)));
+                let screen = android::SCREEN;
+                let capture = Capture::Android(screen, dimensions.clone());
+                let input = if opts.live_input {
+                    Input::Android(Android {
+                        cursor: Cursor::center(screen),
+                        dimensions,
+                    })
+                } else {
+                    Input::Disabled
+                };
+                (screen, capture, None, input)
+            }
+        };
+        screen.ink = renderer.is_some();
+        Ok(Self {
+            screen,
+            capture,
+            renderer,
+            input,
+            step: 1,
+        })
+    }
+
+    pub fn modifiers(&self) -> &[String] {
+        if let Input::Linux(linux) = &self.input {
+            &linux.modifiers
+        } else {
+            &[]
+        }
+    }
+
+    pub async fn status(&self, text: &str, tone: Tone) {
+        if let Some(renderer) = &self.renderer
+            && let Err(e) = renderer.status(text, tone).await
+        {
+            eprintln!("[OVERLAY] Status failed: {e:#}");
+        }
+    }
+
+    pub async fn execute(&mut self, cmd: &Value) -> Result<()> {
+        let kind = cmd["type"].as_str().context("Missing command type")?;
+        if is_drawing(kind) {
+            self.renderer
+                .as_ref()
+                .context("Overlay unavailable")?
+                .apply(cmd)
+                .await?;
+            return Ok(());
+        }
+        match kind {
+            "computer.stop" | "computer.hangup" => return Ok(()),
+            "computer.wait" | "computer.sleep" => {
+                let seconds = cmd["duration"]
+                    .as_f64()
+                    .or_else(|| cmd["seconds"].as_f64())
+                    .unwrap_or_else(|| {
+                        cmd["ms"].as_f64().unwrap_or(if kind == "computer.sleep" {
+                            100.0
+                        } else {
+                            250.0
+                        }) / 1000.0
+                    });
+                sleep(Duration::from_secs_f64(seconds.clamp(0.0, 2.0))).await;
+                return Ok(());
+            }
+            "computer.confirm" => {
+                let title = cmd["title"]
+                    .as_str()
+                    .or_else(|| cmd["text"].as_str())
+                    .unwrap_or("Action confirmation requested");
+                self.status(&format!("Confirm: {title}"), Tone::Warning)
+                    .await;
+                bail!("Human confirmation required");
+            }
+            "computer.confirm.cancel" => {
+                self.status("", Tone::Info).await;
+                return Ok(());
+            }
+            _ => {}
+        }
+        match &mut self.input {
+            Input::Sandbox => {
+                self.step = self
+                    .renderer
+                    .as_ref()
+                    .context("Sandbox missing")?
+                    .apply(cmd)
+                    .await?
+            }
+            Input::Disabled => println!("[DRY-RUN] {kind}"),
+            Input::Linux(linux) => linux.execute(kind, cmd).await?,
+            Input::Android(android) => android.execute(kind, cmd).await?,
+        }
+        Ok(())
+    }
+
+    pub async fn reset(&mut self) {
+        if let Input::Linux(linux) = &mut self.input {
+            linux.reset().await;
+        }
+        if let Some(renderer) = &self.renderer {
+            if let Err(e) = renderer.apply(&json!({"type":"annotations.clear"})).await {
+                eprintln!("[OVERLAY] Clear failed: {e:#}");
+            }
+            self.status("", Tone::Info).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[tokio::test]
+    async fn disabled_input_accepts_ink_but_cannot_advance_the_fake_desktop() -> Result<()> {
+        let opts = Options::parse_from(["freefall"]);
+        let mut desktop = Backend::open(&opts).await?;
+        desktop.input = Input::Disabled;
+        desktop
+            .execute(&json!({"type":"computer.click","x":310,"y":360}))
+            .await?;
+        desktop
+            .execute(&json!({"type":"computer.text","text":"never type"}))
+            .await?;
+        desktop
+            .execute(
+                &json!({"type":"computer.ink","tool":"text1","text":"Here","points":["100,100"]}),
+            )
+            .await?;
+        let frame = image::load_from_memory(&desktop.capture.jpeg().await?)?.to_rgb8();
+        assert!(frame.get_pixel(310, 330)[1] > 145);
+        assert!(frame.get_pixel(310, 330)[0] < 100);
+        assert!(
+            desktop
+                .execute(&json!({"type":"computer.confirm","title":"Continue?"}))
+                .await
+                .is_err()
+        );
+        desktop.reset().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn adb_is_dry_by_default_with_no_drawing() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--mode", "android"]);
+        let mut device = Backend::open(&opts).await?;
+        assert!(matches!(device.input, Input::Disabled));
+        assert!(!device.screen.ink);
+        device.execute(&json!({"type":"computer.click"})).await?;
+        assert!(
+            device
+                .execute(&json!({"type":"computer.ink"}))
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+}

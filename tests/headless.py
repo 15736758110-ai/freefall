@@ -117,9 +117,24 @@ def ocr(image, mode=7):
     return " ".join(text.decode().strip().split())
 
 
-def check_box(mask, points):
-    from freefall.ink import ink_point
+def ink_point(value, last=None):
+    # Decode trace coordinates independently of the renderer under test.
+    if isinstance(value, str):
+        value = value.split(",")
+    elif isinstance(value, dict):
+        value = [value["x"], value["y"]]
+    point = []
+    for i, axis in enumerate(value):
+        if isinstance(axis, dict):
+            relative = "relative" in axis
+            axis = axis["relative" if relative else "absolute"]
+        else:
+            relative = isinstance(axis, str) and axis.strip().startswith(("+", "-"))
+        point.append(float(axis) + (last[i] if relative else 0))
+    return point
 
+
+def check_box(mask, points):
     coords = []
     for value in points:
         coords.append(ink_point(value, coords[-1] if coords else None))
@@ -137,8 +152,6 @@ def check_box(mask, points):
 
 
 def check_label(mask, label, expected):
-    from freefall.ink import ink_point
-
     x, y = map(round, ink_point(label["points"][0]))
     size = int(label["size"])
     region = mask.crop(
@@ -168,18 +181,40 @@ def read_result(frame):
 
 
 async def offline(output):
-    from test_ink import BOX, LABEL
-
-    from freefall.cli import LinuxDesktopBackend
-
-    backend = LinuxDesktopBackend(dry_run=False)
+    box = {
+        "type": "computer.ink",
+        "tool": "pen",
+        "color": "cyan",
+        "size": 6,
+        "points": ["156,288", "464,288", "464,436", "156,436", "156,288"],
+    }
+    label = {
+        "type": "computer.ink",
+        "tool": "text1",
+        "color": "cyan",
+        "size": 28,
+        "points": ["160,250"],
+        "text": "Hello World",
+    }
+    driver = await asyncio.create_subprocess_exec(
+        ROOT / "native/target/release/examples/replay",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+    )
 
     async def perform(command):
-        status, error = await backend.execute_command(command)
-        require(status == "succeeded", f"{command}: {error}")
+        driver.stdin.write(json.dumps(command).encode() + b"\n")
+        await driver.stdin.drain()
+        async with asyncio.timeout(15):
+            while line := await driver.stdout.readline():
+                if line.startswith(b"{"):
+                    result = json.loads(line)
+                    require(result["ok"], f"{command}: {result.get('error')}")
+                    return
+                print(line.decode().rstrip(), flush=True)
+        raise RuntimeError(f"Replay exited before replying to {command}")
 
     try:
-        require(backend.sway and backend.supports_ink, "Sway and layer shell are required")
         for i, app in enumerate(APPS, 1):
             run("swaymsg", "workspace", str(i))
             await perform({"type": "computer.hotkey", "name": "spotlight"})
@@ -225,7 +260,7 @@ async def offline(output):
                 print("Verified drag selection, replacement, Ctrl+Home and both scroll directions", flush=True)
             else:
                 await asyncio.sleep(0.2)
-                await perform({**BOX, "points": ["120,550", "140,550"], "size": 36})
+                await perform({**box, "points": ["120,550", "140,550"], "size": 36})
                 await asyncio.sleep(0.15)
                 require(cyan(capture()).getpixel((130, 550)), "Missing ink over calculator button 1")
                 await perform({"type": "computer.move", "x": {"absolute": 130}, "y": {"absolute": 550}})
@@ -243,20 +278,26 @@ async def offline(output):
 
         await asyncio.sleep(0.2)
         before = capture()
-        await perform(BOX)
-        await perform(LABEL)
+        await perform(box)
+        await perform(label)
         await asyncio.sleep(0.15)
         frame = capture()
         frame.save(output / "ink.png")
         mask = cyan(frame)
-        check_box(mask, BOX["points"])
-        check_label(mask, LABEL, "Hello World")
+        check_box(mask, box["points"])
+        check_label(mask, label, "Hello World")
         await perform({"type": "annotations.clear"})
         await asyncio.sleep(0.15)
         diff = ImageChops.difference(capture(), before)
         require(not diff.crop((130, 240, 500, 460)).getbbox(), "Clear left marks")
     finally:
-        backend.close()
+        driver.stdin.close()
+        try:
+            require(await asyncio.wait_for(driver.wait(), 4) == 0, "Replay failed")
+        except TimeoutError:
+            driver.kill()
+            await driver.wait()
+            raise
 
 
 def trace_events(path):
@@ -282,8 +323,6 @@ def verified_commands(events):
 
 
 def check_screen(output, events, app, label, edited):
-    from freefall.ink import ink_point
-
     commands = [u["command"] for u in ready_updates(events)]
     strokes = [c for c in commands if c.get("tool", "").startswith("pen")]
     labels = [c for c in commands if c.get("tool") == "text1" and c.get("text", "").upper() == label]
@@ -462,8 +501,6 @@ def read_overlay(frame, before, cleared):
 
 
 def check_guide(frame, cleared, commands):
-    from freefall.ink import ink_point
-
     strokes = [cmd for cmd in commands if cmd.get("tool", "").startswith("pen")]
     labels = [cmd for cmd in commands if cmd.get("tool") == "text1" and cmd["text"].upper() == "RINGS"]
     require(strokes and labels, "Missing box or RINGS label")

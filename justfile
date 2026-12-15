@@ -31,6 +31,7 @@ build-native:
 
 # Verify apps, typing and ink on a private Wayland display, without a service connection
 test-headless *args: build-native
+    cargo build --release --locked --manifest-path native/Cargo.toml --example replay
     nix develop .#headless --command python3 tests/headless.py {{args}}
 
 # Exercise the browser controls, pending permissions, signaling cancellation and cleanup
