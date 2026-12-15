@@ -28,7 +28,7 @@
 | **Linux — Sway** *(Wayland)* | `grim` | `wlr-layer-shell` + fractional scaling | Compositor-scoped `freefall-wayland` + `wtype` | PulseAudio / PipeWire-Pulse (`pacat`) |
 | **Linux — KDE Plasma** *(Wayland)* | XDG Desktop Portal `ScreenCast` + PipeWire (`restore_token`) | `wlr-layer-shell` (`xdg-output` monitor matching + fractional scaling) | Combined `RemoteDesktop` + `libei` (EIS) with D-Bus fallback; KRunner & KWin hotkeys | PulseAudio / PipeWire-Pulse (`pacat`) |
 | **Linux — GNOME** *(Wayland)* | XDG Desktop Portal `ScreenCast` + PipeWire (`restore_token`) | Optional GNOME Shell 45–50 extension (`freefall --install-gnome-extension`) | Combined `RemoteDesktop` + `libei` (EIS) with D-Bus fallback; GNOME Overview & workspace hotkeys | PulseAudio / PipeWire-Pulse (`pacat`) |
-| **Linux — X11** | `xcap` (primary monitor) | Not available | XTest (`enigo`) | PulseAudio / PipeWire-Pulse (`pacat`) |
+| **Linux — X11** | `xcap` (primary monitor) | X SHAPE 1.1 with a transparent, input-free window | XTest (`enigo`) | PulseAudio / PipeWire-Pulse (`pacat`) |
 | **Windows** *(x86_64)* | `xcap` (primary monitor) | Native Win32 layered window (`WS_EX_LAYERED \| WS_EX_TRANSPARENT`) | `enigo` (SendInput) | Native WASAPI (`cpal`) |
 | **Android** *(ADB)* | `adb exec-out screencap` (540×1200 portrait) | Not available | `adb shell input` (taps, swipes, ASCII text, nav keys) | — |
 | **Sandbox** *(default)* | Built-in synthetic two-button desktop (pure Rust) | Rendered directly into the sandbox stream | Virtual pointer, keyboard, and buttons | Optional |

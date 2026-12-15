@@ -19,6 +19,8 @@ mod renderer;
 mod sandbox;
 pub mod session;
 pub mod wake;
+#[cfg(target_os = "linux")]
+mod x11_overlay;
 
 #[cfg(unix)]
 async fn interrupt() -> anyhow::Result<()> {

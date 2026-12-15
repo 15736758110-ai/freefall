@@ -1,5 +1,5 @@
 //! Native floating desktop control bar (`--bar`) driven by `eframe` / `egui`.
-//! Drives Freefall's native Rust WebRTC pipeline and Wayland click-through overlay
+//! Drives Freefall's native Rust WebRTC pipeline and desktop click-through overlay
 //! directly, without requiring Chrome.
 use std::{
     collections::VecDeque,
@@ -800,12 +800,11 @@ fn spawn_driver(
                                 continue;
                             }
                             if let Some(session) = &active {
-                                let _ = session.control.send(ControlCommand::TestOverlay).await;
-                                emit_session(
-                                    &events,
-                                    &repaint,
-                                    SessionEvent::Log("Drew test overlay on active session".into()),
-                                );
+                                if session.control.send(ControlCommand::TestOverlay).await.is_err() {
+                                    emit_session(&events, &repaint, SessionEvent::Log(
+                                        "Overlay test failed: session ended".into()
+                                    ));
+                                }
                                 continue;
                             }
                             if preview.is_none() {

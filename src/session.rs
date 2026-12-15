@@ -447,7 +447,9 @@ impl Session<'_> {
                             }
                         }
                     } else {
-                        self.notify(SessionEvent::Log("Overlay unavailable".into()));
+                        self.notify(SessionEvent::Log(
+                            "Overlay test failed: no desktop overlay available".into(),
+                        ));
                     }
                 }
                 ControlCommand::SubmitText(text) => {
