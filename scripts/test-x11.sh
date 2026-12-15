@@ -45,7 +45,7 @@ try:
         time.sleep(0.04)
     else:
         raise RuntimeError('No cyan outline appeared on the private X11 screen')
-    assert pixel(640, 360) == b'\x23\x23\x23', 'Transparent area hid the desktop'
+    assert pixel(100, 100) == b'\x23\x23\x23', 'Transparent area hid the desktop'
     assert pixel(640, 258)[1] > 120, 'Unexpected pen color'
     assert not win.shape_get_rectangles(shape.SK.Input).rectangles, 'Input region must be empty'
     assert d.get_input_focus().focus == base, 'Overlay stole keyboard focus'

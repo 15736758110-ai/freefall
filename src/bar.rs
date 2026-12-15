@@ -815,9 +815,11 @@ fn spawn_driver(
                             }
                             if let Some(session) = &active {
                                 if session.control.send(ControlCommand::TestOverlay).await.is_err() {
-                                    emit_session(&events, &repaint, SessionEvent::Log(
-                                        "Overlay test failed: session ended".into()
-                                    ));
+                                    emit_session(
+                                        &events,
+                                        &repaint,
+                                        SessionEvent::Log("Overlay test failed: session ended".into()),
+                                    );
                                 }
                                 continue;
                             }
@@ -850,19 +852,14 @@ fn spawn_driver(
                                     .renderer
                                     .status("freefall Overlay Test — click right through", Tone::Info)
                                     .await;
-                                let mut ok = true;
-                                for cmd in demo::sample_overlay_commands(p.screen) {
-                                    if let Err(e) = p.renderer.apply(&cmd).await {
-                                        emit_session(
-                                            &events,
-                                            &repaint,
-                                            SessionEvent::Log(format!("Test overlay error: {e:#}")),
-                                        );
-                                        ok = false;
-                                        break;
-                                    }
-                                }
-                                if ok {
+                                if let Err(e) = demo::draw_sample_overlay(&p.renderer, p.screen).await {
+                                    emit_session(
+                                        &events,
+                                        &repaint,
+                                        SessionEvent::Log(format!("Overlay test failed: {e:#}")),
+                                    );
+                                    drop_preview(&mut preview).await;
+                                } else {
                                     emit_session(
                                         &events,
                                         &repaint,

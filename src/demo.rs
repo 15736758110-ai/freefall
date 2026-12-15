@@ -73,6 +73,13 @@ pub fn sample_overlay_commands(screen: Screen) -> Vec<Value> {
     ]
 }
 
+pub(crate) async fn draw_sample_overlay(renderer: &Renderer, screen: Screen) -> Result<()> {
+    for cmd in sample_overlay_commands(screen) {
+        renderer.apply(&cmd).await?;
+    }
+    Ok(())
+}
+
 /// Build the scripted ~9s demo command sequence scaled to `screen`.
 pub fn script(screen: Screen) -> Vec<DemoStep> {
     let cx = screen.width as i32 / 2;
@@ -217,8 +224,8 @@ pub fn script(screen: Screen) -> Vec<DemoStep> {
     ]
 }
 
-/// Open a safe, input-free desktop click-through overlay when available,
-/// falling back to the offline sandbox renderer otherwise.
+/// Open a click-through overlay or an offline sandbox. Report X11 startup
+/// failures so a broken or unsafe overlay cannot pass a desktop test.
 pub async fn open_preview_renderer(opts: &Options) -> Result<(Renderer, Screen, bool)> {
     if !opts.no_overlay && opts.mode != Mode::Android {
         #[cfg(windows)]
@@ -233,7 +240,7 @@ pub async fn open_preview_renderer(opts: &Options) -> Result<(Renderer, Screen, 
             }
         }
         #[cfg(not(windows))]
-        if env::var_os("WAYLAND_DISPLAY").is_some()
+        if env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
             || (cfg!(target_os = "linux") && env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()))
         {
             let mut linux_opts = opts.clone();
