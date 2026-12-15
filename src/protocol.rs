@@ -1,18 +1,18 @@
-//! Signaling and data-channel messages. Only this process reads the account file.
+//! Signaling and data-channel messages. Only this process reads account credentials.
 use std::env;
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Write};
+use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, ensure};
-use reqwest::{Client, StatusCode, header, redirect::Policy};
-use serde::Deserialize;
+use anyhow::{Context, Result, anyhow};
+use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::auth::{self, Credentials};
 use crate::options::{Mode, Options, chrome, executable, ydotool_socket};
 
 #[derive(Clone, Copy, Debug)]
@@ -61,59 +61,138 @@ impl Screen {
     }
 }
 
-#[derive(Deserialize)]
-struct Account {
-    tokens: Tokens,
+fn detect_display_mode(
+    xdg_session_type: Option<&str>,
+    wayland_display: Option<&str>,
+    display: Option<&str>,
+    hyprland: bool,
+    sway: bool,
+) -> String {
+    let wayland = wayland_display.is_some_and(|v| !v.is_empty());
+    let x11 = display.is_some_and(|v| !v.is_empty());
+    if sway {
+        "Sway (Wayland)".to_owned()
+    } else if hyprland {
+        "Hyprland (Wayland)".to_owned()
+    } else if wayland && x11 {
+        "Wayland (generic, XWayland set)".to_owned()
+    } else if wayland {
+        "Wayland (generic)".to_owned()
+    } else if x11 {
+        "X11".to_owned()
+    } else if let Some(kind) = xdg_session_type.filter(|v| !v.is_empty()) {
+        format!("headless (XDG_SESSION_TYPE={kind})")
+    } else {
+        "headless (no display)".to_owned()
+    }
 }
 
-#[derive(Deserialize)]
-struct Tokens {
-    access_token: String,
-    account_id: String,
+fn format_endpoint_error(creds: &Credentials, status: StatusCode, body: &str) -> String {
+    let collapsed = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let redacted = creds.redact(&collapsed);
+    if redacted.is_empty() {
+        return format!("HTTP {status}");
+    }
+    const MAX_LEN: usize = 200;
+    let snippet = if redacted.chars().count() > MAX_LEN {
+        let truncated: String = redacted.chars().take(MAX_LEN).collect();
+        format!("{truncated}...")
+    } else {
+        redacted
+    };
+    format!("HTTP {status}: {snippet}")
 }
 
-fn account_client() -> Result<Client> {
-    let home = env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
-        .context("Set HOME or CODEX_HOME")?;
-    let file = File::open(home.join("auth.json"))
-        .context("Cannot open Codex auth.json. Sign in to Codex first")?;
-    let Account { tokens } = serde_json::from_reader(BufReader::new(file))
-        .context("Missing or invalid ChatGPT login in Codex auth.json")?;
-    ensure!(
-        !tokens.access_token.is_empty() && !tokens.account_id.is_empty(),
-        "Incomplete Codex account"
-    );
-    let mut auth = header::HeaderValue::from_str(&format!("Bearer {}", tokens.access_token))?;
-    auth.set_sensitive(true);
-    let mut headers = header::HeaderMap::new();
-    headers.insert(header::AUTHORIZATION, auth);
-    headers.insert("chatgpt-account-id", tokens.account_id.parse()?);
-    headers.insert("oai-client-version", "26.1213.1002518".parse()?);
-    headers.insert(header::ACCEPT, "application/json".parse()?);
-    Ok(Client::builder()
-        .https_only(true)
-        .default_headers(headers)
-        .user_agent("Skydive/1.0 (macOS) SkydiveEvents/1")
-        .redirect(Policy::none())
-        .timeout(Duration::from_secs(20))
-        .build()?)
+async fn probe_endpoint(http: &Client, creds: &Credentials, path: &str) -> String {
+    let mut request = http
+        .get(format!("https://chatgpt.com/backend-api/{path}"))
+        .timeout(Duration::from_secs(15));
+    if path == "tbo/primary" {
+        request = request.header("X-OpenAI-Product-Sku", "aeon");
+    }
+    let response = match request.send().await {
+        Ok(resp) => resp,
+        Err(e) => return creds.redact(&e.to_string()),
+    };
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return format_endpoint_error(creds, status, &body);
+    }
+    let data = match response.json::<Value>().await {
+        Ok(data) => data,
+        Err(e) => return creds.redact(&e.to_string()),
+    };
+    let summary = if path == "wham/usage" {
+        let limits = &data["rate_limit"];
+        format!(
+            "plan={} used={}% limit_reached={} balance={}",
+            data["plan_type"],
+            limits["primary_window"]["used_percent"],
+            limits["limit_reached"],
+            data["credits"]["balance"]
+        )
+    } else {
+        format!("available={}", data["selection"]["available"])
+    };
+    creds.redact(&summary)
 }
 
 pub async fn probe() -> Result<()> {
-    println!("=== freefall Probe (account checks only, no WebRTC session) ===");
-    for key in ["WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE", "SWAYSOCK"] {
-        println!(
-            "  {key}: {}",
-            if env::var_os(key).is_some() {
-                "set"
-            } else {
-                "unset"
-            }
-        );
-    }
-    if env::var_os("WAYLAND_DISPLAY").is_some() {
+    println!("=== freefall Probe (local diagnostics and account checks, no WebRTC session) ===");
+
+    let xdg_session_type = env::var("XDG_SESSION_TYPE").ok().filter(|v| !v.is_empty());
+    let wayland_display = env::var("WAYLAND_DISPLAY").ok().filter(|v| !v.is_empty());
+    let display = env::var("DISPLAY").ok().filter(|v| !v.is_empty());
+    let hyprland = env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty());
+    let sway = env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty());
+    let display_mode = detect_display_mode(
+        xdg_session_type.as_deref(),
+        wayland_display.as_deref(),
+        display.as_deref(),
+        hyprland,
+        sway,
+    );
+
+    println!("[System & Display]");
+    println!(
+        "  {:28}: {}/{}",
+        "os/arch",
+        env::consts::OS,
+        env::consts::ARCH
+    );
+    println!("  {:28}: {display_mode}", "display_mode");
+    println!(
+        "  {:28}: {}",
+        "XDG_SESSION_TYPE",
+        xdg_session_type.as_deref().unwrap_or("unset")
+    );
+    println!(
+        "  {:28}: {}",
+        "WAYLAND_DISPLAY",
+        wayland_display
+            .as_deref()
+            .map_or_else(|| "unset".to_owned(), |v| format!("set ({v})"))
+    );
+    println!(
+        "  {:28}: {}",
+        "DISPLAY",
+        display
+            .as_deref()
+            .map_or_else(|| "unset".to_owned(), |v| format!("set ({v})"))
+    );
+    println!(
+        "  {:28}: {}",
+        "HYPRLAND_INSTANCE_SIGNATURE",
+        if hyprland { "set" } else { "unset" }
+    );
+    println!(
+        "  {:28}: {}",
+        "SWAYSOCK",
+        if sway { "set" } else { "unset" }
+    );
+
+    if wayland_display.is_some() {
         let (tx, rx) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || {
             let _ = tx.send(crate::overlay::layer_shell_version());
@@ -124,24 +203,32 @@ pub async fn probe() -> Result<()> {
             Ok(Err(_)) => "probe failed".into(),
             Err(_) => "compositor timed out".into(),
         };
-        println!("  wlr-layer-shell : {layer}");
+        println!("  {:28}: {layer}", "wlr-layer-shell");
+    } else {
+        println!("  {:28}: skipped (no Wayland display)", "wlr-layer-shell");
     }
+
+    println!("[Helpers]");
     for name in ["freefall-rtc", "freefall-wayland"] {
         match crate::process::sibling(name) {
             Ok(path) => println!("  {name:16}: {}", path.display()),
             Err(e) => println!("  {name:16}: {e}"),
         }
     }
+
+    println!("[Tools]");
     for tool in [
         "grim",
         "hyprctl",
         "ydotool",
         "wtype",
+        "xdotool",
         "dms",
         "fuzzel",
         "adb",
         "pacat",
         "espeak-ng",
+        "codex",
         "chrome",
     ] {
         let path = if tool == "chrome" {
@@ -155,43 +242,52 @@ pub async fn probe() -> Result<()> {
         );
     }
     println!(
-        "  YDOTOOL_SOCKET: {}",
+        "  {:16}: {}",
+        "YDOTOOL_SOCKET",
         ydotool_socket()
             .as_deref()
             .unwrap_or(Path::new("(none)"))
             .display()
     );
-    let http = account_client()?;
+
+    println!("[Account]");
+    let creds = match auth::resolve().await {
+        Ok(creds) => creds,
+        Err(e) => {
+            let hint = format!(
+                "Run `freefall --login` or `codex login`, or set {}.",
+                auth::ENV_ACCESS_TOKEN
+            );
+            let msg = format!("{e:#}");
+            let reason = msg
+                .strip_suffix(&format!(" {hint}"))
+                .unwrap_or(&msg)
+                .trim_end_matches('.');
+            println!("  {:16}: missing ({reason})", "auth");
+            println!("  {:16}: {hint}", "hint");
+            return Ok(());
+        }
+    };
+    println!("  {:16}: {}", "auth", creds.source());
+    println!(
+        "  {:16}: {}",
+        "account_id",
+        creds.account_id().unwrap_or("(not set)")
+    );
+    let http = match creds.client() {
+        Ok(client) => client,
+        Err(e) => {
+            println!(
+                "  {:16}: {}",
+                "http_client",
+                creds.redact(&format!("{e:#}"))
+            );
+            return Ok(());
+        }
+    };
     for path in ["wham/usage", "tbo/primary"] {
-        let mut request = http
-            .get(format!("https://chatgpt.com/backend-api/{path}"))
-            .timeout(Duration::from_secs(15));
-        if path == "tbo/primary" {
-            request = request.header("X-OpenAI-Product-Sku", "aeon");
-        }
-        let reply = async {
-            request
-                .send()
-                .await?
-                .error_for_status()?
-                .json::<Value>()
-                .await
-        }
-        .await;
-        match reply {
-            Ok(data) if path == "wham/usage" => {
-                let limits = &data["rate_limit"];
-                println!(
-                    "  {path:16}: plan={} used={}% limit_reached={} balance={}",
-                    data["plan_type"],
-                    limits["primary_window"]["used_percent"],
-                    limits["limit_reached"],
-                    data["credits"]["balance"]
-                );
-            }
-            Ok(data) => println!("  {path:16}: available={}", data["selection"]["available"]),
-            Err(e) => println!("  {path:16}: {e}"),
-        }
+        let summary = probe_endpoint(&http, &creds, path).await;
+        println!("  {path:16}: {summary}");
     }
     Ok(())
 }
@@ -232,16 +328,23 @@ pub async fn signal(
     trace: &Trace,
     sdp: &str,
 ) -> Result<(StatusCode, String)> {
-    let http = account_client()?;
+    let creds = auth::resolve().await?;
+    let http = creds.client()?;
     trace.record("start", &json!({"mode":opts.mode, "transport":opts.transport(), "prompt":opts.prompt(), "ink":screen.ink}));
-    let reply = http.post("https://chatgpt.com/realtime/sd")
+    let reply = http
+        .post("https://chatgpt.com/realtime/sd")
         .json(&json!({"session":screen.session(opts),"transport":{"type":"webrtc","dcid":0,"sdp":sdp}}))
-        .send().await.context("Submitting the WebRTC offer")?;
+        .send()
+        .await
+        .map_err(|e| anyhow!("Submitting the WebRTC offer: {}", creds.redact(&e.to_string())))?;
     let status = reply.status();
     if !status.is_success() {
         return Ok((status, String::new()));
     }
-    let body: Value = reply.json().await?;
+    let body: Value = reply
+        .json()
+        .await
+        .map_err(|e| anyhow!("Reading WebRTC answer: {}", creds.redact(&e.to_string())))?;
     let sdp = body["transport"]["sdp"]
         .as_str()
         .context("Missing SDP answer")?;
@@ -386,5 +489,61 @@ mod tests {
         let text = text_event("hello");
         assert!(text["event_id"].as_str().unwrap().starts_with("evt_"));
         assert_ne!(text["event_id"], ack["event_id"]);
+    }
+
+    #[test]
+    fn display_mode_detection_covers_compositors_x11_and_headless() {
+        assert_eq!(
+            detect_display_mode(Some("wayland"), Some("wayland-1"), None, false, true),
+            "Sway (Wayland)"
+        );
+        assert_eq!(
+            detect_display_mode(Some("wayland"), Some("wayland-1"), Some(":0"), true, false),
+            "Hyprland (Wayland)"
+        );
+        assert_eq!(
+            detect_display_mode(Some("wayland"), Some("wayland-0"), None, false, false),
+            "Wayland (generic)"
+        );
+        assert_eq!(
+            detect_display_mode(Some("wayland"), Some("wayland-0"), Some(":0"), false, false),
+            "Wayland (generic, XWayland set)"
+        );
+        assert_eq!(
+            detect_display_mode(Some("x11"), None, Some(":0"), false, false),
+            "X11"
+        );
+        assert_eq!(
+            detect_display_mode(Some("tty"), None, None, false, false),
+            "headless (XDG_SESSION_TYPE=tty)"
+        );
+        assert_eq!(
+            detect_display_mode(None, None, None, false, false),
+            "headless (no display)"
+        );
+    }
+
+    #[test]
+    fn endpoint_error_formatting_redacts_token_and_truncates_safely() {
+        let creds = Credentials::new("secret-jwt-token-xyz", None, auth::AuthSource::Env);
+        let msg = format_endpoint_error(
+            &creds,
+            StatusCode::UNAUTHORIZED,
+            "{\n  \"error\": \"invalid bearer secret-jwt-token-xyz\"\n}",
+        );
+        assert!(msg.starts_with("HTTP 401 Unauthorized: "));
+        assert!(msg.contains("<redacted>"));
+        assert!(!msg.contains("secret-jwt-token-xyz"));
+        assert!(!msg.contains('\n'));
+
+        assert_eq!(
+            format_endpoint_error(&creds, StatusCode::FORBIDDEN, "   \n  "),
+            "HTTP 403 Forbidden"
+        );
+
+        let long_utf8 = format!("prefix {} {}", "é".repeat(250), creds.access_token());
+        let truncated = format_endpoint_error(&creds, StatusCode::BAD_GATEWAY, &long_utf8);
+        assert!(truncated.ends_with("..."));
+        assert!(!truncated.contains("secret-jwt-token-xyz"));
     }
 }

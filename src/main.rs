@@ -1,6 +1,7 @@
 use anyhow::Result;
 use clap::Parser;
 use freefall::{
+    auth,
     backend::Backend,
     options::{Options, Transport},
     protocol::{self, Trace},
@@ -9,6 +10,9 @@ use std::process::ExitCode;
 
 async fn run(opts: Options) -> Result<()> {
     opts.validate()?;
+    if opts.login {
+        return auth::login().await;
+    }
     if opts.probe {
         return protocol::probe().await;
     }
