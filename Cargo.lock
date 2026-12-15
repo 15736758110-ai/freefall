@@ -911,7 +911,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "freefall-rtc"
+name = "freefall"
 version = "0.1.0"
 dependencies = [
  "anyhow",

@@ -1,6 +1,6 @@
 # freefall
 
-freefall connects a Linux desktop to Skydive over WebRTC. Ask a question by voice and it can write an answer, draw a box around a control, or erase a mark. The overlay is transparent to clicks and does not take keyboard focus. You can separately give the session permission to type, click, drag and launch apps.
+freefall is a Rust client that connects a Linux desktop to Skydive over WebRTC. Ask a question by voice and it can write an answer, draw a box around a control, or erase a mark. The overlay is transparent to clicks and does not take keyboard focus. You can separately give the session permission to type, click, drag and launch apps.
 
 This is an unofficial client for an undocumented service. You need a signed-in Codex account with Skydive access. A live session sends screen video to the service and consumes account usage, including when keyboard and mouse input are disabled.
 
@@ -36,9 +36,9 @@ nix run . -- --mode linux --live-input --mic --interactive --timeout 300
 
 Only add `--live-input` when you want Skydive to take actions on that desktop. It can interact with other windows and signed-in apps. The same flag works with `--ui`. To draw inside a paint app with the annotation layer disabled, add `--no-overlay`.
 
-- **Linux** uses Wayland capture with grim and GTK layer shell. On Hyprland it targets the output focused at startup. Live control uses hyprctl, wtype, ydotool with a running ydotoold, and the DMS launcher or a fallback such as fuzzel. Sway uses a compositor-scoped Rust input helper. The Sway tests use one display.
+- **Linux** uses grim for capture and draws directly on a Wayland layer-shell surface. On Hyprland it targets the output focused at startup. Live control uses hyprctl, wtype, ydotool with a running ydotoold, and the DMS launcher or a fallback such as fuzzel. Sway uses a compositor-scoped Rust input helper. The Sway tests use one display.
 - **Sandbox** is the default mode. `nix run .` starts a real service session against a generated two-button task without sharing the desktop.
-- **Android** is an experimental ADB backend for screen capture, taps and character input. Desktop overlays and live Android behavior have not been verified on a device.
+- **Android** is an experimental ADB backend for screen capture, taps, printable ASCII text and basic navigation keys. It requires `adb` on PATH and an authorized device. Android has no overlay. Live control has yet to be verified on a device.
 
 ## Diagnostics
 
@@ -48,11 +48,14 @@ Add `--trace /path/to/private/session.jsonl` for timestamped events, command res
 
 ## Develop and verify
 
-The flake bundles the Rust WebRTC and Wayland workers, Python session controller, GTK overlay and capture tools. Enter the development shell from the checkout root before using Cargo. The shell prepares the pinned SCTP dependency in `native/.deps`.
+The Nix package ships three Rust executables. `freefall` owns the session, commands and overlay. It embeds the optional Chrome control page. `freefall-rtc` handles native media and `freefall-wayland` handles Sway input. Keep the workers next to the client when using a local build. Python is only used by the external test drivers.
+
+Enter the development shell from the checkout root before using Cargo. It prepares the pinned SCTP dependency in `.deps`. To build the three executables in `target/release` and also verify the packaged build, run
 
 ```sh
 direnv allow
 direnv exec . just check
+direnv exec . just build-native
 nix build
 ```
 

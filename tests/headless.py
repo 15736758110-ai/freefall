@@ -197,7 +197,7 @@ async def offline(output):
         "text": "Hello World",
     }
     driver = await asyncio.create_subprocess_exec(
-        ROOT / "native/target/release/examples/replay",
+        ROOT / "target/release/examples/replay",
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
     )
@@ -359,7 +359,7 @@ PICTURES = {
 
 def paint(output, args):
     trace = output / "session.jsonl"
-    command = [args.binary] if args.binary else [sys.executable, "-m", "freefall"]
+    command = [args.binary]
     with (output / "session.log").open("wb") as log:
         subprocess.run(
             [
@@ -522,7 +522,7 @@ def check_guide(frame, cleared, commands):
 def spoken_reply(output, args):
     trace = output / "session.jsonl"
     path = output / "session.log"
-    command = [args.binary] if args.binary else [sys.executable, "-m", "freefall"]
+    command = [args.binary]
     command.extend(
         [
             "--mode",
@@ -592,7 +592,7 @@ def spoken_reply(output, args):
 
 def browser_case(output, args):
     trace = output / "session.jsonl"
-    command = [args.binary] if args.binary else [sys.executable, "-m", "freefall"]
+    command = [args.binary]
     with (output / "session.log").open("wb") as log:
         subprocess.run(
             [
@@ -635,7 +635,7 @@ def browser_case(output, args):
 
 def live(output, args, app):
     trace = output / "session.jsonl"
-    command = [args.binary] if args.binary else [sys.executable, "-m", "freefall"]
+    command = [args.binary]
     command.extend(
         [
             "--mode",
@@ -778,9 +778,7 @@ def launch(output, args, app):
             env.pop(key, None)
         if args.live:
             env["CODEX_HOME"] = str(Path(os.environ.get("CODEX_HOME", "~/.codex")).expanduser().resolve())
-        if not args.binary:
-            env["PYTHONPATH"] = str(ROOT / "src")
-            env["PATH"] = f"{ROOT}/native/target/release:{env['PATH']}"
+        env["PATH"] = f"{ROOT}/target/release:{env['PATH']}"
         env.update(
             HOME=tmp,
             XDG_RUNTIME_DIR=tmp,
@@ -835,7 +833,9 @@ def main():
     parser.add_argument("--case", choices=APPS)
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--timeout", type=float)
-    parser.add_argument("--binary", type=Path, help="Test an installed freefall executable")
+    parser.add_argument(
+        "--binary", type=Path, default=ROOT / "target/release/freefall", help="Test an installed freefall executable"
+    )
     parser.add_argument("--artifacts", type=Path, help="Parent directory for private logs and screenshots")
     parser.add_argument("--child", nargs=2, help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -862,7 +862,6 @@ def main():
         parser.error("Use a positive repeat count and a timeout of at most 120 seconds")
     if args.child:
         output, app = args.child
-        sys.path.insert(0, str(ROOT / "src"))
         with (
             desktop(Path(output)),
             demo_windows(Path(output), args.web) if args.web else nullcontext(),

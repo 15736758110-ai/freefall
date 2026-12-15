@@ -25,7 +25,7 @@
           cargo = toolchain;
           rustc = toolchain;
         };
-        manifest = (builtins.fromTOML (builtins.readFile ./native/Cargo.toml)).package;
+        manifest = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).package;
         sctp = pkgs.applyPatches {
           name = "freefall-sctp-0.17.4";
           src = pkgs.fetchurl {
@@ -33,85 +33,58 @@
             url = "https://static.crates.io/crates/webrtc-sctp/webrtc-sctp-0.17.4.crate";
             hash = "sha256-Y2Y+1XP2DvJubPnmzPDxNQ2roewOn8E/m1UhWc7sj5o=";
           };
-          patches = [./native/reserve-stream-zero.patch];
+          patches = [./reserve-stream-zero.patch];
         };
         prepareSctp = ''
           mkdir -p .deps
           ln -sfn ${sctp} .deps/webrtc-sctp
         '';
-        rtc = rustPlatform.buildRustPackage {
+        runtimeTools = with pkgs; [grim wtype fuzzel pulseaudio espeak-ng];
+        buildDeps = with pkgs; [libopus cairo pango];
+        freefall = rustPlatform.buildRustPackage {
           pname = manifest.name;
           inherit (manifest) version;
-          src = ./native;
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./Cargo.toml
+              ./Cargo.lock
+              ./src
+              ./examples
+              ./tests/input.rs
+            ];
+          };
           postPatch = prepareSctp;
-          cargoLock.lockFile = ./native/Cargo.lock;
-          nativeBuildInputs = [pkgs.nasm pkgs.pkg-config];
-          buildInputs = [pkgs.libopus pkgs.cairo pkgs.pango];
+          cargoLock.lockFile = ./Cargo.lock;
+          nativeBuildInputs = [pkgs.nasm pkgs.pkg-config pkgs.makeBinaryWrapper];
+          buildInputs = buildDeps;
           FONTCONFIG_FILE = pkgs.makeFontsConf {fontDirectories = [pkgs.dejavu_fonts];};
+          postFixup = ''
+            wrapProgram "$out/bin/freefall" --prefix PATH : "${pkgs.lib.makeBinPath runtimeTools}"
+          '';
+          meta.mainProgram = "freefall";
         };
-        giDeps = [
-          pkgs.gtk3
-          pkgs.gtk-layer-shell
-          pkgs.gobject-introspection
-          pkgs.pango
-          pkgs.cairo
-          pkgs.gdk-pixbuf
-        ];
-        pythonEnv = python.withPackages (ps: [
-          ps.aiohttp
-          ps.pillow
-          ps.pygobject3
-          ps.pycairo
-        ]);
+        testPython = python.withPackages (ps: [ps.aiohttp ps.pillow]);
         devPackages =
           [
-            pythonEnv
+            testPython
             pkgs.ruff
             pkgs.just
             pkgs.alejandra
             toolchain
             pkgs.nasm
             pkgs.pkg-config
-            pkgs.libopus
-            pkgs.pulseaudio
-            pkgs.espeak-ng
           ]
-          ++ giDeps;
+          ++ buildDeps
+          ++ runtimeTools;
         shellHook = ''
-          if test -f native/reserve-stream-zero.patch; then
-            (cd native && ${prepareSctp})
+          if test -f reserve-stream-zero.patch; then
+            ${prepareSctp}
           fi
-          export GI_TYPELIB_PATH="${pkgs.lib.makeSearchPath "lib/girepository-1.0" giDeps}:''${GI_TYPELIB_PATH:-}"
-          export LD_PRELOAD="${pkgs.gtk-layer-shell}/lib/libgtk-layer-shell.so''${LD_PRELOAD:+:$LD_PRELOAD}"
         '';
       in {
-        packages.freefall-rtc = rtc;
-        packages.default = python.pkgs.buildPythonApplication {
-          pname = "freefall";
-          version = "0.1.0";
-          pyproject = true;
-          src = ./.;
-
-          build-system = [python.pkgs.setuptools];
-          nativeBuildInputs = [pkgs.wrapGAppsHook3 pkgs.gobject-introspection];
-          buildInputs = giDeps;
-          preFixup = ''
-            gappsWrapperArgs+=(
-              --prefix PATH : "${pkgs.lib.makeBinPath [rtc pkgs.grim pkgs.wtype pkgs.fuzzel pkgs.pulseaudio pkgs.espeak-ng]}"
-              --prefix PYTHONPATH : "$out/${python.sitePackages}:${pythonEnv}/${python.sitePackages}"
-              --prefix LD_PRELOAD : "${pkgs.gtk-layer-shell}/lib/libgtk-layer-shell.so"
-            )
-          '';
-          dependencies = [
-            python.pkgs.aiohttp
-            python.pkgs.pillow
-            python.pkgs.pygobject3
-            python.pkgs.pycairo
-          ];
-
-          nativeCheckInputs = [python.pkgs.pytestCheckHook];
-          pythonImportsCheck = ["freefall"];
-        };
+        packages.default = freefall;
+        packages.freefall-rtc = freefall // {meta = freefall.meta // {mainProgram = "freefall-rtc";};};
 
         devShells =
           {
@@ -130,9 +103,6 @@
                     mesonFlags = old.mesonFlags ++ ["-Dwerror=false"];
                   }))
                   pkgs.dbus
-                  pkgs.grim
-                  pkgs.wtype
-                  pkgs.fuzzel
                   pkgs.mousepad
                   pkgs.galculator
                   pkgs.kdePackages.kolourpaint

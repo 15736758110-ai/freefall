@@ -150,8 +150,6 @@ def test_speaker():
                 [
                     "cargo",
                     "test",
-                    "--manifest-path",
-                    "native/Cargo.toml",
                     "--locked",
                     "--bin",
                     "freefall-rtc",

@@ -1,40 +1,36 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-# Format Python, Rust and Nix files
+# Format the client, test drivers and package
 fmt:
-    ruff format src tests
-    cargo fmt --manifest-path native/Cargo.toml --all
+    cargo fmt --all
+    ruff format tests
     alejandra -q flake.nix
 
-# Verify formatting without modifying files
 fmt-check:
-    ruff format --check src tests
-    cargo fmt --manifest-path native/Cargo.toml --all --check
+    cargo fmt --all --check
+    ruff format --check tests
     alejandra --check flake.nix
 
-# Lint the client and transport
 lint:
-    ruff check src tests
-    cargo clippy --manifest-path native/Cargo.toml --locked --all-targets -- -D warnings
+    cargo clippy --locked --all-targets -- -D warnings
+    ruff check tests
 
-# Run offline unit tests
+# Run offline Rust tests, including the simulated input helpers
 test:
-    PYTHONPATH=src python3 -m unittest discover -s tests -v
-    cargo test --manifest-path native/Cargo.toml --locked
+    cargo test --locked
 
-# Run all checks
 check: fmt-check lint test
 
-# Build the native WebRTC worker
+# Build the client and both media and input workers
 build-native:
-    cargo build --release --locked --manifest-path native/Cargo.toml
+    cargo build --release --locked --bins
 
-# Verify apps, typing and ink on a private Wayland display, without a service connection
+# Verify apps, typing and ink on a private Wayland display, without signaling
 test-headless *args: build-native
-    cargo build --release --locked --manifest-path native/Cargo.toml --example replay
+    cargo build --release --locked --example replay
     nix develop .#headless --command python3 tests/headless.py {{args}}
 
-# Exercise the browser controls, pending permissions, signaling cancellation and cleanup
+# Exercise browser controls, pending permissions, signaling cancellation and cleanup
 test-ui *args: build-native
     python3 tests/ui_lifecycle.py {{args}}
 
@@ -48,12 +44,12 @@ test-live *args: build-native
 
 # Run the live two-click sandbox task
 run-sandbox: build-native
-    PATH="$PWD/native/target/release:$PATH" PYTHONPATH=src python3 -m freefall --transport rust
+    target/release/freefall
 
-# Run interactive Chrome UI with live mic + Wayland capture (dry-run by default)
-run-linux-ui port="0":
-    PYTHONPATH=src python3 -m freefall.cli --mode linux --ui --port {{port}}
+# Serve the manual browser UI with Wayland capture and overlays
+run-linux-ui port="0": build-native
+    target/release/freefall --mode linux --ui --port {{port}}
 
-# Run headless Wayland dry-run smoke test
-run-linux-dry:
-    PYTHONPATH=src python3 -m freefall.cli --mode linux --fps 5 --timeout 15 --prompt "Move the mouse to the center of the screen, do not click anything, then stop."
+# Run a brief Wayland session with input disabled
+run-linux-dry: build-native
+    target/release/freefall --mode linux --fps 5 --timeout 15 --prompt "Move the mouse to the center of the screen, do not click anything, then stop."

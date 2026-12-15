@@ -4,7 +4,9 @@ These notes describe what freefall has exercised against the undocumented servic
 
 ## Signaling
 
-The Python controller reads the signed-in Codex account, posts JSON to `https://chatgpt.com/realtime/sd` with bearer authentication and the ChatGPT account ID, and passes the answer SDP to the peer. It does not follow redirects. `--probe` checks account access separately without signaling a session.
+The Rust controller reads the signed-in Codex account, posts JSON to `https://chatgpt.com/realtime/sd` with bearer authentication and the ChatGPT account ID, and passes the answer SDP to the peer. It does not follow redirects. `--probe` checks account access separately without signaling a session.
+
+Both transports share the same Rust command loop. The native worker reads length-prefixed JSON and JPEG on stdin and emits JSON lines on stdout. The optional Chrome page uses a loopback WebSocket for frames and events. Its connection ID allows one same-origin offer while the socket is active. A disconnect cancels pending signaling, releases held input and clears the overlay.
 
 An abbreviated offer for a voice-only question looks like this.
 
@@ -41,7 +43,7 @@ The platform selects the command vocabulary. The context describes the actual di
 
 A remote audio track and `sendrecv` SDP do not establish that speech was sent. The live voice tests received ink responses with zero incoming audio packets. A local loopback test independently verifies decoding and playback. `--speak-labels` is optional local synthesis.
 
-With webrtc-rs 0.17.4 the service can deliver `session.created` before the worker has opened its pre-negotiated channel. The SCTP receive loop then creates the stream as an inbound channel and local open fails with a duplicate stream error. The flake applies [a small client-specific patch](../native/reserve-stream-zero.patch) that reserves stream zero before the reader starts and hands it to the first local open. This depends on freefall always negotiating that stream out of band. The regression test sends a message and waits for its SCTP acknowledgment before opening the local data channel.
+With webrtc-rs 0.17.4 the service can deliver `session.created` before the worker has opened its pre-negotiated channel. The SCTP receive loop then creates the stream as an inbound channel and local open fails with a duplicate stream error. The flake applies [a small client-specific patch](../reserve-stream-zero.patch) that reserves stream zero before the reader starts and hands it to the first local open. This depends on freefall always negotiating that stream out of band. The regression test sends a message and waits for its SCTP acknowledgment before opening the local data channel.
 
 ## Input and visual replies
 
@@ -61,7 +63,7 @@ When the client advertises drawing, `session.created` has returned `style_profil
 
 ## Command delivery
 
-`computer.commands` carries `batch_seq` and `updates`. Only execute updates whose `op` is `ready`. A `begin` or `delta` can arrive in a separate batch. Return one result for each completed command, preserving the IDs and order. Timestamps are integer microseconds since the client's monotonic start.
+`computer.commands` carries `batch_seq` and `updates`. Only execute updates whose `op` is `ready`. A `begin` or `delta` can arrive in a separate batch. The controller tracks command IDs per connection to avoid repeating actions. Return one result for each completed command, preserving the IDs and order. Timestamps are integer microseconds since the client's monotonic start.
 
 ```json
 {

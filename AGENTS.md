@@ -4,11 +4,11 @@ Unofficial Linux and Android client for Skydive.
 
 ## Repository structure
 
-- `src/freefall/cli.py` owns Codex authentication, signaling, dispatch, the local control server and the sandbox, Linux and ADB backends.
-- `src/freefall/transport.py` adapts the native process and the browser WebSocket. `src/freefall/ui.html` owns the Chrome peer and controls.
-- `native/src/main.rs` and `audio.rs` implement H.264, Opus and the negotiated channel. `native/src/bin/freefall-wayland.rs` provides persistent input devices scoped to the selected compositor.
-- `src/freefall/ink.py` renders the shared Cairo and Pango ink surface. `overlay.py` hosts it in a transparent Wayland layer.
-- `docs/protocol.md` records observed service behavior. `tests/headless.py` and `tests/ui_lifecycle.py` exercise private Wayland and browser sessions.
+- `src/main.rs` and `src/options.rs` define the CLI. `src/protocol.rs` owns Codex authentication, signaling, wire messages and traces. `src/session.rs` handles both peers and dispatches commands.
+- `src/native.rs` manages the local WebRTC process. `src/browser.rs` serves the embedded `src/ui.html` controls and the Chrome peer over loopback.
+- `src/bin/freefall-rtc/` implements H.264, Opus and the negotiated channel. `src/bin/freefall-wayland.rs` provides persistent input devices scoped to the selected compositor.
+- `src/backend/` owns capture and input. `src/renderer.rs` keeps Cairo and Pango on a rendering thread. `src/ink.rs` draws on the sandbox or the transparent Wayland layer in `src/overlay.rs`.
+- `docs/protocol.md` records observed service behavior. The Python drivers under `tests/` exercise the compiled Rust binaries on private Wayland, Chrome and audio sessions. `examples/replay.rs` is restricted to private headless Sway.
 - `flake.nix`, `justfile` and `.envrc` provide the Nix development shell, package and test recipes. Enter the shell at the checkout root to prepare the patched SCTP crate before calling Cargo.
 
 ## Invariants

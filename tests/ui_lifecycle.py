@@ -286,7 +286,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--voice", action="store_true")
-    parser.add_argument("--binary", type=Path, default=ROOT / "native/target/release/freefall")
+    parser.add_argument("--binary", type=Path, default=ROOT / "target/release/freefall")
     options = parser.parse_args()
     if options.voice and not options.live:
         parser.error("--voice requires --live")
