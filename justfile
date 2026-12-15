@@ -37,6 +37,10 @@ test-headless *args: build-native
 test-ui *args:
     PYTHONPATH=src python3 tests/ui_lifecycle.py {{args}}
 
+# Decode real loopback Opus packets and measure the tone on a private speaker
+test-audio:
+    python3 tests/voice.py
+
 # Explicitly use the live service on an isolated display
 test-live *args: build-native
     nix develop .#headless --command python3 tests/headless.py --live {{args}}

@@ -355,6 +355,11 @@ mod tests {
         })?;
         let mut sound = Audio::open(&Options {
             output: Some(output.clone()),
+            play: std::env::var("FREEFALL_TEST_SPEAKER").is_ok_and(|socket| {
+                socket.starts_with("unix:")
+                    && std::env::var("PULSE_SERVER").as_deref() == Ok(socket.as_str())
+                    && std::env::var("PULSE_SINK").as_deref() == Ok("readback")
+            }),
             ..Default::default()
         })?;
         let mut settings = SettingEngine::default();

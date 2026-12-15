@@ -121,7 +121,46 @@ def virtual_audio(output):
                         wav.writeframes(samples.tobytes())
                     audible = sum(abs(s) > 300 for s in samples)
                     if audible < 1000:
-                        raise RuntimeError(f"Missing local speech ({audible} active samples)")
-                    print(f"Local speech on isolated output verified ({audible} active samples)", flush=True)
+                        raise RuntimeError(f"Missing audio ({audible} active samples)")
+                    print(f"Isolated speaker output verified ({audible} active samples)", flush=True)
             finally:
                 stop(server)
+
+
+def test_speaker():
+    with tempfile.TemporaryDirectory(prefix="freefall-playback-") as tmp:
+        output = Path(tmp)
+        with virtual_audio(output):
+            subprocess.run(
+                [
+                    "cargo",
+                    "test",
+                    "--manifest-path",
+                    "native/Cargo.toml",
+                    "--locked",
+                    "--bin",
+                    "freefall-rtc",
+                    "opus_over_local_webrtc_reaches_the_wav_sink",
+                    "--",
+                    "--nocapture",
+                ],
+                env={**os.environ, "FREEFALL_TEST_SPEAKER": os.environ["PULSE_SERVER"]},
+                check=True,
+                timeout=120,
+            )
+            time.sleep(0.25)
+        with wave.open(str(output / "readback.wav")) as wav:
+            samples = array.array("h", wav.readframes(wav.getnframes()))
+        active = [i for i, s in enumerate(samples) if abs(s) > 1000]
+        if not active or active[-1] - active[0] < 9600:
+            raise RuntimeError("Less than 200 ms of audible output")
+        tone = samples[active[0] : active[-1]]
+        crossings = sum(a < 0 <= b for a, b in zip(tone, tone[1:]))
+        frequency = crossings * 48000 / len(tone)
+        if not 410 < frequency < 470:
+            raise RuntimeError(f"Expected a 440 Hz tone, heard {frequency:.1f} Hz")
+        print(f"Received Opus through WebRTC and measured {frequency:.1f} Hz at the virtual speaker")
+
+
+if __name__ == "__main__":
+    test_speaker()
