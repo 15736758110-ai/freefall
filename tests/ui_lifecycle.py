@@ -8,12 +8,14 @@ import re
 import shutil
 import subprocess
 import tempfile
+import uuid
 import wave
 from pathlib import Path
 
 from aiohttp import ClientSession
 
 ROOT = Path(__file__).resolve().parents[1]
+RAPID_CONNECTIONS = 10
 
 DRIVER = """
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -45,13 +47,12 @@ async function visibleInk() {
     return false;
   }, 'visible reply ink');
 }
-async function disconnect(s) {
+async function disconnect(s, waitForClose = true) {
   el('disconnectBtn').click();
   check(!current && !el('connectBtn').disabled && el('disconnectBtn').disabled, 'UI still connected');
   check(s.abort.signal.aborted && (!s.pc || s.pc.signalingState === 'closed'), 'Peer still running');
   check(s.tracks.every(t => t.readyState === 'ended'), 'Media still active');
-  await until(() => s.ws.readyState === WebSocket.CLOSED, 'socket close');
-  await wait(150);
+  if (waitForClose) await until(() => s.ws.readyState === WebSocket.CLOSED, 'socket close');
 }
 async function offline() {
   await checkOverlay();
@@ -102,6 +103,14 @@ async function offline() {
   check(last.pc.signalingState === 'closed', 'Session limit left the peer connected');
   check(el('statusPill').textContent.includes('time limit'), 'Missing timeout status');
   check(offers === 3 && canceled === 3, 'Uncanceled offers ' + offers + '/' + canceled);
+  for (let i = 0; i < RAPID_COUNT; ++i) {
+    el('connectBtn').click();
+    const s = current;
+    await until(() => !current || s.pc?.localDescription, 'rapid reconnect');
+    check(current === s, 'Rapid reconnect failed at ' + (i + 1) + ': ' + el('statusPill').textContent);
+    await disconnect(s, i === RAPID_COUNT - 1);
+  }
+  check(offers === canceled, 'Rapid disconnect left an offer running');
 }
 async function live() {
   el('micEnabled').checked = false;
@@ -190,6 +199,23 @@ async def check_origin(client, url):
             raise RuntimeError("Offer allowed without an active connection")
 
 
+async def check_handoff(client, url):
+    def connect():
+        return client.ws_connect(f"{url}ws?id={uuid.uuid4()}", origin=url.rstrip("/"))
+
+    async with asyncio.timeout(5):
+        async with connect() as first:
+            await first.receive_bytes()
+            # Simulate Chrome opening the next socket while the close frame is still in flight.
+            pending = asyncio.ensure_future(connect())
+            await asyncio.wait([pending], timeout=0.1)
+            if pending.done():
+                await pending.result().close()
+                raise RuntimeError("Two simultaneous sessions were allowed")
+        async with await pending as second:
+            await second.receive_bytes()
+
+
 async def exercise(client, tmp, url, driver):
     # Chrome chooses a private debugging port for this disposable profile only.
     active = Path(tmp) / "chrome" / "DevToolsActivePort"
@@ -233,7 +259,7 @@ async def stop(proc):
 
 def check_trace(trace, live, voice):
     events = [json.loads(line) for line in trace.read_text().splitlines()]
-    expected = 1 if voice else 2 if live else 4
+    expected = 1 if voice else 2 if live else 6 + RAPID_CONNECTIONS
     if sum(e["dir"] == "end" for e in events) != expected:
         raise RuntimeError(f"Missing disconnect event in {[e['dir'] for e in events]}")
     if any(e["event"].get("type") == "error" or e["dir"] == "failure" for e in events):
@@ -271,6 +297,7 @@ async def run(live, voice, binary):
         trace = Path(tmp) / "browser.jsonl"
         log = Path(tmp) / "server.log"
         driver = DRIVER.replace("TEST_MODE", "voice" if voice else "live" if live else "offline")
+        driver = driver.replace("RAPID_COUNT", str(RAPID_CONNECTIONS))
         with log.open("wb") as output:
             server = await asyncio.create_subprocess_exec(
                 binary,
@@ -290,6 +317,8 @@ async def run(live, voice, binary):
             url = match.group()
             async with ClientSession() as client:
                 await check_origin(client, url)
+                if not live:
+                    await check_handoff(client, url)
                 proc = await asyncio.create_subprocess_exec(
                     chrome,
                     "--headless=new",

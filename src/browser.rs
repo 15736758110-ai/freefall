@@ -105,10 +105,11 @@ struct App {
 
 type Shared = Arc<App>;
 
-struct Lease(Shared);
+struct Lease(Shared, Uuid);
 impl Drop for Lease {
     fn drop(&mut self) {
-        if let Some(slot) = self.0.active.lock().unwrap().take() {
+        let mut active = self.0.active.lock().unwrap();
+        if let Some(slot) = active.take_if(|slot| slot.id == self.1) {
             slot.cancel.cancel();
         }
     }
@@ -326,17 +327,20 @@ async fn upgrade(
     ws: WebSocketUpgrade,
 ) -> Result<Response, StatusCode> {
     let id = Uuid::parse_str(&query.id).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let backend = app
-        .backend
-        .clone()
-        .try_lock_owned()
-        .map_err(|_| StatusCode::CONFLICT)?;
+    // The next upgrade can arrive before the previous socket's close frame.
+    let backend = tokio::select! {
+        biased;
+        _ = app.stop.cancelled() => return Err(StatusCode::GONE),
+        result = timeout(Duration::from_secs(1), app.backend.clone().lock_owned()) => {
+            result.map_err(|_| StatusCode::CONFLICT)?
+        }
+    };
     *app.active.lock().unwrap() = Some(OfferSlot {
         id,
         cancel: app.stop.child_token(),
         used: false,
     });
-    let lease = Lease(app.clone());
+    let lease = Lease(app.clone(), id);
     Ok(ws
         .max_message_size(1024 * 1024)
         .on_upgrade(move |socket| connection(app, lease, socket, backend)))
