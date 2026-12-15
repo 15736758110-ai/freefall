@@ -28,9 +28,16 @@ use crate::{
 };
 
 pub const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(800);
-const BAR_WIDTH: f32 = 624.0;
 const BAR_HEIGHT_INITIAL: f32 = 163.0;
 const LOG_HEIGHT: f32 = 132.0;
+
+fn bar_width(mode: Mode) -> f32 {
+    if cfg!(target_os = "linux") && mode == Mode::Linux {
+        704.0
+    } else {
+        624.0
+    }
+}
 
 /// Detects two Escape presses within a short window (`Esc Esc` emergency stop).
 #[derive(Clone, Debug)]
@@ -101,6 +108,7 @@ pub enum BarAction {
     Connect {
         prompt: Option<String>,
         mic: bool,
+        system_audio: bool,
         overlay: bool,
         hyprland_bindings: bool,
     },
@@ -109,6 +117,7 @@ pub enum BarAction {
     EmergencyStop,
     SetWakeWord(bool),
     UpdatePrefs {
+        system_audio: bool,
         overlay: bool,
         hyprland_bindings: bool,
     },
@@ -133,6 +142,7 @@ pub struct BarState {
     pub connection: ConnectionState,
     pub prompt_draft: String,
     pub mic: bool,
+    pub system_audio: bool,
     pub wake_word: bool,
     pub wake_ready: bool,
     pub overlay: bool,
@@ -147,6 +157,7 @@ pub struct BarState {
 impl BarState {
     pub fn new(opts: Options) -> Self {
         let mic = opts.mic;
+        let system_audio = opts.system_audio;
         let wake_word = opts.wake_word_enabled();
         let overlay = !opts.no_overlay && opts.mode != Mode::Android;
         let hyprland_bindings = opts.share_hyprland_bindings();
@@ -161,6 +172,7 @@ impl BarState {
             connection: ConnectionState::Disconnected,
             prompt_draft,
             mic,
+            system_audio,
             wake_word,
             wake_ready: false,
             overlay,
@@ -211,6 +223,7 @@ impl BarState {
     pub fn session_options(&self, prompt: Option<String>) -> Options {
         let mut opts = self.base_opts.clone();
         opts.mic = self.mic;
+        opts.system_audio = self.system_audio;
         opts.no_overlay = !self.overlay;
         opts.set_share_hyprland_bindings(self.hyprland_bindings);
         opts.set_prompt(prompt);
@@ -261,6 +274,7 @@ impl BarState {
         Some(BarAction::Connect {
             prompt,
             mic: self.mic,
+            system_audio: self.system_audio,
             overlay: self.overlay,
             hyprland_bindings: self.hyprland_bindings,
         })
@@ -446,6 +460,7 @@ fn start_session(
     trace: &Trace,
     prompt: Option<String>,
     mic: bool,
+    system_audio: bool,
     overlay: bool,
     hyprland_bindings: bool,
     events: &mpsc::UnboundedSender<BarEvent>,
@@ -454,16 +469,19 @@ fn start_session(
 ) -> Option<ActiveSession> {
     let mut session_opts = base_opts.clone();
     session_opts.mic = mic;
+    session_opts.system_audio = system_audio;
     session_opts.no_overlay = !overlay;
     session_opts.set_share_hyprland_bindings(hyprland_bindings);
     session_opts.set_prompt(prompt);
 
     #[cfg(not(windows))]
-    if session_opts.mic && crate::options::executable("pacat").is_none() {
+    if (session_opts.mic || session_opts.system_audio)
+        && crate::options::executable("pacat").is_none()
+    {
         emit_session(
             events,
             repaint,
-            SessionEvent::Log("Microphone error: install pacat for microphone access".into()),
+            SessionEvent::Log("Install pacat for microphone or system audio capture".into()),
         );
         emit_session(
             events,
@@ -561,6 +579,7 @@ fn spawn_driver(
         let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<WakeEvent>();
         let (state_tx, mut state_rx) = mpsc::unbounded_channel::<ConnectionState>();
         let mut pref_overlay = !base_opts.no_overlay && base_opts.mode != Mode::Android;
+        let mut pref_system_audio = base_opts.system_audio;
         let mut pref_hyprland_bindings = base_opts.share_hyprland_bindings();
 
         if base_opts.wake_word_enabled() {
@@ -656,6 +675,7 @@ fn spawn_driver(
                                     &trace,
                                     None,
                                     true,
+                                    pref_system_audio,
                                     pref_overlay,
                                     pref_hyprland_bindings,
                                     &events,
@@ -706,9 +726,11 @@ fn spawn_driver(
                         BarAction::Connect {
                             prompt,
                             mic,
+                            system_audio,
                             overlay,
                             hyprland_bindings,
                         } => {
+                            pref_system_audio = system_audio;
                             pref_overlay = overlay;
                             pref_hyprland_bindings = hyprland_bindings;
                             stop_active(&mut active).await;
@@ -721,6 +743,7 @@ fn spawn_driver(
                                 &trace,
                                 prompt,
                                 mic,
+                                system_audio,
                                 overlay,
                                 hyprland_bindings,
                                 &events,
@@ -784,9 +807,11 @@ fn spawn_driver(
                             }
                         }
                         BarAction::UpdatePrefs {
+                            system_audio,
                             overlay,
                             hyprland_bindings,
                         } => {
+                            pref_system_audio = system_audio;
                             pref_overlay = overlay;
                             pref_hyprland_bindings = hyprland_bindings;
                         }
@@ -945,7 +970,7 @@ impl BarApp {
             return;
         }
         self.requested_height = height;
-        let size = Vec2::new(BAR_WIDTH, height);
+        let size = Vec2::new(bar_width(self.state.base_opts.mode), height);
         ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(size));
         ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(size));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
@@ -1507,6 +1532,20 @@ impl eframe::App for BarApp {
                     toggle_chip(ui, &p, &mut self.state.mic, "Mic", !session_running, false)
                         .on_hover_text("Stream microphone (applies on next Connect)");
 
+                    let mut prefs_changed = false;
+                    if cfg!(target_os = "linux") && self.state.base_opts.mode == Mode::Linux {
+                        prefs_changed = toggle_chip(
+                            ui,
+                            &p,
+                            &mut self.state.system_audio,
+                            "System audio",
+                            !session_running && self.state.base_opts.audio_input.is_none(),
+                            false,
+                        )
+                        .on_hover_text("Share all sound from the default output, including calls and notifications, on the next Connect or Wake")
+                        .clicked();
+                    }
+
                     let mut wake_selected = self.state.wake_word;
                     let wake_btn = toggle_chip(
                         ui,
@@ -1537,12 +1576,7 @@ impl eframe::App for BarApp {
                     } else {
                         "Click-through desktop ink overlay"
                     });
-                    if overlay_btn.clicked() {
-                        self.dispatch(BarAction::UpdatePrefs {
-                            overlay: self.state.overlay,
-                            hyprland_bindings: self.state.hyprland_bindings,
-                        });
-                    }
+                    prefs_changed |= overlay_btn.clicked();
 
                     if self.state.base_opts.mode == Mode::Linux
                         && crate::backend::capture::current_compositor()
@@ -1559,12 +1593,14 @@ impl eframe::App for BarApp {
                         .on_hover_text(
                             "Share described Hyprland Super shortcuts in session context (applies on next Connect)",
                         );
-                        if shortcuts_btn.clicked() {
-                            self.dispatch(BarAction::UpdatePrefs {
-                                overlay: self.state.overlay,
-                                hyprland_bindings: self.state.hyprland_bindings,
-                            });
-                        }
+                        prefs_changed |= shortcuts_btn.clicked();
+                    }
+                    if prefs_changed {
+                        self.dispatch(BarAction::UpdatePrefs {
+                            system_audio: self.state.system_audio,
+                            overlay: self.state.overlay,
+                            hyprland_bindings: self.state.hyprland_bindings,
+                        });
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1723,7 +1759,7 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         repaint.clone(),
     );
 
-    let initial_size = [BAR_WIDTH, BAR_HEIGHT_INITIAL];
+    let initial_size = [bar_width(opts.mode), BAR_HEIGHT_INITIAL];
     let native_options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title("freefall")
@@ -1823,6 +1859,30 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn bar_can_share_system_audio_independently_of_the_microphone() {
+        let opts = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
+        let bar = BarState::new(opts);
+        assert!(!bar.session_options(None).system_audio);
+        let opts = Options::parse_from(["freefall", "--mode", "linux", "--bar", "--system-audio"]);
+        let mut bar = BarState::new(opts);
+        assert!(bar.session_options(None).system_audio);
+        assert!(!bar.session_options(None).mic);
+        bar.system_audio = false;
+        bar.mic = true;
+        assert!(!bar.session_options(None).system_audio);
+        bar.system_audio = true;
+        assert!(matches!(
+            bar.connect_action(),
+            Some(BarAction::Connect {
+                mic: true,
+                system_audio: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn submit_prompt_connects_when_disconnected_and_sends_when_connected() {
         let opts = Options::parse_from(["freefall", "--bar"]);
         let mut state = BarState::new(opts);
@@ -1838,6 +1898,7 @@ mod tests {
             Some(BarAction::Connect {
                 prompt: Some("Point at the green button".into()),
                 mic: false,
+                system_audio: false,
                 overlay: true,
                 hyprland_bindings: true,
             })

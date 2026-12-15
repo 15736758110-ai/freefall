@@ -53,7 +53,10 @@ async fn handshake(
     worker: &mut Worker,
     trace: &Trace,
 ) -> Result<()> {
-    let config = json!({"mic":opts.mic,"play":opts.play_audio,"input":opts.audio_input,"output":opts.audio_output});
+    let mut config = json!({"mic":opts.mic,"play":opts.play_audio,"input":opts.audio_input,"output":opts.audio_output});
+    if opts.system_audio {
+        config["system_audio"] = json!(true);
+    }
     send(worker.stdin()?, &serde_json::to_vec(&config)?).await?;
     let line = worker
         .reader

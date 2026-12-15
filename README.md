@@ -70,6 +70,7 @@ freefall.exe --mode windows --bar
 
 - **Test overlay** works offline before connecting.
 - **Connect** starts a live session; the button turns into **Cancel** while connecting and **Stop** once connected.
+- **System audio** (native Linux only) shares everything playing on the default output, including notifications, calls and local speech playback. It is off by default. Enable it before connecting, with **Mic** on to include your voice or off to send only computer sound. The selection also applies to sessions started by **Wake**. Stop the session before changing it.
 - **Wake** toggles offline hands-free voice triggering on or off (off by default): say **“hey freefall”** to start a voice session and **“stop freefall”** to immediately stop it locally, release held input, and clear the overlay.
 - Pressing `Esc` twice while the bar is focused immediately stops the session, releases any held input, and clears the overlay.
 - Uses a light theme by default; pass `--bar-theme dark` for dark mode.
@@ -79,6 +80,8 @@ freefall.exe --mode windows --bar
 ```sh
 nix run . -- --mode linux --mic --interactive --timeout 300
 ```
+
+On Linux, add `--system-audio` to that command to include playback. Freefall reads the default output monitor through `pacat` (PulseAudio or PipeWire-Pulse). With both inputs enabled, it mixes them at half volume each into one mono Opus track. It leaves the system default devices unchanged. To prevent feedback, avoid playing Skydive responses through the captured output.
 
 Wait for `[READY]`, switch to the window you want help with, and speak (“What am I looking at?”, “Show me where to click”) or type in the terminal. Use `/clear` to erase ink and `/quit`, `EOF`, or `Ctrl+C` to disconnect. The default terminal time limit is 35 seconds (unlimited in `--bar` and `--ui`). Add `--no-overlay` if you want Skydive to draw directly inside a paint app without the annotation layer.
 

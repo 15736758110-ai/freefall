@@ -48,6 +48,7 @@ const FRAME: usize = 960;
 #[serde(default, deny_unknown_fields)]
 pub struct Options {
     pub mic: bool,
+    pub system_audio: bool,
     pub play: bool,
     pub input: Option<PathBuf>,
     pub output: Option<PathBuf>,
@@ -78,7 +79,14 @@ fn peak(pcm: &[i16]) -> u64 {
 }
 
 #[cfg(not(windows))]
-fn pulse(record: bool) -> Result<Child> {
+enum PulseStream {
+    Microphone,
+    Monitor,
+    Playback,
+}
+
+#[cfg(not(windows))]
+fn pulse(stream: PulseStream) -> Result<Child> {
     let mut command = Command::new("pacat");
     command
         .args([
@@ -90,7 +98,10 @@ fn pulse(record: bool) -> Result<Child> {
             "--client-name=freefall",
         ])
         .kill_on_drop(true);
-    if record {
+    if matches!(stream, PulseStream::Monitor) {
+        command.arg("--device=@DEFAULT_MONITOR@");
+    }
+    if !matches!(stream, PulseStream::Playback) {
         command
             .arg("--record")
             .stdin(Stdio::null())
@@ -454,13 +465,22 @@ mod wasapi {
 enum Source {
     Silent,
     Wav(WavReader<BufReader<File>>),
+    #[cfg(windows)]
     Mic,
+    #[cfg(not(windows))]
+    Live {
+        mic: bool,
+        system_audio: bool,
+    },
 }
 
 impl Source {
     fn open(options: &Options) -> Result<Self> {
         if let Some(path) = &options.input {
-            ensure!(!options.mic, "select only one audio source");
+            ensure!(
+                !options.mic && !options.system_audio,
+                "WAV input cannot be mixed with live audio"
+            );
             let reader = WavReader::open(path)?;
             ensure!(
                 reader.spec() == SPEC && reader.len() > 0,
@@ -468,11 +488,22 @@ impl Source {
             );
             return Ok(Self::Wav(reader));
         }
-        if options.mic {
-            Ok(Self::Mic)
-        } else {
-            Ok(Self::Silent)
+        if !options.mic && !options.system_audio {
+            return Ok(Self::Silent);
         }
+        ensure!(
+            !options.system_audio || cfg!(target_os = "linux"),
+            "System audio requires Linux"
+        );
+        #[cfg(windows)]
+        {
+            Ok(Self::Mic)
+        }
+        #[cfg(not(windows))]
+        Ok(Self::Live {
+            mic: options.mic,
+            system_audio: options.system_audio,
+        })
     }
 
     async fn transmit(
@@ -481,10 +512,17 @@ impl Source {
         stats: Arc<Stats>,
     ) -> Result<()> {
         #[cfg(not(windows))]
-        let mut mic = if matches!(self, Self::Mic) {
-            Some(pulse(true)?)
-        } else {
-            None
+        let mut inputs = {
+            let mut streams = Vec::new();
+            if let Self::Live { mic, system_audio } = self {
+                if mic {
+                    streams.push(pulse(PulseStream::Microphone)?);
+                }
+                if system_audio {
+                    streams.push(pulse(PulseStream::Monitor)?);
+                }
+            }
+            streams
         };
         #[cfg(windows)]
         let mut mic = if matches!(self, Self::Mic) {
@@ -499,27 +537,30 @@ impl Source {
         loop {
             clock.tick().await;
             match &mut self {
-                Self::Mic => {
-                    #[cfg(not(windows))]
-                    {
+                #[cfg(not(windows))]
+                Self::Live { .. } => {
+                    for (index, input) in inputs.iter_mut().enumerate() {
                         let mut raw = [0u8; FRAME * 2];
-                        let stdout = mic
-                            .as_mut()
-                            .and_then(|p| p.stdout.as_mut())
-                            .context("mic pipe closed")?;
+                        let stdout = input.stdout.as_mut().context("audio capture pipe closed")?;
                         time::timeout(Duration::from_secs(4), stdout.read_exact(&mut raw))
                             .await??;
                         for (sample, pair) in pcm.iter_mut().zip(raw.as_chunks::<2>().0) {
-                            *sample = i16::from_le_bytes(*pair);
+                            let value = i16::from_le_bytes(*pair);
+                            // Keep a single source at full volume. Average two inputs in i32.
+                            *sample = if index == 0 {
+                                value
+                            } else {
+                                ((i32::from(*sample) + i32::from(value)) / 2) as i16
+                            };
                         }
                     }
-                    #[cfg(windows)]
-                    {
-                        mic.as_mut()
-                            .context("WASAPI mic unavailable")?
-                            .read_frame(&mut pcm)
-                            .await?;
-                    }
+                }
+                #[cfg(windows)]
+                Self::Mic => {
+                    mic.as_mut()
+                        .context("WASAPI mic unavailable")?
+                        .read_frame(&mut pcm)
+                        .await?
                 }
                 Self::Wav(file) => {
                     pcm.fill(0);
@@ -590,7 +631,7 @@ impl Sink {
             #[cfg(not(windows))]
             {
                 if self.speaker.is_none() {
-                    self.speaker = Some(pulse(false)?);
+                    self.speaker = Some(pulse(PulseStream::Playback)?);
                 }
                 let output = self
                     .speaker
@@ -744,6 +785,98 @@ mod tests {
             input: Some(input),
             ..Default::default()
         })?;
+        let pcm = round_trip(source, output).await?;
+        assert!(peak(&pcm) > 5000);
+        let crossings = pcm.windows(2).filter(|s| s[0] < 0 && s[1] >= 0).count();
+        let hz = crossings * 48000 / pcm.len();
+        assert!((410..=470).contains(&hz), "decoded frequency was {hz} Hz");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn mixes_microphone_and_output_monitor_over_webrtc() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Run with a private PATH so the test can never open the host microphone.
+        if std::env::var_os("FREEFALL_FAKE_PACAT").is_none() {
+            let dir = tempfile::tempdir()?;
+            let pacat = dir.path().join("pacat");
+            std::fs::write(
+                &pacat,
+                r#"#!/bin/sh
+case "$*" in
+    *--device=@DEFAULT_MONITOR@*) exec "$CAT" speaker.pcm ;;
+    *--record*) exec "$CAT" mic.pcm ;;
+    *) exit 1 ;;
+esac
+"#,
+            )?;
+            std::fs::set_permissions(pacat, std::fs::Permissions::from_mode(0o700))?;
+            for (name, hz) in [("mic.pcm", 440.0), ("speaker.pcm", 1320.0)] {
+                let samples: Vec<u8> = (0..48_000)
+                    .flat_map(|i| {
+                        let phase = std::f64::consts::TAU * hz * f64::from(i) / 48_000.0;
+                        ((phase.sin() * 12_000.0) as i16).to_le_bytes()
+                    })
+                    .collect();
+                std::fs::write(dir.path().join(name), samples)?;
+            }
+            let status = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "audio::tests::mixes_microphone_and_output_monitor_over_webrtc",
+                ])
+                .env_clear()
+                .env("FREEFALL_FAKE_PACAT", dir.path())
+                .env("PATH", dir.path())
+                .env(
+                    "CAT",
+                    freefall::options::executable("cat").context("missing cat")?,
+                )
+                .current_dir(dir.path())
+                .status()
+                .await?;
+            ensure!(status.success(), "isolated audio test failed");
+            return Ok(());
+        }
+        assert_eq!(
+            std::env::var("PATH")?,
+            std::env::var("FREEFALL_FAKE_PACAT")?
+        );
+        for (mic, system) in [(false, false), (true, false), (false, true), (true, true)] {
+            let opts: Options = serde_json::from_value(json!({"mic":mic, "system_audio":system}))?;
+            let file = PathBuf::from(format!("received-{mic}-{system}.wav"));
+            let pcm = time::timeout(
+                Duration::from_secs(8),
+                round_trip(Source::open(&opts)?, file),
+            )
+            .await??;
+            for (hz, present) in [(440.0, mic), (1320.0, system)] {
+                let (mut x, mut y) = (0.0, 0.0);
+                for (i, &v) in pcm.iter().enumerate() {
+                    let angle = std::f64::consts::TAU * hz * i as f64 / 48_000.0;
+                    x += f64::from(v) * angle.cos();
+                    y += f64::from(v) * angle.sin();
+                }
+                let amplitude = 2.0 * x.hypot(y) / pcm.len() as f64;
+                let expected = if !present {
+                    0.0..500.0
+                } else if mic && system {
+                    3500.0..8500.0
+                } else {
+                    8500.0..15000.0
+                };
+                assert!(
+                    expected.contains(&amplitude),
+                    "{hz} Hz amplitude {amplitude}, mic={mic}, system={system}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn round_trip(source: Source, output: PathBuf) -> Result<Vec<i16>> {
         let mut sound = Audio::open(&Options {
             output: Some(output.clone()),
             play: std::env::var("FREEFALL_TEST_SPEAKER").is_ok_and(|socket| {
@@ -783,10 +916,6 @@ mod tests {
         let pcm = recording
             .samples::<i16>()
             .collect::<hound::Result<Vec<_>>>()?;
-        assert!(peak(&pcm) > 5000);
-        let crossings = pcm.windows(2).filter(|s| s[0] < 0 && s[1] >= 0).count();
-        let hz = crossings * 48000 / pcm.len();
-        assert!((410..=470).contains(&hz), "decoded frequency was {hz} Hz");
-        Ok(())
+        Ok(pcm)
     }
 }

@@ -168,6 +168,10 @@ pub struct Options {
     /// Send the default system microphone (Rust: PulseAudio/PipeWire on Linux, WASAPI on Windows).
     #[arg(long, conflicts_with = "audio_input")]
     pub mic: bool,
+    /// Share all sound from the default Linux output. Add --mic to mix in your voice.
+    #[cfg_attr(target_os = "linux", arg(long, conflicts_with = "audio_input"))]
+    #[cfg_attr(not(target_os = "linux"), arg(skip))]
+    pub system_audio: bool,
     /// Send a 48 kHz mono PCM16 WAV once (Rust).
     #[arg(long, value_name = "WAV")]
     pub audio_input: Option<PathBuf>,
@@ -407,6 +411,10 @@ impl Options {
             !self.bar || self.transport() == Transport::Rust,
             "--bar requires --transport rust"
         );
+        ensure!(
+            !self.system_audio || (self.mode == Mode::Linux && self.transport() == Transport::Rust),
+            "--system-audio requires --mode linux and the native Rust transport"
+        );
         self.wake_config().validate()?;
         if self.wake_word {
             ensure!(
@@ -464,13 +472,14 @@ impl Options {
         }
         #[cfg(not(windows))]
         if self.mic
+            || self.system_audio
             || self.play_audio
             || self.speak_labels
             || (self.wake_word_enabled() && !self.bar && !self.print_context)
         {
             ensure!(
                 executable("pacat").is_some(),
-                "Install pacat for microphone or speaker access"
+                "Install pacat for microphone, system audio or speaker access"
             );
         }
         Ok(())
@@ -714,6 +723,29 @@ mod tests {
         let ui = Options::parse_from(["freefall", "--ui"]);
         assert_eq!(ui.transport(), Transport::Chrome);
         assert_eq!(ui.limit(), None);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn system_audio_is_an_opt_in_native_linux_source() {
+        let args = ["freefall", "--mode", "linux", "--system-audio"];
+        let opts = Options::try_parse_from(args).unwrap();
+        assert!(!opts.mic);
+        assert!(Options::try_parse_from(args.into_iter().chain(["--mic"])).is_ok());
+        assert!(
+            Options::try_parse_from(args.into_iter().chain(["--audio-input", "sample.wav"]))
+                .is_err()
+        );
+        assert!(
+            Options::parse_from(args.into_iter().chain(["--ui"]))
+                .validate()
+                .is_err()
+        );
+        assert!(
+            Options::parse_from(["freefall", "--system-audio"])
+                .validate()
+                .is_err()
+        );
     }
 
     #[test]
