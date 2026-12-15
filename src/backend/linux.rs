@@ -156,6 +156,7 @@ pub struct Linux {
     dms: bool,
     legacy_dispatch: bool,
     buttons: BTreeSet<String>,
+    held_keys: BTreeSet<u32>,
     pub modifiers: Vec<String>,
     pending_keys: Vec<u32>,
     pending_enigo_keys: Vec<EnigoKey>,
@@ -178,6 +179,7 @@ impl Linux {
             dms: false,
             legacy_dispatch: false,
             buttons: BTreeSet::new(),
+            held_keys: BTreeSet::new(),
             modifiers: vec![],
             pending_keys: vec![],
             pending_enigo_keys: vec![],
@@ -852,12 +854,49 @@ impl Linux {
         self.button(button, false).await
     }
 
+    async fn key_edge(&mut self, code: u32, down: bool) -> Result<()> {
+        if self.held_keys.contains(&code) == down {
+            return Ok(());
+        }
+        // Track the press before awaiting I/O so cancellation can release it.
+        if down {
+            self.held_keys.insert(code);
+        }
+        if self.sway() || self.hyprland() {
+            self.devices()
+                .await?
+                .input(json!({"op":"key","code":code,"down":down}))
+                .await?;
+        } else if let Some(portal) = &mut self.portal {
+            portal.key_code(code, down).await?;
+        } else if self.x11() {
+            let direction = if down {
+                Direction::Press
+            } else {
+                Direction::Release
+            };
+            // XKB keycodes start eight above the corresponding evdev codes.
+            self.with_enigo(move |enigo| {
+                enigo
+                    .raw((code + 8) as u16, direction)
+                    .map_err(|e| anyhow!("X11 key event failed: {e}"))
+            })
+            .await?;
+        } else {
+            self.send_keys([(code, down)]).await?;
+        }
+        if !down {
+            self.held_keys.remove(&code);
+        }
+        Ok(())
+    }
+
     async fn hold(&mut self, key: &str, down: bool) -> Result<()> {
         if keys::button(key).is_ok() {
             return self.button(key, down).await;
         }
         if !down && key.is_empty() {
-            self.release_buttons().await;
+            self.release_held_inputs().await;
             if let Some(portal) = &mut self.portal
                 && let Err(e) = portal.release_all().await
             {
@@ -865,7 +904,11 @@ impl Linux {
             }
             self.modifiers.clear();
         } else {
-            let (_, code, _) = keys::modifier(key)?;
+            let Ok((_, code, _)) = keys::modifier(key) else {
+                let (code, _) =
+                    keys::key(key).with_context(|| format!("Unsupported held key: {key}"))?;
+                return self.key_edge(code, down).await;
+            };
             self.modifiers
                 .retain(|m| !keys::modifier(m).is_ok_and(|(_, held, _)| held == code));
             if down {
@@ -970,6 +1013,7 @@ impl Linux {
             "computer.hold" | "computer.release" => {
                 let key = cmd["key"]
                     .as_str()
+                    .or_else(|| cmd["character"].as_str())
                     .or_else(|| cmd["button"].as_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
@@ -996,7 +1040,7 @@ impl Linux {
     pub async fn execute(&mut self, kind: &str, cmd: &Value) -> Result<()> {
         let result = self.action(kind, cmd).await;
         if result.is_err() {
-            self.release_buttons().await;
+            self.release_held_inputs().await;
             if let Err(e) = self.release_pending_keys().await {
                 eprintln!("[INPUT] Releasing keys: {e:#}");
             }
@@ -1004,7 +1048,12 @@ impl Linux {
         result
     }
 
-    async fn release_buttons(&mut self) {
+    async fn release_held_inputs(&mut self) {
+        for code in self.held_keys.clone() {
+            if let Err(e) = self.key_edge(code, false).await {
+                eprintln!("[INPUT] Releasing key {code}: {e:#}");
+            }
+        }
         for button in self.buttons.clone() {
             if let Err(e) = self.button(&button, false).await {
                 eprintln!("[INPUT] Releasing {button}: {e:#}");
@@ -1013,7 +1062,7 @@ impl Linux {
     }
 
     pub async fn reset(&mut self) {
-        self.release_buttons().await;
+        self.release_held_inputs().await;
         if let Err(e) = self.release_pending_keys().await {
             eprintln!("[INPUT] Releasing keys: {e:#}");
         }

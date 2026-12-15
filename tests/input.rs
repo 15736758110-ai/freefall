@@ -264,20 +264,105 @@ async fn local_actions() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn hyprland_super_shortcuts_use_physical_keys() -> Result<()> {
-    isolated("hyprland_super_shortcuts_use_physical_keys", async {
-        fs::write(
-            "freefall-wayland",
-            r#"#!/bin/sh
+fn record_wayland_input() -> Result<()> {
+    fs::write(
+        "freefall-wayland",
+        r#"#!/bin/sh
 echo ready
 while IFS= read -r packet; do
     echo "$packet" >> packets
     echo ok
 done
 "#,
-        )?;
-        fs::set_permissions("freefall-wayland", fs::Permissions::from_mode(0o700))?;
+    )?;
+    fs::set_permissions("freefall-wayland", fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+fn wayland_packets() -> Result<Vec<serde_json::Value>> {
+    Ok(fs::read_to_string("packets")?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<serde_json::Result<_>>()?)
+}
+
+#[test]
+fn hyprland_holds_character_until_release() -> Result<()> {
+    isolated("hyprland_holds_character_until_release", async {
+        record_wayland_input()?;
+        let opts = Options::parse_from(["freefall", "--mode", "linux", "--no-overlay"]);
+        let mut desktop = Backend::open(&opts).await?;
+        let hold = json!({"type":"computer.hold","character":"w"});
+        desktop.execute(&hold).await?;
+        desktop.execute(&hold).await?;
+        desktop
+            .execute(&json!({"type":"computer.sleep","ms":1}))
+            .await?;
+        assert!(desktop.modifiers().is_empty());
+        assert_eq!(
+            wayland_packets()?,
+            [json!({"op":"key","code":17,"down":true})]
+        );
+        desktop
+            .execute(&json!({"type":"computer.release","character":"w"}))
+            .await?;
+        desktop.reset().await;
+        assert_eq!(
+            wayland_packets()?,
+            [
+                json!({"op":"key","code":17,"down":true}),
+                json!({"op":"key","code":17,"down":false}),
+            ]
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn hyprland_cleans_up_held_keys() -> Result<()> {
+    isolated("hyprland_cleans_up_held_keys", async {
+        record_wayland_input()?;
+        let opts = Options::parse_from(["freefall", "--mode", "linux", "--no-overlay"]);
+        let mut desktop = Backend::open(&opts).await?;
+        let hold = json!({"type":"computer.hold","key":"W"});
+        desktop.execute(&hold).await?;
+        desktop
+            .execute(&json!({"type":"computer.hold","character":"d"}))
+            .await?;
+        desktop
+            .execute(&json!({"type":"computer.release","character":"w"}))
+            .await?;
+        desktop.execute(&json!({"type":"computer.release"})).await?;
+        desktop.execute(&hold).await?;
+        assert!(
+            desktop
+                .execute(&json!({"type":"computer.hold","key":"invalid"}))
+                .await
+                .is_err()
+        );
+        desktop.execute(&hold).await?;
+        desktop.reset().await;
+        assert_eq!(
+            wayland_packets()?,
+            [
+                json!({"op":"key","code":17,"down":true}),
+                json!({"op":"key","code":32,"down":true}),
+                json!({"op":"key","code":17,"down":false}),
+                json!({"op":"key","code":32,"down":false}),
+                json!({"op":"key","code":17,"down":true}),
+                json!({"op":"key","code":17,"down":false}),
+                json!({"op":"key","code":17,"down":true}),
+                json!({"op":"key","code":17,"down":false}),
+            ]
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn hyprland_super_shortcuts_use_physical_keys() -> Result<()> {
+    isolated("hyprland_super_shortcuts_use_physical_keys", async {
+        record_wayland_input()?;
         let opts = Options::parse_from(["freefall", "--mode", "linux", "--no-overlay"]);
         let mut desktop = Backend::open(&opts).await?;
         for cmd in [
@@ -293,12 +378,8 @@ done
         }
         assert!(desktop.modifiers().is_empty());
         desktop.reset().await;
-        let packets = fs::read_to_string("packets")?
-            .lines()
-            .map(serde_json::from_str)
-            .collect::<serde_json::Result<Vec<serde_json::Value>>>()?;
         assert_eq!(
-            packets,
+            wayland_packets()?,
             [
                 json!({"op":"press","mods":64,"code":4}),
                 json!({"op":"press","mods":65,"code":28}),
