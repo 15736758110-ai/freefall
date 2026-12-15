@@ -1,5 +1,5 @@
 //! Native floating desktop control bar (`--bar`) driven by `eframe` / `egui`.
-//! Drives Freefall's native Rust WebRTC pipeline and Wayland click-through overlay
+//! Drives Freefall's native Rust WebRTC pipeline and desktop click-through overlay
 //! directly, without requiring Chrome.
 use std::{
     collections::VecDeque,
@@ -814,24 +814,28 @@ fn spawn_driver(
                                 continue;
                             }
                             if let Some(session) = &active {
-                                let _ = session.control.send(ControlCommand::TestOverlay).await;
-                                emit_session(
-                                    &events,
-                                    &repaint,
-                                    SessionEvent::Log("Drew test overlay on active session".into()),
-                                );
+                                if session.control.send(ControlCommand::TestOverlay).await.is_err() {
+                                    emit_session(
+                                        &events,
+                                        &repaint,
+                                        SessionEvent::Log("Overlay test failed: session ended".into()),
+                                    );
+                                }
                                 continue;
                             }
                             if preview.is_none() {
-                                match demo::open_preview_renderer(&base_opts).await {
-                                    Ok((renderer, screen, is_desktop_overlay)) => {
-                                        let label = if is_desktop_overlay {
-                                            "Desktop overlay ready"
-                                        } else {
-                                            "Sandbox overlay ready (no desktop overlay available)"
-                                        };
-                                        emit_session(&events, &repaint, SessionEvent::Log(label.into()));
+                                let mut preview_opts = base_opts.clone();
+                                preview_opts.no_overlay = !overlay;
+                                match demo::open_preview_renderer(&preview_opts).await {
+                                    Ok((renderer, screen, true)) => {
+                                        emit_session(&events, &repaint, SessionEvent::Log("Desktop overlay ready".into()));
                                         preview = Some(PreviewOverlay { renderer, screen });
+                                    }
+                                    Ok((_, _, false)) => {
+                                        emit_session(&events, &repaint, SessionEvent::Log(
+                                            "Overlay test failed: no desktop overlay available".into(),
+                                        ));
+                                        continue;
                                     }
                                     Err(e) => {
                                         emit_session(
@@ -848,19 +852,14 @@ fn spawn_driver(
                                     .renderer
                                     .status("freefall Overlay Test — click right through", Tone::Info)
                                     .await;
-                                let mut ok = true;
-                                for cmd in demo::sample_overlay_commands(p.screen) {
-                                    if let Err(e) = p.renderer.apply(&cmd).await {
-                                        emit_session(
-                                            &events,
-                                            &repaint,
-                                            SessionEvent::Log(format!("Test overlay error: {e:#}")),
-                                        );
-                                        ok = false;
-                                        break;
-                                    }
-                                }
-                                if ok {
+                                if let Err(e) = demo::draw_sample_overlay(&p.renderer, p.screen).await {
+                                    emit_session(
+                                        &events,
+                                        &repaint,
+                                        SessionEvent::Log(format!("Overlay test failed: {e:#}")),
+                                    );
+                                    drop_preview(&mut preview).await;
+                                } else {
                                     emit_session(
                                         &events,
                                         &repaint,
