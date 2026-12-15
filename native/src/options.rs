@@ -1,0 +1,241 @@
+use std::env;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Result, ensure};
+use clap::{Parser, ValueEnum};
+use serde::Serialize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Sandbox,
+    Linux,
+    Android,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    Rust,
+    Chrome,
+}
+
+#[derive(Parser)]
+#[command(
+    name = "freefall",
+    version,
+    about = "A Linux and Android WebRTC client for Skydive"
+)]
+pub struct Options {
+    /// Check local tools and account access without starting a session.
+    #[arg(long)]
+    pub probe: bool,
+    /// WebRTC peer. Defaults to Rust or Chrome with --ui.
+    #[arg(long, value_enum)]
+    transport: Option<Transport>,
+    /// Send instructions on stdin. /clear erases ink. /quit or EOF disconnects.
+    #[arg(long)]
+    pub interactive: bool,
+    /// Send the default PulseAudio microphone (Rust).
+    #[arg(long, conflicts_with = "audio_input")]
+    pub mic: bool,
+    /// Send a 48 kHz mono PCM16 WAV once (Rust).
+    #[arg(long, value_name = "WAV")]
+    pub audio_input: Option<PathBuf>,
+    /// Record incoming WebRTC audio to a new WAV (Rust).
+    #[arg(long, value_name = "WAV")]
+    pub audio_output: Option<PathBuf>,
+    /// Play incoming WebRTC audio through PulseAudio (Rust).
+    #[arg(long)]
+    pub play_audio: bool,
+    /// Read ink labels locally with eSpeak NG.
+    #[arg(long)]
+    pub speak_labels: bool,
+    /// Capture target. Linux and Android input require --live-input.
+    #[arg(long, value_enum, default_value = "sandbox")]
+    pub mode: Mode,
+    /// Initial instruction. Without options freefall runs a two-click sandbox task.
+    #[arg(long)]
+    prompt: Option<String>,
+    /// Send an additional instruction on reaching the second sandbox button.
+    #[arg(long, default_value = "")]
+    pub steer_on_step2: String,
+    #[arg(long, default_value = "low", value_parser = ["none", "xlow", "low", "medium", "high"])]
+    pub reasoning_effort: String,
+    /// Screen captures per second, up to 30.
+    #[arg(long, default_value_t = 10.0)]
+    pub fps: f64,
+    /// Session limit in seconds. Defaults to 35, unlimited with --ui.
+    #[arg(long, value_name = "SECONDS")]
+    timeout: Option<f64>,
+    /// Loopback port for the browser peer. Zero selects an available port.
+    #[arg(long, default_value_t = 0)]
+    pub port: u16,
+    /// Keep the local control page available between sessions.
+    #[arg(long)]
+    pub ui: bool,
+    /// Connect immediately when the control page loads.
+    #[arg(long)]
+    pub auto_connect: bool,
+    /// Allow real keyboard, pointer and launcher input on Linux or Android.
+    #[arg(long)]
+    pub live_input: bool,
+    /// Disable the transparent Wayland annotation layer.
+    #[arg(long)]
+    pub no_overlay: bool,
+    /// Append private session events to a JSONL file.
+    #[arg(long, value_name = "FILE")]
+    pub trace: Option<PathBuf>,
+}
+
+impl Options {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.fps > 0.0
+                && self.fps <= 30.0
+                && Duration::try_from_secs_f64(1.0 / self.fps).is_ok(),
+            "Use a positive frame rate up to 30"
+        );
+        if let Some(seconds) = self.timeout {
+            ensure!(
+                Duration::try_from_secs_f64(seconds).is_ok_and(
+                    |d| !d.is_zero() && std::time::Instant::now().checked_add(d).is_some()
+                ),
+                "Use a positive, finite timeout"
+            );
+        }
+        ensure!(
+            !self.ui || self.transport() == Transport::Chrome,
+            "--ui requires --transport chrome"
+        );
+        if self.transport() == Transport::Chrome {
+            ensure!(!self.interactive, "--interactive requires --transport rust");
+            ensure!(
+                !self.mic
+                    && self.audio_input.is_none()
+                    && self.audio_output.is_none()
+                    && !self.play_audio,
+                "Headless audio flags require --transport rust"
+            );
+        }
+        if let Some(path) = &self.audio_output {
+            ensure!(!path.exists(), "Choose a new file for --audio-output");
+        }
+        if self.speak_labels {
+            ensure!(
+                executable("espeak-ng").is_some(),
+                "Local readback requires espeak-ng"
+            );
+        }
+        if self.mic || self.play_audio || self.speak_labels {
+            ensure!(
+                executable("pacat").is_some(),
+                "Install pacat for microphone or speaker access"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn transport(&self) -> Transport {
+        self.transport.unwrap_or(if self.ui {
+            Transport::Chrome
+        } else {
+            Transport::Rust
+        })
+    }
+
+    pub fn limit(&self) -> Option<Duration> {
+        self.timeout
+            .map(Duration::from_secs_f64)
+            .or_else(|| (!self.ui).then_some(Duration::from_secs(35)))
+    }
+
+    fn default_prompt(&self) -> bool {
+        self.prompt.is_none()
+            && self.mode == Mode::Sandbox
+            && !self.ui
+            && !self.interactive
+            && !self.mic
+            && self.audio_input.is_none()
+    }
+
+    pub fn sandbox_task(&self) -> bool {
+        self.default_prompt() && self.steer_on_step2.is_empty()
+    }
+
+    pub fn prompt(&self) -> &str {
+        if self.default_prompt() {
+            "Complete the on-screen task steps in order. Wait after ALL STEPS COMPLETE."
+        } else {
+            self.prompt.as_deref().unwrap_or_default()
+        }
+    }
+}
+
+pub fn executable(name: &str) -> Option<PathBuf> {
+    env::split_paths(&env::var_os("PATH")?)
+        .map(|dir| dir.join(name))
+        .find(|path| {
+            path.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
+
+pub fn chrome() -> Option<PathBuf> {
+    ["google-chrome", "google-chrome-stable", "chromium"]
+        .into_iter()
+        .find_map(executable)
+}
+
+pub fn ydotool_socket() -> Option<PathBuf> {
+    let path = Path::new("/run/ydotoold/socket");
+    env::var_os("YDOTOOL_SOCKET")
+        .map(PathBuf::from)
+        .or_else(|| path.exists().then(|| path.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_do_not_prompt_on_microphone_or_manual_sessions() {
+        let task = Options::parse_from(["freefall"]);
+        assert_eq!(task.transport(), Transport::Rust);
+        assert!(task.sandbox_task());
+        assert_eq!(task.limit(), Some(Duration::from_secs(35)));
+        assert!(!task.prompt().is_empty());
+        for arg in ["--interactive", "--mic", "--ui"] {
+            let opts = Options::parse_from(["freefall", arg]);
+            assert!(!opts.sandbox_task());
+            assert_eq!(opts.prompt(), "");
+        }
+        let ui = Options::parse_from(["freefall", "--ui"]);
+        assert_eq!(ui.transport(), Transport::Chrome);
+        assert_eq!(ui.limit(), None);
+    }
+
+    #[test]
+    fn invalid_modes_and_clocks_are_rejected() {
+        for args in [
+            &["--ui", "--transport", "rust"][..],
+            &["--interactive", "--transport", "chrome"],
+            &["--ui", "--audio-input", "song.wav"],
+            &["--timeout", "NaN"],
+            &["--timeout", "0"],
+            &["--fps", "0"],
+            &["--fps", "31"],
+        ] {
+            assert!(
+                Options::parse_from(std::iter::once("freefall").chain(args.iter().copied()))
+                    .validate()
+                    .is_err()
+            );
+        }
+        assert!(
+            Options::try_parse_from(["freefall", "--mic", "--audio-input", "mic.wav"]).is_err()
+        );
+    }
+}
