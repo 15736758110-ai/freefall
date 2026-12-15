@@ -1,0 +1,101 @@
+//! Keep Cairo objects on one rendering thread. Each command is acknowledged
+//! after it has been applied to the sandbox or committed to the compositor.
+use std::{thread, time::Duration};
+
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+use tokio::{
+    runtime::Handle,
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
+
+use crate::{ink::Tone, overlay, protocol::Screen, sandbox::Sandbox};
+
+pub(crate) enum Request {
+    Apply(Value, oneshot::Sender<Result<u8>>),
+    Status(String, Tone, oneshot::Sender<Result<()>>),
+    Frame(oneshot::Sender<Result<Vec<u8>>>),
+}
+
+#[derive(Clone)]
+pub struct Renderer(mpsc::Sender<Request>);
+
+impl Renderer {
+    pub fn sandbox() -> Result<Self> {
+        let (send, mut requests) = mpsc::channel(8);
+        thread::Builder::new()
+            .name("sandbox".into())
+            .spawn(move || {
+                let mut sandbox = Sandbox::default();
+                while let Some(request) = requests.blocking_recv() {
+                    match request {
+                        Request::Apply(cmd, reply) => {
+                            let _ = reply.send(sandbox.execute(&cmd));
+                        }
+                        Request::Frame(reply) => {
+                            let _ = reply.send(sandbox.frame());
+                        }
+                        Request::Status(text, tone, reply) => {
+                            sandbox.ink.set_status(text, tone);
+                            let _ = reply.send(Ok(()));
+                        }
+                    }
+                }
+            })?;
+        Ok(Self(send))
+    }
+
+    pub async fn wayland(screen: Screen, output: Option<String>) -> Result<Self> {
+        let (send, requests) = mpsc::channel(8);
+        let (started, ready) = oneshot::channel();
+        let runtime = Handle::current();
+        thread::Builder::new().name("overlay".into()).spawn(
+            move || match overlay::Overlay::open(screen, output.as_deref()) {
+                Ok(overlay) => {
+                    if started.send(Ok(())).is_ok()
+                        && let Err(e) = runtime.block_on(overlay.run(requests))
+                    {
+                        eprintln!("[OVERLAY] {e:#}");
+                    }
+                }
+                Err(e) => {
+                    let _ = started.send(Err(e));
+                }
+            },
+        )?;
+        timeout(Duration::from_secs(4), ready)
+            .await
+            .context("Overlay startup timed out")???;
+        Ok(Self(send))
+    }
+
+    async fn request<T>(
+        &self,
+        message: impl FnOnce(oneshot::Sender<Result<T>>) -> Request,
+    ) -> Result<T> {
+        timeout(Duration::from_secs(3), async {
+            let (reply, wait) = oneshot::channel();
+            if self.0.send(message(reply)).await.is_err() {
+                bail!("Renderer unavailable");
+            }
+            wait.await.context("Renderer closed")?
+        })
+        .await
+        .context("Renderer timed out")?
+    }
+
+    pub async fn apply(&self, cmd: &Value) -> Result<u8> {
+        self.request(|reply| Request::Apply(cmd.clone(), reply))
+            .await
+    }
+
+    pub async fn status(&self, text: &str, tone: Tone) -> Result<()> {
+        self.request(|reply| Request::Status(text.to_owned(), tone, reply))
+            .await
+    }
+
+    pub async fn frame(&self) -> Result<Vec<u8>> {
+        self.request(Request::Frame).await
+    }
+}
