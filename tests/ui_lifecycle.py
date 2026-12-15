@@ -257,6 +257,39 @@ async def stop(proc):
             raise
 
 
+async def check_capture_failure(binary, tmp):
+    trace = Path(tmp) / "no-display.jsonl"
+    env = os.environ.copy()
+    for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "SWAYSOCK", "HYPRLAND_INSTANCE_SIGNATURE"):
+        env.pop(key, None)
+    env.update(HOME=tmp, CODEX_HOME=tmp, XDG_RUNTIME_DIR=tmp, PULSE_SERVER=f"unix:{tmp}/disabled")
+    proc = await asyncio.create_subprocess_exec(
+        binary,
+        "--mode",
+        "linux",
+        "--no-overlay",
+        "--transport",
+        "chrome",
+        "--timeout",
+        "7",
+        "--trace",
+        trace,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    try:
+        log, _ = await asyncio.wait_for(proc.communicate(), 16)
+    finally:
+        await stop(proc)
+    if proc.returncode != 1 or b"freefall: Screen capture failed" not in log:
+        raise RuntimeError(f"Missing display returned {proc.returncode}. {log[-500:]!r}")
+    events = [json.loads(line)["dir"] for line in trace.read_text().splitlines()]
+    if "end" not in events or "start" in events:
+        raise RuntimeError(f"Expected a local capture failure before signaling, got {events}")
+    print("Chrome reported missing display before signaling")
+
+
 def check_trace(trace, live, voice):
     events = [json.loads(line) for line in trace.read_text().splitlines()]
     expected = 1 if voice else 2 if live else 6 + RAPID_CONNECTIONS
@@ -294,6 +327,8 @@ async def run(live, voice, binary):
     if not chrome:
         raise RuntimeError("Chrome or Chromium is required")
     with tempfile.TemporaryDirectory(prefix="freefall-ui-", ignore_cleanup_errors=True) as tmp:
+        if not live:
+            await check_capture_failure(binary, tmp)
         trace = Path(tmp) / "browser.jsonl"
         log = Path(tmp) / "server.log"
         driver = DRIVER.replace("TEST_MODE", "voice" if voice else "live" if live else "offline")

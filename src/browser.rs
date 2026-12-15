@@ -430,9 +430,15 @@ pub async fn run(opts: Options, backend: Backend, trace: Trace) -> Result<()> {
             headless(&app, &url, outcome).await
         }
     };
+    tokio::pin!(client);
     let result = tokio::select! {
-        result = client=>result,
-        ended = &mut server=>{ended??;Ok(())}
+        result = &mut client => result,
+        ended = &mut server => {
+            ended??;
+            // Headless shutdown stops the server before it finishes reaping Chrome.
+            ensure!(app.stop.is_cancelled(), "Control server stopped unexpectedly");
+            client.await
+        }
     };
     app.stop.cancel();
     if !server.is_finished() && timeout(Duration::from_secs(2), &mut server).await.is_err() {
