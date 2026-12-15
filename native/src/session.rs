@@ -3,14 +3,13 @@
 use std::{
     collections::HashSet,
     io::{self, BufRead},
-    sync::Mutex,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{mpsc, watch},
     time::{sleep, timeout},
 };
 
@@ -24,7 +23,7 @@ use crate::{
 };
 
 pub enum Packet {
-    Frame(Vec<u8>, oneshot::Sender<()>),
+    Frame(Vec<u8>, watch::Sender<Option<Instant>>),
     Json(Value),
 }
 
@@ -40,7 +39,7 @@ pub struct Session<'a> {
     start: Instant,
     outgoing: mpsc::Sender<Packet>,
     ready: watch::Sender<bool>,
-    last_frame: Mutex<Option<Instant>>,
+    last_frame: watch::Sender<Option<Instant>>,
 }
 
 pub fn pair<'a>(opts: &'a Options, trace: &'a Trace) -> (Session<'a>, mpsc::Receiver<Value>, Peer) {
@@ -53,7 +52,7 @@ pub fn pair<'a>(opts: &'a Options, trace: &'a Trace) -> (Session<'a>, mpsc::Rece
         start: Instant::now(),
         outgoing,
         ready,
-        last_frame: Mutex::new(None),
+        last_frame: watch::channel(None).0,
     };
     (
         session,
@@ -105,7 +104,7 @@ impl Session<'_> {
             let frame = match capture.jpeg().await {
                 Ok(bytes) => bytes,
                 Err(e) => {
-                    *self.last_frame.lock().unwrap() = None;
+                    self.last_frame.send_replace(None);
                     failures += 1;
                     eprintln!("[CAPTURE] {e:#}");
                     if failures >= 3 {
@@ -116,15 +115,14 @@ impl Session<'_> {
                 }
             };
             failures = 0;
-            let (sent, wait) = oneshot::channel();
+            let mut delivered = self.last_frame.subscribe();
             self.outgoing
-                .send(Packet::Frame(frame, sent))
+                .send(Packet::Frame(frame, self.last_frame.clone()))
                 .await
                 .context("Peer closed")?;
-            timeout(Duration::from_secs(4), wait)
+            timeout(Duration::from_secs(4), delivered.changed())
                 .await
                 .context("Frame delivery stalled")??;
-            *self.last_frame.lock().unwrap() = Some(Instant::now());
             sleep(period.saturating_sub(start.elapsed())).await;
         }
     }
@@ -132,8 +130,7 @@ impl Session<'_> {
     fn fresh(&self) -> bool {
         let max_age = (2.0 / self.opts.fps).max(2.0);
         self.last_frame
-            .lock()
-            .unwrap()
+            .borrow()
             .is_some_and(|last| last.elapsed().as_secs_f64() <= max_age)
     }
 
@@ -394,8 +391,7 @@ mod tests {
                 panic!()
             };
             assert!(jpeg.starts_with(&[0xff, 0xd8]));
-            sent.send(()).unwrap();
-            tokio::task::yield_now().await;
+            sent.send_replace(Some(Instant::now()));
             let click = json!({"op":"ready","command_id":"b","command":{"type":"computer.click","x":310,"y":360}});
             receive(&peer,json!({"type":"computer.commands","updates":[
                 {"op":"begin","command_id":"a","command":{"type":"computer.ink"}},
@@ -406,7 +402,7 @@ mod tests {
             loop {
                 match peer.outgoing.recv().await.context("No acknowledgment")? {
                     Packet::Frame(_, sent) => {
-                        let _ = sent.send(());
+                        sent.send_replace(Some(Instant::now()));
                     }
                     Packet::Json(reply) => {
                         assert_eq!(reply["kind"], "dc_send");
@@ -455,7 +451,7 @@ mod tests {
         let trace = Trace::default();
         let mut backend = Backend::open(&opts).await?;
         let (session, events, peer) = pair(&opts, &trace);
-        *session.last_frame.lock().unwrap() = Some(Instant::now());
+        session.last_frame.send_replace(Some(Instant::now()));
         receive(&peer, json!({"type":"session.created"})).await?;
         receive(&peer,json!({"type":"computer.commands","updates":[
             {"op":"ready","command_id":"wait","command":{"type":"computer.sleep","seconds":2}},

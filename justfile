@@ -35,8 +35,8 @@ test-headless *args: build-native
     nix develop .#headless --command python3 tests/headless.py {{args}}
 
 # Exercise the browser controls, pending permissions, signaling cancellation and cleanup
-test-ui *args:
-    PYTHONPATH=src python3 tests/ui_lifecycle.py {{args}}
+test-ui *args: build-native
+    python3 tests/ui_lifecycle.py {{args}}
 
 # Decode real loopback Opus packets and measure the tone on a private speaker
 test-audio:

@@ -4,16 +4,16 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import wave
 from pathlib import Path
-from unittest.mock import patch
 
 from aiohttp import ClientSession
 
-from freefall import cli
+ROOT = Path(__file__).resolve().parents[1]
 
 DRIVER = """
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -34,6 +34,16 @@ async function disconnect(s) {
   await wait(150);
 }
 async function offline() {
+  let offers = 0, canceled = 0;
+  const originalFetch = window.fetch;
+  window.fetch = (url, options) => {
+    if (url !== '/offer') return originalFetch(url, options);
+    offers++;
+    return new Promise((_, reject) => options.signal.addEventListener('abort', () => {
+      canceled++;
+      reject(new DOMException('Canceled', 'AbortError'));
+    }, {once:true}));
+  };
   let release;
   const deferred = new Promise(resolve => { release = resolve; });
   const track = canvas.captureStream(1).getVideoTracks()[0];
@@ -65,6 +75,7 @@ async function offline() {
   check(last.tracks.every(t => t.readyState === 'ended'), 'Session limit left a track running');
   check(last.pc.signalingState === 'closed', 'Session limit left the peer connected');
   check(el('statusPill').textContent.includes('time limit'), 'Missing timeout status');
+  check(offers === 3 && canceled === 3, 'Uncanceled offers ' + offers + '/' + canceled);
 }
 async function live() {
   el('micEnabled').checked = false;
@@ -100,7 +111,7 @@ async function voice() {
   await wait(500);
   await disconnect(s);
 }
-(TEST_MODE)().then(() => uiLog('[TEST] PASS')).catch(e => uiLog('[TEST] FAIL ' + e.stack));
+await (TEST_MODE)();
 """
 
 
@@ -132,51 +143,122 @@ def synthetic_mic(tmp):
     ]
 
 
-async def run(live, voice):
-    chrome = shutil.which("google-chrome") or shutil.which("chromium")
+async def wait_for_value(read, label):
+    for _ in range(160):
+        value = read()
+        if value:
+            return value
+        await asyncio.sleep(0.05)
+    raise RuntimeError(f"Timed out waiting for {label}")
+
+
+async def check_origin(client, url):
+    async with client.post(url + "offer", headers={"Origin": "https://example.invalid"}) as response:
+        if response.status != 403:
+            raise RuntimeError("Unexpected cross-origin access")
+    async with client.get(url, headers={"Host": "example.invalid"}) as response:
+        if response.status != 403:
+            raise RuntimeError("Unexpected external host access")
+    body = {"id": "00000000-0000-4000-b000-000000000000", "sdp": "offline"}
+    async with client.post(url + "offer", headers={"Origin": url.rstrip("/")}, json=body) as response:
+        if response.status != 409:
+            raise RuntimeError("Offer allowed without an active connection")
+
+
+async def exercise(client, tmp, url, driver):
+    # Chrome chooses a private debugging port for this disposable profile only.
+    active = Path(tmp) / "chrome" / "DevToolsActivePort"
+    port = await wait_for_value(
+        lambda: active.read_text().splitlines()[0] if active.is_file() and active.stat().st_size else None,
+        "test browser",
+    )
+    async with client.get(f"http://127.0.0.1:{port}/json/list") as response:
+        tab = next(t for t in await response.json() if t["type"] == "page" and t["url"] == "about:blank")
+    async with client.ws_connect(tab["webSocketDebuggerUrl"]) as ws:
+        await ws.send_json({"id": 1, "method": "Page.enable"})
+        await ws.send_json({"id": 2, "method": "Page.navigate", "params": {"url": url}})
+        async with asyncio.timeout(8):
+            while (await ws.receive_json()).get("method") != "Page.loadEventFired":
+                pass
+        expression = "(async () => {\n" + driver + "\n})()"
+        await ws.send_json(
+            {"id": 3, "method": "Runtime.evaluate", "params": {"expression": expression, "awaitPromise": True}}
+        )
+        async with asyncio.timeout(55):
+            while True:
+                response = await ws.receive_json()
+                if response.get("id") == 3:
+                    break
+        if "error" in response:
+            raise RuntimeError(response["error"])
+        if details := response["result"].get("exceptionDetails"):
+            raise RuntimeError(details.get("exception", {}).get("description", details["text"]))
+
+
+async def stop(proc):
+    if proc.returncode is None:
+        proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), 6)
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
+            raise
+
+
+def check_trace(trace, live, voice):
+    events = [json.loads(line) for line in trace.read_text().splitlines()]
+    expected = 1 if voice else 2 if live else 4
+    if sum(e["dir"] == "end" for e in events) != expected:
+        raise RuntimeError(f"Missing disconnect event in {[e['dir'] for e in events]}")
+    if any(e["event"].get("type") == "error" or e["dir"] == "failure" for e in events):
+        raise RuntimeError("Protocol or execution error")
+    for entry in events:
+        message = entry["event"].get("message", "")
+        if message.startswith(("[JS ERR]", "[JS REJECT]", "[FATAL]")):
+            raise RuntimeError(message)
+        if message.startswith(("[VOICE]", "[SKYDIVE TEXT]")):
+            print(message)
+    if voice and any(e["event"].get("type") == "input.text.append" for e in events):
+        raise RuntimeError("Unexpected text steering in voice test")
+    if live and not voice and sum(e["event"].get("type") == "input.accepted" for e in events) != 2:
+        raise RuntimeError("Text steering not acknowledged")
+    if not live and any(e["dir"] == "start" for e in events):
+        raise RuntimeError("Offline test tried signaling")
+    print(f"Verified {expected} browser connections and disconnects")
+
+
+async def run(live, voice, binary):
+    chrome = shutil.which("google-chrome") or shutil.which("google-chrome-stable") or shutil.which("chromium")
     if not chrome:
         raise RuntimeError("Chrome or Chromium is required")
     with tempfile.TemporaryDirectory(prefix="freefall-ui-", ignore_cleanup_errors=True) as tmp:
         trace = Path(tmp) / "browser.jsonl"
-        html = cli.build_html
-        ready = asyncio.Event()
-        start = cli.web.TCPSite.start
-        url = ""
-
-        async def listening(site):
-            nonlocal url
-            await start(site)
-            url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/"
-            ready.set()
-
-        def page(*args, **kwargs):
-            driver = DRIVER.replace("TEST_MODE", "voice" if voice else "live" if live else "offline")
-            return html(*args, **kwargs).replace("</body>", f"<script>{driver}</script></body>")
-
-        offers = 0
-
-        async def offline_offer(_session, _sdp):
-            nonlocal offers
-            offers += 1
-            await asyncio.sleep(10)
-            raise AssertionError("Offer was not canceled")
-
-        args = cli.parse_args(["--ui", "--trace", str(trace), *([] if live else ["--timeout", "2"])])
-        with (
-            patch.object(cli.web.TCPSite, "start", listening),
-            patch.object(cli, "build_html", page),
-            patch.object(cli, "signal_offer", cli.signal_offer if live else offline_offer),
-        ):
-            task = asyncio.create_task(cli.run_poc(args))
-            try:
-                await asyncio.wait_for(ready.wait(), 4)
-                async with ClientSession() as client:
-                    async with client.post(url + "offer", headers={"Origin": "https://example.invalid"}) as resp:
-                        if resp.status != 403:
-                            raise RuntimeError("Unexpected cross-origin access")
+        log = Path(tmp) / "server.log"
+        driver = DRIVER.replace("TEST_MODE", "voice" if voice else "live" if live else "offline")
+        with log.open("wb") as output:
+            server = await asyncio.create_subprocess_exec(
+                binary,
+                "--ui",
+                "--trace",
+                trace,
+                "--timeout",
+                "30" if live else "2",
+                env=os.environ if live else {**os.environ, "CODEX_HOME": tmp},
+                stdout=output,
+                stderr=output,
+            )
+        try:
+            match = await wait_for_value(
+                lambda: re.search(r"http://127\.0\.0\.1:\d+/", log.read_text()), "local server"
+            )
+            url = match.group()
+            async with ClientSession() as client:
+                await check_origin(client, url)
                 proc = await asyncio.create_subprocess_exec(
                     chrome,
                     "--headless=new",
+                    "--remote-debugging-port=0",
                     *(synthetic_mic(tmp) if voice else []),
                     f"--user-data-dir={tmp}/chrome",
                     "--no-first-run",
@@ -184,48 +266,28 @@ async def run(live, voice):
                     "--mute-audio",
                     "--disable-background-networking",
                     "--autoplay-policy=no-user-gesture-required",
-                    url,
-                    env={**os.environ, "PULSE_SERVER": f"unix:{tmp}/disabled"},
+                    "about:blank",
+                    env={**os.environ, "PULSE_SERVER": f"unix:{tmp}/disabled", "CODEX_HOME": tmp},
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
                 )
                 try:
-                    for _ in range(500):
-                        text = trace.read_text()
-                        if "[TEST] " in text or proc.returncode is not None:
-                            break
-                        await asyncio.sleep(0.1)
-                    if "[TEST] PASS" not in text or "[JS ERR]" in text or "[JS REJECT]" in text:
-                        raise RuntimeError("Browser lifecycle test failed")
-                    events = [json.loads(line) for line in text.splitlines()]
-                    expected = 1 if voice else 2 if live else 4
-                    if sum(e["dir"] == "end" for e in events) != expected:
-                        raise RuntimeError(f"Missing disconnect event in {[e['dir'] for e in events]}")
-                    if voice:
-                        if any(e["event"].get("type") == "input.text.append" for e in events):
-                            raise RuntimeError("Unexpected text steering in voice test")
-                        if any(e["event"].get("type") == "error" for e in events):
-                            raise RuntimeError("Voice protocol error")
-                    elif live:
-                        if sum(e["event"].get("type") == "input.accepted" for e in events) != 2:
-                            raise RuntimeError("Text steering not acknowledged")
-                    elif offers != 3:
-                        raise RuntimeError(f"Unexpected signaling attempts: {offers}")
+                    await exercise(client, tmp, url, driver)
                 finally:
-                    if proc.returncode is None:
-                        proc.terminate()
-                    await asyncio.wait_for(proc.wait(), 5)
-                    await asyncio.sleep(0.25)
-            finally:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+                    await stop(proc)
+        finally:
+            await stop(server)
+        if server.returncode != 0:
+            raise RuntimeError(f"Server exited with {server.returncode}")
+        check_trace(trace, live, voice)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--voice", action="store_true")
+    parser.add_argument("--binary", type=Path, default=ROOT / "native/target/release/freefall")
     options = parser.parse_args()
     if options.voice and not options.live:
         parser.error("--voice requires --live")
-    asyncio.run(run(options.live, options.voice))
+    asyncio.run(run(options.live, options.voice, options.binary))
