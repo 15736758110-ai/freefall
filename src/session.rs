@@ -437,18 +437,14 @@ impl Session<'_> {
                     self.notify(SessionEvent::Cleared);
                 }
                 ControlCommand::TestOverlay => {
-                    if let Some(renderer) = &renderer {
-                        for cmd in demo::sample_overlay_commands(screen) {
-                            if let Err(e) = renderer.apply(&cmd).await {
-                                self.notify(SessionEvent::Log(format!(
-                                    "Test overlay failed: {e:#}"
-                                )));
-                                break;
-                            }
-                        }
-                    } else {
-                        self.notify(SessionEvent::Log("Overlay unavailable".into()));
-                    }
+                    let result = match &renderer {
+                        Some(renderer) => demo::draw_sample_overlay(renderer, screen).await,
+                        None => Err(anyhow::anyhow!("no desktop overlay available")),
+                    };
+                    self.notify(SessionEvent::Log(match result {
+                        Ok(()) => "Drew test overlay on active session".into(),
+                        Err(e) => format!("Overlay test failed: {e:#}"),
+                    }));
                 }
                 ControlCommand::SubmitText(text) => {
                     let trimmed = text.trim();
@@ -610,6 +606,32 @@ mod tests {
         })
         .await??;
         assert_eq!(backend.step, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overlay_test_reports_the_result_once() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--bar"]);
+        let trace = Trace::default();
+        let (session, _events, _peer) = pair(&opts, &trace);
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let session = session.with_observer(tx);
+        for (renderer, expected) in [
+            (
+                Some(Renderer::sandbox(false)?),
+                "Drew test overlay on active session",
+            ),
+            (None, "Overlay test failed: no desktop overlay available"),
+        ] {
+            let (tx, commands) = mpsc::channel(1);
+            tx.send(ControlCommand::TestOverlay).await?;
+            drop(tx);
+            session
+                .control(commands, renderer, crate::sandbox::SCREEN)
+                .await?;
+            assert!(matches!(events.try_recv()?, SessionEvent::Log(msg) if msg == expected));
+            assert!(events.try_recv().is_err());
+        }
         Ok(())
     }
 

@@ -1,4 +1,4 @@
-//! Zero-account click-through Wayland ink overlay showcase (`--demo`).
+//! Zero-account click-through desktop ink overlay showcase (`--demo`).
 //! Never reads `auth.json`, never contacts OpenAI, and never injects input.
 #[cfg(not(windows))]
 use std::env;
@@ -17,7 +17,7 @@ use crate::{
     sandbox,
 };
 
-pub const DEMO_BANNER: &str = "Freefall Demo — click-through Wayland ink (no account required)";
+pub const DEMO_BANNER: &str = "Freefall Demo — click-through desktop ink (no account required)";
 pub const DEMO_LABEL: &str = "Try clicking right through this overlay!";
 
 #[derive(Clone, Debug)]
@@ -71,6 +71,13 @@ pub fn sample_overlay_commands(screen: Screen) -> Vec<Value> {
             "text": "freefall Overlay OK — click right through!",
         }),
     ]
+}
+
+pub(crate) async fn draw_sample_overlay(renderer: &Renderer, screen: Screen) -> Result<()> {
+    for cmd in sample_overlay_commands(screen) {
+        renderer.apply(&cmd).await?;
+    }
+    Ok(())
 }
 
 /// Build the scripted ~9s demo command sequence scaled to `screen`.
@@ -217,8 +224,8 @@ pub fn script(screen: Screen) -> Vec<DemoStep> {
     ]
 }
 
-/// Open a safe, input-free desktop click-through overlay when available,
-/// falling back to the offline sandbox renderer otherwise.
+/// Open a click-through overlay or an offline sandbox. Report X11 startup
+/// failures so a broken or unsafe overlay cannot pass a desktop test.
 pub async fn open_preview_renderer(opts: &Options) -> Result<(Renderer, Screen, bool)> {
     if !opts.no_overlay && opts.mode != Mode::Android {
         #[cfg(windows)]
@@ -233,15 +240,28 @@ pub async fn open_preview_renderer(opts: &Options) -> Result<(Renderer, Screen, 
             }
         }
         #[cfg(not(windows))]
-        if env::var_os("WAYLAND_DISPLAY").is_some() {
+        if env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+            || (cfg!(target_os = "linux") && env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()))
+        {
             let mut linux_opts = opts.clone();
             linux_opts.mode = Mode::Linux;
             linux_opts.demo = true;
             linux_opts.no_overlay = false;
-            if let Ok(backend) = Backend::open(&linux_opts).await
-                && let Some(renderer) = backend.renderer
-            {
-                return Ok((renderer, backend.screen, true));
+            match Backend::open(&linux_opts).await {
+                Ok(backend) => {
+                    if let Some(renderer) = backend.renderer {
+                        return Ok((renderer, backend.screen, true));
+                    }
+                }
+                // Never report a successful, invisible sandbox preview for a failed X11 test.
+                #[cfg(target_os = "linux")]
+                Err(e)
+                    if crate::backend::capture::current_compositor()
+                        == crate::backend::capture::Compositor::X11 =>
+                {
+                    return Err(e);
+                }
+                Err(_) => {}
             }
         }
     }

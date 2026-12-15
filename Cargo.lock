@@ -1934,6 +1934,7 @@ dependencies = [
  "wayland-protocols-wlr",
  "webrtc",
  "windows-sys 0.61.2",
+ "x11rb",
  "xcap",
  "xkbcommon",
 ]

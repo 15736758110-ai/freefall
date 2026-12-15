@@ -48,7 +48,28 @@ pub struct Backend {
     pub step: u8,
 }
 
-pub(crate) async fn open_linux_overlay(monitor: &Monitor) -> Option<Renderer> {
+async fn open_linux_overlay(monitor: &Monitor, demo: bool) -> Result<Option<Renderer>> {
+    #[cfg(target_os = "linux")]
+    if monitor.compositor == Compositor::X11 {
+        let dimensions = *monitor.dimensions.read().unwrap();
+        return match Renderer::x11(monitor.screen, monitor.offset, dimensions).await {
+            Ok(renderer) => {
+                println!("[OVERLAY] X11 click-through overlay ready");
+                Ok(Some(renderer))
+            }
+            Err(e) if demo => Err(e.context("X11 overlay failed")),
+            Err(e) => {
+                eprintln!("[OVERLAY] X11 unavailable: {e:#}");
+                Ok(None)
+            }
+        };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = demo;
+    Ok(open_wayland_overlay(monitor).await)
+}
+
+async fn open_wayland_overlay(monitor: &Monitor) -> Option<Renderer> {
     if !monitor.compositor.is_wayland() {
         return None;
     }
@@ -121,7 +142,7 @@ impl Backend {
                     Monitor::detect().await?
                 };
                 let renderer = if !opts.no_overlay {
-                    open_linux_overlay(&monitor).await
+                    open_linux_overlay(&monitor, opts.demo).await?
                 } else {
                     None
                 };
@@ -165,6 +186,11 @@ impl Backend {
             }
         };
         screen.ink = renderer.is_some();
+        // Windows font discovery can exceed the deadline for the first frame.
+        #[cfg(windows)]
+        if screen.ink && !opts.print_context {
+            tokio::task::spawn_blocking(crate::ink::prepare_fonts).await?;
+        }
         Ok(Self {
             screen,
             capture,

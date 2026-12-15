@@ -53,6 +53,60 @@ impl Renderer {
     }
 
     #[cfg(target_os = "linux")]
+    pub async fn x11(screen: Screen, offset: (i32, i32), size: (u32, u32)) -> Result<Self> {
+        use crate::{ink::Ink, x11_overlay::X11Overlay};
+        use tiny_skia::Pixmap;
+
+        let (send, mut requests) = mpsc::channel(8);
+        let (started, ready) = oneshot::channel();
+        thread::Builder::new()
+            .name("x11-overlay".into())
+            .spawn(move || {
+                let mut overlay = match X11Overlay::open(offset, size) {
+                    Ok(overlay) => overlay,
+                    Err(e) => {
+                        let _ = started.send(Err(e));
+                        return;
+                    }
+                };
+                if started.send(Ok(())).is_err() {
+                    return;
+                }
+                let mut ink = Ink::new(screen.width, screen.height);
+                let redraw = |overlay: &mut X11Overlay, ink: &Ink| -> Result<()> {
+                    let mut pixels =
+                        Pixmap::new(size.0, size.1).context("Cannot allocate X11 ink buffer")?;
+                    ink.paint(&mut pixels, size.0 as i32, size.1 as i32)?;
+                    overlay.present(pixels.data_mut())
+                };
+                while let Some(request) = requests.blocking_recv() {
+                    match request {
+                        Request::Apply(cmd, reply) => {
+                            let result = ink.apply(&cmd).and_then(|_| redraw(&mut overlay, &ink));
+                            let _ = reply.send(result.map(|()| 0));
+                        }
+                        Request::Status(text, tone, reply) => {
+                            ink.set_status(text, tone);
+                            let _ = reply.send(redraw(&mut overlay, &ink));
+                        }
+                        Request::Reset(reply) => {
+                            ink.reset();
+                            let _ = reply.send(overlay.hide());
+                        }
+                        Request::Frame(reply) => {
+                            let _ = reply
+                                .send(Err(anyhow::anyhow!("Use X11 screen capture for frames")));
+                        }
+                    }
+                }
+            })?;
+        timeout(Duration::from_secs(4), ready)
+            .await
+            .context("X11 overlay startup timed out")???;
+        Ok(Self(send))
+    }
+
+    #[cfg(target_os = "linux")]
     pub async fn wayland(screen: Screen, target: Option<OutputTarget>) -> Result<Self> {
         let (send, requests) = mpsc::channel(8);
         let (started, ready) = oneshot::channel();
