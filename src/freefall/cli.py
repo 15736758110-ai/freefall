@@ -481,6 +481,10 @@ class LinuxDesktopBackend(BaseBackend):
         self.dry_run = dry_run
         self.wayland = bool(os.environ.get("WAYLAND_DISPLAY")) and shutil.which("grim") is not None
         self.hyprland = bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")) and shutil.which("hyprctl") is not None
+        self.sway = bool(os.environ.get("SWAYSOCK")) and not self.hyprland
+        self.launcher: subprocess.Popen[bytes] | None = None
+        self._legacy_dispatch = False
+        self._dms_launcher = False
         self.output_name: Optional[str] = None
         self.offset_x = 0
         self.offset_y = 0
@@ -508,17 +512,28 @@ class LinuxDesktopBackend(BaseBackend):
         self.supports_ink = bool(self.overlay and self.overlay.proc)
 
         self.platform_hint = (
-            f"{self.width}x{self.height} Linux desktop (Hyprland/Wayland, native {self.screen_w}x{self.screen_h}; "
-            "use Ctrl for shortcuts like copy/paste/new-tab, use computer.hotkey name=spotlight to open the app "
-            "launcher, no macOS menu bar)"
-            if self.hyprland
-            else f"{self.width}x{self.height} Linux desktop ({'Wayland' if self.wayland else 'X11'})"
+            f"{self.width}x{self.height} Linux desktop. Use Ctrl for app shortcuts. "
+            "To open an installed application, use hotkey spotlight to open the app launcher, "
+            "type the application name with text, then press enter. Check the screen for the resulting window"
         )
         self._last_jpeg = self._placeholder()
 
     def close(self) -> None:
+        self.reset_input()
         if self.overlay:
             self.overlay.close()
+
+    def reset_input(self) -> None:
+        self.held_modifiers.clear()
+        self._dms_launcher = False
+        if self.launcher and self.launcher.poll() is None:
+            self.launcher.terminate()
+            try:
+                self.launcher.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                self.launcher.kill()
+                self.launcher.wait()
+        self.launcher = None
 
     def set_status(self, text: str, tone: str = "info") -> None:
         if self.overlay:
@@ -584,44 +599,62 @@ class LinuxDesktopBackend(BaseBackend):
         sy = self.offset_y + int(round(y * self.screen_h / self.height))
         return sx, sy
 
-    def _run(self, argv: list[str], env: Optional[dict[str, str]] = None) -> None:
-        try:
-            subprocess.run(
-                argv, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2.0, check=False
-            )
-        except Exception as e:
-            print(f"  [LINUX CMD WARN] {argv[0]}: {e}", flush=True)
+    def _run(self, argv: list[str], env: Optional[dict[str, str]] = None) -> str:
+        result = subprocess.run(
+            argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3.0, check=True, text=True
+        )
+        return result.stdout.strip()
+
+    def _dispatch(self, expression: str, *legacy: str) -> None:
+        if not self._legacy_dispatch:
+            try:
+                self._run(["hyprctl", "dispatch", expression])
+                return
+            except subprocess.CalledProcessError:
+                pass
+        self._run(["hyprctl", "dispatch", *legacy])
+        self._legacy_dispatch = True
 
     def _move_cursor(self, x: int, y: int) -> None:
         self.cursor_x = max(0, min(self.width - 1, x))
         self.cursor_y = max(0, min(self.height - 1, y))
         sx, sy = self._scale(self.cursor_x, self.cursor_y)
         if self.hyprland:
-            self._run(["hyprctl", "dispatch", "movecursor", str(sx), str(sy)])
+            self._dispatch(f"hl.dsp.cursor.move({{x={sx},y={sy}}})", "movecursor", str(sx), str(sy))
+        elif self.sway:
+            self._run(["swaymsg", "seat", "seat0", "cursor", "set", str(sx), str(sy)])
         elif self.wayland and shutil.which("ydotool"):
             self._run(["ydotool", "mousemove", "--absolute", "-x", str(sx), "-y", str(sy)], env=self.ydotool_env)
         elif shutil.which("xdotool"):
             self._run(["xdotool", "mousemove", str(sx), str(sy)])
+        else:
+            raise OSError("No pointer backend available")
 
     def _ydotool(self, *args: str) -> None:
-        if shutil.which("ydotool"):
-            self._run(["ydotool", *args], env=self.ydotool_env)
+        if self.sway:
+            raise OSError("Global input is disabled for Sway")
+        self._run(["ydotool", *args], env=self.ydotool_env)
 
     def _type_text(self, text: str) -> None:
         if not text:
             return
+        if self._dms_launcher:
+            self._wait_for_launcher()
         # Split on newlines/tabs so enter/tab become real key presses instead of raw control chars
         lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
         for idx, line in enumerate(lines):
             parts = line.split("\t")
             for pidx, part in enumerate(parts):
                 if part:
-                    if shutil.which("wtype"):
-                        self._run(["wtype", "--", part])
+                    if self.sway or (self.wayland and shutil.which("wtype")):
+                        # Allow the compositor to attach the virtual keyboard before its first keystroke.
+                        self._run(["wtype", "-s", "45", "--", part])
                     elif shutil.which("ydotool"):
                         self._ydotool("type", "--key-delay", "1", "--", part)
                     elif shutil.which("xdotool"):
                         self._run(["xdotool", "type", "--clearmodifiers", "--", part])
+                    else:
+                        raise OSError("No typing backend available")
                 if pidx < len(parts) - 1:
                     self._press_key_with_mods("tab", [])
             if idx < len(lines) - 1:
@@ -655,8 +688,17 @@ class LinuxDesktopBackend(BaseBackend):
         # Use kernel uinput (`ydotool key`) whenever modifiers are held or it's a named key
         # so shortcuts work across Wayland apps, XWayland, and Hyprland keybinds.
         lower = key_or_char.lower()
+        if self._dms_launcher and lower in ("enter", "return", "escape", "esc"):
+            if lower in ("enter", "return"):
+                self._wait_for_launcher(require_match=True)
+            self._dms_launcher = False
         code = EVDEV_KEYCODES.get(lower)
-        if code is not None and (mods or len(key_or_char) > 1 or lower == " ") and shutil.which("ydotool"):
+        if (
+            not self.sway
+            and code is not None
+            and (mods or len(key_or_char) > 1 or lower == " ")
+            and shutil.which("ydotool")
+        ):
             seq: list[str] = []
             mod_codes = [EVDEV_KEYCODES[m.lower()] for m in mods if m.lower() in EVDEV_KEYCODES]
             for mc in mod_codes:
@@ -669,26 +711,75 @@ class LinuxDesktopBackend(BaseBackend):
         if not mods and len(key_or_char) == 1:
             self._type_text(key_or_char)
             return
-        if shutil.which("wtype"):
-            self._run(["wtype", "--", key_or_char])
+        key_name = {
+            "enter": "Return",
+            "return": "Return",
+            "esc": "Escape",
+            "backspace": "BackSpace",
+            "pageup": "Page_Up",
+            "pagedown": "Page_Down",
+            "space": "space",
+            " ": "space",
+        }.get(lower, lower.capitalize() if len(lower) > 1 else lower)
+        args = ["wtype", "-s", "45"]
+        for mod in mods:
+            args.extend(["-M", {"cmd": "ctrl", "option": "alt", "super": "logo"}.get(mod.lower(), mod.lower())])
+        self._run([*args, "-k", key_name])
+
+    def _wait_for_launcher(self, require_match: bool = False) -> None:
+        deadline = time.monotonic() + 1.5
+        while True:
+            try:
+                status = json.loads(self._run(["dms", "ipc", "call", "island", "status"]))
+            except (subprocess.CalledProcessError, json.JSONDecodeError):
+                status = {}
+            if "launcherInputFocused" not in status:
+                time.sleep(0.18)
+                return
+            if status["launcherInputFocused"] and (not require_match or status.get("launcherResultCount", 0)):
+                return
+            if time.monotonic() >= deadline:
+                raise TimeoutError("No focused launcher result" if require_match else "Launcher did not gain focus")
+            time.sleep(0.05)
+
+    def _open_launcher(self) -> None:
+        if self.launcher and self.launcher.poll() is None:
+            return
+        if self.hyprland and shutil.which("dms"):
+            try:
+                self._run(["dms", "ipc", "call", "launcher", "open"])
+                self._dms_launcher = True
+                self._wait_for_launcher()
+                return
+            except (OSError, subprocess.SubprocessError):
+                self._dms_launcher = False
+                print("[LAUNCHER] DMS unavailable, trying a standalone launcher", flush=True)
+        launchers = [
+            ["fuzzel", "--prompt=Open app: ", "--no-exit-on-keyboard-focus-loss"],
+            ["rofi", "-show", "drun"],
+            ["wofi", "--show", "drun"],
+        ]
+        for argv in launchers:
+            if not shutil.which(argv[0]):
+                continue
+            self.launcher = subprocess.Popen(argv, stdout=subprocess.DEVNULL)
+            try:
+                self.launcher.wait(timeout=0.20)
+            except subprocess.TimeoutExpired:
+                return
+        raise OSError("No application launcher started")
 
     def _trigger_symbolic_hotkey(self, name: str) -> None:
         n = name.lower()
         if n in ("spotlight", "spotlight_window"):
-            if shutil.which("dms"):
-                self._run(["dms", "ipc", "call", "launcher", "toggle"])
-            elif shutil.which("rofi"):
-                subprocess.Popen(["rofi", "-show", "drun"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            elif shutil.which("wofi"):
-                subprocess.Popen(["wofi", "--show", "drun"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self._open_launcher()
         elif n == "show_desktop" and self.hyprland:
-            self._run(["hyprctl", "dispatch", "togglespecialworkspace"])
-        elif n == "space_left" and self.hyprland:
-            self._run(["hyprctl", "dispatch", "workspace", "e-1"])
-        elif n == "space_right" and self.hyprland:
-            self._run(["hyprctl", "dispatch", "workspace", "e+1"])
+            self._dispatch("hl.dsp.workspace.toggle_special()", "togglespecialworkspace")
+        elif n in ("space_left", "space_right") and self.hyprland:
+            target = "e-1" if n == "space_left" else "e+1"
+            self._dispatch(f'hl.dsp.focus({{workspace="{target}"}})', "workspace", target)
         else:
-            print(f"  [LINUX HOTKEY UNMAPPED] {name}", flush=True)
+            raise ValueError(f"Unsupported hotkey: {name}")
 
     async def execute_command(self, cmd: dict[str, Any]) -> tuple[str, Optional[str]]:
         ctype = str(cmd.get("type") or "")
@@ -714,12 +805,18 @@ class LinuxDesktopBackend(BaseBackend):
             ny = int(y_obj["absolute"]) if "absolute" in y_obj else self.cursor_y + int(y_obj.get("relative", 0))
             await asyncio.to_thread(self._move_cursor, nx, ny)
         elif ctype == "computer.click":
+            self._dms_launcher = False
             if isinstance(cmd.get("x"), dict) and isinstance(cmd.get("y"), dict):
                 if "absolute" in cmd["x"] and "absolute" in cmd["y"]:
                     await asyncio.to_thread(self._move_cursor, int(cmd["x"]["absolute"]), int(cmd["y"]["absolute"]))
             btn = cmd.get("button", "left")
             count = int(cmd.get("count") or cmd.get("clicks") or 1)
-            if self.wayland:
+            if self.sway:
+                button = {"left": "button1", "right": "button3", "middle": "button2"}[btn]
+                for _ in range(max(1, count)):
+                    for action in ("press", "release"):
+                        await asyncio.to_thread(self._run, ["swaymsg", "seat", "seat0", "cursor", action, button])
+            elif self.wayland:
                 code = {"left": "0xC0", "right": "0xC1", "middle": "0xC2"}.get(btn, "0xC0")
 
                 def do_click() -> None:
@@ -801,6 +898,8 @@ class LinuxDesktopBackend(BaseBackend):
             self.set_status(f"Confirm: {title}", tone="warn")
         elif ctype == "computer.confirm.cancel":
             self.set_status("")
+        elif ctype not in ("computer.stop", "computer.hangup"):
+            return "failed", f"Unsupported command: {ctype}"
         return "succeeded", None
 
 
@@ -1535,10 +1634,14 @@ async def run_poc(args: argparse.Namespace) -> None:
                             print("[DONE] Model issued computer.stop!", flush=True)
                             await asyncio.sleep(1.0)
                             finished.set()
+        except ConnectionResetError:
+            print("[SESSION] Local transport closed", flush=True)
         finally:
             frame_task.cancel()
             await asyncio.gather(frame_task, return_exceptions=True)
             write_trace("end", {"reason": "websocket closed"})
+            if isinstance(backend, LinuxDesktopBackend):
+                backend.reset_input()
             if not args.ui:
                 finished.set()
             if hasattr(backend, "overlay") and backend.overlay:
@@ -1615,9 +1718,10 @@ async def run_poc(args: argparse.Namespace) -> None:
                     "--headless=new",
                     f"--user-data-dir={profile.name}",
                     "--no-first-run",
+                    "--password-store=basic",
+                    "--mute-audio",
                     "--disable-background-networking",
                     "--autoplay-policy=no-user-gesture-required",
-                    "--use-fake-ui-for-media-stream",
                     url,
                 ],
                 stdout=subprocess.DEVNULL,
@@ -1646,7 +1750,7 @@ async def run_poc(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Freefall — a Linux/Android WebRTC client for Skydive")
+    p = argparse.ArgumentParser(prog="freefall", description="Freefall — a Linux/Android WebRTC client for Skydive")
     p.add_argument("--probe", action="store_true", help="Check auth, usage quota, and Linux tools (no live session)")
     p.add_argument("--mode", choices=["sandbox", "linux", "android"], default="sandbox")
     p.add_argument(

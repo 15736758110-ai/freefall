@@ -1,4 +1,5 @@
 import asyncio
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -67,6 +68,43 @@ class TestOverlayHelpers(unittest.TestCase):
 
 
 class TestLinuxBackendAndUi(unittest.TestCase):
+    def test_scaled_lua_cursor_dispatch_and_legacy_fallback(self):
+        with patch.dict("os.environ", {}, clear=True):
+            backend = LinuxDesktopBackend(width=1720, height=720, dry_run=False, enable_overlay=False)
+        backend.hyprland = True
+        backend.screen_w, backend.screen_h = 3440, 1440
+        with patch.object(backend, "_run") as run:
+            backend._move_cursor(550, 330)
+            run.assert_called_once_with(["hyprctl", "dispatch", "hl.dsp.cursor.move({x=1100,y=660})"])
+            run.side_effect = [subprocess.CalledProcessError(1, "hyprctl"), "ok", "ok"]
+            backend._move_cursor(25, 40)
+            backend._move_cursor(50, 90)
+            self.assertEqual(run.call_count, 4)
+            run.assert_called_with(["hyprctl", "dispatch", "movecursor", "100", "180"])
+
+    def test_no_enter_when_launcher_has_no_result(self):
+        with patch.dict("os.environ", {}, clear=True):
+            backend = LinuxDesktopBackend(dry_run=False, enable_overlay=False)
+        backend._dms_launcher = True
+        with (
+            patch.object(backend, "_run", return_value='{"launcherInputFocused":true,"launcherResultCount":0}') as run,
+            patch("freefall.cli.time.monotonic", side_effect=[0, 2]),
+            self.assertRaises(TimeoutError),
+        ):
+            backend._press_key_with_mods("enter", [])
+        run.assert_called_once_with(["dms", "ipc", "call", "island", "status"])
+
+    def test_sway_never_uses_the_host_input_daemon(self):
+        with patch.dict("os.environ", {"SWAYSOCK": "/private/sway.sock"}, clear=True):
+            backend = LinuxDesktopBackend(dry_run=False, enable_overlay=False)
+        backend.wayland = True
+        with patch.object(backend, "_run") as run:
+            backend._press_key_with_mods("enter", [])
+            run.assert_called_with(["wtype", "-s", "45", "-k", "Return"])
+            with self.assertRaises(OSError):
+                backend._ydotool("click", "0xC0")
+            self.assertEqual(run.call_count, 1)
+
     def test_build_html_manual_vs_auto_connect(self) -> None:
         manual = build_html(1720, 720, use_mic=True, auto_connect=False)
         self.assertIn("AUTO_CONNECT = false", manual)
@@ -85,13 +123,15 @@ class TestLinuxBackendAndUi(unittest.TestCase):
         with patch.dict("os.environ", {"HYPRLAND_INSTANCE_SIGNATURE": "", "WAYLAND_DISPLAY": ""}, clear=False):
             backend = LinuxDesktopBackend(width=1280, height=720, dry_run=False, enable_overlay=False)
         backend.wayland = True
-        backend.hyprland = False
+        backend.hyprland = True
+        backend.sway = False
         backend.overlay = FakeOverlay()  # type: ignore[assignment]
 
         calls: list[list[str]] = []
 
-        def fake_run(argv: list[str], env: dict | None = None) -> None:
+        def fake_run(argv: list[str], env: dict | None = None) -> str:
             calls.append(argv)
+            return '{"launcherInputFocused": true, "launcherResultCount": 1}'
 
         backend._run = fake_run  # type: ignore[method-assign]
 
@@ -103,7 +143,9 @@ class TestLinuxBackendAndUi(unittest.TestCase):
 
             # 2. Hotkey spotlight triggers dms launcher
             asyncio.run(backend.execute_command({"type": "computer.hotkey", "name": "spotlight"}))
-            self.assertIn(["dms", "ipc", "call", "launcher", "toggle"], calls)
+            self.assertIn(["dms", "ipc", "call", "launcher", "open"], calls)
+            self.assertIn(["dms", "ipc", "call", "island", "status"], calls)
+            asyncio.run(backend.execute_command({"type": "computer.press", "key": "escape"}))
 
             # 3. Hold ctrl + press l + release uses evdev keycodes (29 + 38)
             calls.clear()
@@ -117,10 +159,11 @@ class TestLinuxBackendAndUi(unittest.TestCase):
             # 4. computer.text splits newline into Enter key press
             calls.clear()
             asyncio.run(backend.execute_command({"type": "computer.text", "text": "echo hi\n"}))
-            self.assertEqual(calls[0], ["wtype", "--", "echo hi"])
+            self.assertEqual(calls[0], ["wtype", "-s", "45", "--", "echo hi"])
             self.assertEqual(calls[1], ["ydotool", "key", "28:1", "28:0"])
 
             # 5. computer.inspect returns display/stream metadata
+            backend.hyprland = False
             st, out = asyncio.run(backend.execute_command({"type": "computer.inspect"}))
             self.assertEqual(st, "succeeded")
             self.assertIsNotNone(out)
