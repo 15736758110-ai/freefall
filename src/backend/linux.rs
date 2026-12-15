@@ -858,9 +858,15 @@ impl Linux {
         if self.held_keys.contains(&code) == down {
             return Ok(());
         }
-        // Track the press before awaiting I/O so cancellation can release it.
         if down {
+            // Track even an unacknowledged press so cancellation can release it.
             self.held_keys.insert(code);
+        } else if ((self.sway() || self.hyprland()) && self.devices.is_none())
+            || (self.x11() && self.enigo.is_none())
+        {
+            // Device startup failed before the press could be sent.
+            self.held_keys.remove(&code);
+            return Ok(());
         }
         if self.sway() || self.hyprland() {
             self.devices()
@@ -892,9 +898,6 @@ impl Linux {
     }
 
     async fn hold(&mut self, key: &str, down: bool) -> Result<()> {
-        if keys::button(key).is_ok() {
-            return self.button(key, down).await;
-        }
         if !down && key.is_empty() {
             self.release_held_inputs().await;
             if let Some(portal) = &mut self.portal
@@ -1011,13 +1014,14 @@ impl Linux {
                 }
             }
             "computer.hold" | "computer.release" => {
-                let key = cmd["key"]
-                    .as_str()
-                    .or_else(|| cmd["character"].as_str())
-                    .or_else(|| cmd["button"].as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                self.hold(&key, kind == "computer.hold").await?;
+                let down = kind == "computer.hold";
+                let field = |name: &str| cmd[name].as_str().filter(|s| !s.is_empty());
+                if let Some(button) = field("button") {
+                    self.button(&button.to_ascii_lowercase(), down).await?;
+                } else {
+                    let key = field("key").or_else(|| field("character")).unwrap_or("");
+                    self.hold(&key.to_ascii_lowercase(), down).await?;
+                }
             }
             "computer.press" => {
                 let key = cmd["character"]
@@ -1052,6 +1056,7 @@ impl Linux {
         for code in self.held_keys.clone() {
             if let Err(e) = self.key_edge(code, false).await {
                 eprintln!("[INPUT] Releasing key {code}: {e:#}");
+                self.held_keys.remove(&code);
             }
         }
         for button in self.buttons.clone() {
@@ -1063,6 +1068,7 @@ impl Linux {
 
     pub async fn reset(&mut self) {
         self.release_held_inputs().await;
+        self.buttons.clear();
         if let Err(e) = self.release_pending_keys().await {
             eprintln!("[INPUT] Releasing keys: {e:#}");
         }

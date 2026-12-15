@@ -360,6 +360,74 @@ fn hyprland_cleans_up_held_keys() -> Result<()> {
 }
 
 #[test]
+fn hyprland_holds_arrows_separately_from_mouse_buttons() -> Result<()> {
+    isolated(
+        "hyprland_holds_arrows_separately_from_mouse_buttons",
+        async {
+            record_wayland_input()?;
+            let opts = Options::parse_from(["freefall", "--mode", "linux", "--no-overlay"]);
+            let mut desktop = Backend::open(&opts).await?;
+            for cmd in [
+                json!({"type":"computer.hold","key":"left"}),
+                json!({"type":"computer.hold","key":"","character":"w"}),
+                json!({"type":"computer.release","key":"","character":"w"}),
+                json!({"type":"computer.hold","button":"left"}),
+                json!({"type":"computer.release","button":"left"}),
+                json!({"type":"computer.release","key":"left"}),
+            ] {
+                desktop.execute(&cmd).await?;
+            }
+            desktop.reset().await;
+            assert_eq!(
+                wayland_packets()?,
+                [
+                    json!({"op":"key","code":105,"down":true}),
+                    json!({"op":"key","code":17,"down":true}),
+                    json!({"op":"key","code":17,"down":false}),
+                    json!({"op":"key","code":105,"down":false}),
+                ]
+            );
+            assert!(
+                fs::read_to_string("calls")?.ends_with("ydotool click 0x40\nydotool click 0x80\n")
+            );
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn hyprland_retries_failed_holds_after_worker_recovery() -> Result<()> {
+    isolated(
+        "hyprland_retries_failed_holds_after_worker_recovery",
+        async {
+            let opts = Options::parse_from(["freefall", "--mode", "linux", "--no-overlay"]);
+            let mut desktop = Backend::open(&opts).await?;
+            let hold = json!({"type":"computer.hold","character":"w"});
+            assert!(desktop.execute(&hold).await.is_err());
+            assert!(desktop.execute(&hold).await.is_err());
+            record_wayland_input()?;
+            fs::write(
+                "freefall-wayland",
+                "#!/bin/sh\necho ready\nread -r packet\nexit 1\n",
+            )?;
+            assert!(desktop.execute(&hold).await.is_err());
+            desktop.reset().await;
+            record_wayland_input()?;
+            desktop.execute(&hold).await?;
+            desktop.reset().await;
+            assert_eq!(
+                wayland_packets()?,
+                [
+                    json!({"op":"key","code":17,"down":true}),
+                    json!({"op":"key","code":17,"down":false}),
+                ]
+            );
+            Ok(())
+        },
+    )
+}
+
+#[test]
 fn hyprland_super_shortcuts_use_physical_keys() -> Result<()> {
     isolated("hyprland_super_shortcuts_use_physical_keys", async {
         record_wayland_input()?;
