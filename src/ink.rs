@@ -541,7 +541,12 @@ impl Ink {
         Ok(())
     }
 
-    fn draw_shape(&self, pixmap: &mut Pixmap, transform: Transform, cmd: &Value) -> Result<()> {
+    pub(crate) fn draw_shape(
+        &self,
+        pixmap: &mut Pixmap,
+        transform: Transform,
+        cmd: &Value,
+    ) -> Result<()> {
         let short = cmd["type"]
             .as_str()
             .unwrap_or_default()

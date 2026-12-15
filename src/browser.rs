@@ -34,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    backend::Backend,
+    backend::{Backend, Capture},
     brand,
     ink::Tone,
     options::{Mode, Options, chrome},
@@ -82,6 +82,7 @@ struct App {
     trace: Trace,
     screen: Screen,
     renderer: Option<Renderer>,
+    capture: Capture,
     backend: Arc<AsyncMutex<Backend>>,
     active: Mutex<Option<OfferSlot>>,
     stop: CancellationToken,
@@ -205,6 +206,7 @@ async fn update_overlay(app: &App, test: bool) -> Result<Option<Vec<u8>>> {
             }))
             .await?;
     } else {
+        app.capture.clear_banner();
         renderer.apply(&json!({"type":"annotations.clear"})).await?;
         renderer.status("", Tone::Info).await?;
     }
@@ -238,8 +240,7 @@ async fn write(
             _ = heartbeat.tick()=>sink.send(Message::Ping(Default::default())).await?,
             packet = outgoing.recv()=> match packet {
                 Some(Packet::Frame(frame,delivered))=>{
-                    sink.send(Message::Binary(frame.into())).await?;
-                    delivered.send_replace(Some(std::time::Instant::now()));
+                    delivered.transmit(sink.send(Message::Binary(frame.into()))).await?;
                 }
                 Some(Packet::Json(value))=>sink.send(Message::Text(value.to_string().into())).await?,
                 None=>break,
@@ -256,7 +257,7 @@ async fn connection(
     mut backend: tokio::sync::OwnedMutexGuard<Backend>,
 ) {
     let (mut sink, stream) = socket.split();
-    let (session, events, peer) = session::pair(&app.opts, &app.trace);
+    let (session, events, peer) = session::pair(&app.opts, &app.trace, &backend.capture);
     let mut reason = "Disconnected";
     let mut code = 1000;
     let limit = async {
@@ -392,6 +393,7 @@ pub async fn run(opts: Options, backend: Backend, trace: Trace) -> Result<()> {
         finished,
         screen: backend.screen,
         renderer: backend.renderer.clone(),
+        capture: backend.capture.clone(),
         backend: Arc::new(AsyncMutex::new(backend)),
         active: Mutex::new(None),
         stop: CancellationToken::new(),

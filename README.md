@@ -251,7 +251,7 @@ freefall --mode linux --session-config examples/hyprland.json --print-context
 freefall --mode linux --bar --session-config examples/hyprland.json
 ```
 
-Each action maps an exact name and short description to a fixed `argv` array. When Skydive sends `@ff os` as a single typing command, freefall runs that exact command (never accepting extra arguments) and displays up to 512 bytes of stdout on the overlay. Commands time out after 3 seconds.
+Each action maps an exact name and short description to a fixed `argv` array. When Skydive sends `@ff os` as a single typing command, freefall runs that exact command (never accepting extra arguments) and shows up to 512 bytes of stdout or an error only in the video sent to Skydive. The desktop overlay stays unchanged. Commands time out after 3 seconds.
 
 > **Security note:** Configured actions run automatically as your user. Only add commands you trust to run repeatedly, and keep sensitive information out of descriptions and command output.
 

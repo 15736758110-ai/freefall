@@ -24,8 +24,13 @@ pub(crate) enum Request {
 pub struct Renderer(mpsc::Sender<Request>);
 
 impl Renderer {
+    pub(crate) fn channel() -> (Self, mpsc::Receiver<Request>) {
+        let (send, requests) = mpsc::channel(8);
+        (Self(send), requests)
+    }
+
     pub fn sandbox(demo: bool) -> Result<Self> {
-        let (send, mut requests) = mpsc::channel(8);
+        let (renderer, mut requests) = Self::channel();
         thread::Builder::new()
             .name("sandbox".into())
             .spawn(move || {
@@ -49,7 +54,7 @@ impl Renderer {
                     }
                 }
             })?;
-        Ok(Self(send))
+        Ok(renderer)
     }
 
     #[cfg(target_os = "linux")]
@@ -108,7 +113,7 @@ impl Renderer {
 
     #[cfg(target_os = "linux")]
     pub async fn wayland(screen: Screen, target: Option<OutputTarget>) -> Result<Self> {
-        let (send, requests) = mpsc::channel(8);
+        let (renderer, requests) = Self::channel();
         let (started, ready) = oneshot::channel();
         let runtime = Handle::current();
         thread::Builder::new()
@@ -130,7 +135,7 @@ impl Renderer {
         timeout(Duration::from_secs(4), ready)
             .await
             .context("Overlay startup timed out")???;
-        Ok(Self(send))
+        Ok(renderer)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -140,7 +145,7 @@ impl Renderer {
 
     #[cfg(target_os = "linux")]
     pub async fn gnome_dbus(screen: Screen, rect: Option<(i32, i32, u32, u32)>) -> Result<Self> {
-        let (send, requests) = mpsc::channel(8);
+        let (renderer, requests) = Self::channel();
         let (started, ready) = oneshot::channel();
         let runtime = Handle::current();
         thread::Builder::new()
@@ -162,7 +167,7 @@ impl Renderer {
         timeout(Duration::from_secs(4), ready)
             .await
             .context("GNOME overlay startup timed out")???;
-        Ok(Self(send))
+        Ok(renderer)
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -176,7 +181,7 @@ impl Renderer {
         offset: (i32, i32),
         dimensions: (u32, u32),
     ) -> Result<Self> {
-        let (send, requests) = mpsc::channel(8);
+        let (renderer, requests) = Self::channel();
         let (started, ready) = oneshot::channel();
         let runtime = Handle::current();
         thread::Builder::new()
@@ -198,7 +203,7 @@ impl Renderer {
         timeout(Duration::from_secs(4), ready)
             .await
             .context("Windows overlay startup timed out")???;
-        Ok(Self(send))
+        Ok(renderer)
     }
 
     #[cfg(not(windows))]

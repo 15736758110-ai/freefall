@@ -203,7 +203,7 @@ async fn local_actions() -> Result<()> {
     desktop.screen = sandbox.screen;
     let clean = desktop.capture.jpeg().await?;
     let trace = Trace::default();
-    let (session, events, mut peer) = session::pair(&opts, &trace);
+    let (session, events, mut peer) = session::pair(&opts, &trace, &desktop.capture);
     let driver = async {
         let event = |e: serde_json::Value| json!({"kind":"dc_recv","raw":e.to_string()});
         peer.incoming
@@ -212,7 +212,9 @@ async fn local_actions() -> Result<()> {
         let Packet::Frame(_, delivered) = peer.outgoing.recv().await.unwrap() else {
             panic!()
         };
-        delivered.send_replace(Some(std::time::Instant::now()));
+        delivered
+            .transmit(async { Ok::<_, anyhow::Error>(()) })
+            .await?;
         let ready = json!({"op":"ready","command_id":"ok","command":action});
         peer.incoming.send(event(json!({"type":"computer.commands","updates":[
             {"op":"begin","command_id":"partial","command":action},
@@ -224,7 +226,9 @@ async fn local_actions() -> Result<()> {
         loop {
             match peer.outgoing.recv().await.context("Missing results")? {
                 Packet::Frame(_, delivered) => {
-                    delivered.send_replace(Some(std::time::Instant::now()));
+                    delivered
+                        .transmit(async { Ok::<_, anyhow::Error>(()) })
+                        .await?;
                 }
                 Packet::Json(packet) => {
                     assert_eq!(packet["event"]["type"], "computer.command.results");
@@ -247,10 +251,6 @@ async fn local_actions() -> Result<()> {
         tokio::try_join!(session.run(&mut desktop, events), driver)
     })
     .await??;
-    assert!(desktop.capture.jpeg().await? != clean);
-    desktop
-        .execute(&json!({"type":"annotations.clear"}))
-        .await?;
     assert!(desktop.capture.jpeg().await? == clean);
     let calls = fs::read_to_string("calls")?;
     let dispatched: Vec<_> = calls.lines().filter(|l| !l.contains("monitors")).collect();

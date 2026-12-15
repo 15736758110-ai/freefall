@@ -10,11 +10,13 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use image::{ImageFormat, RgbaImage, codecs::jpeg::JpegEncoder, imageops::FilterType};
 use serde_json::Value;
+use tokio::sync::watch;
 
 #[cfg(target_os = "linux")]
 use super::portal::{PortalCapture, PortalOpenResult};
 use crate::{
     cursor::Cursor,
+    ink::Ink,
     options::executable,
     process::{command, output, run},
     protocol::Screen,
@@ -388,7 +390,7 @@ impl Monitor {
 }
 
 #[derive(Clone)]
-pub enum Capture {
+pub(crate) enum Source {
     #[cfg(test)]
     Unavailable(Arc<std::sync::atomic::AtomicUsize>),
     Sandbox(Renderer),
@@ -397,8 +399,90 @@ pub enum Capture {
     Android(Screen, Dimensions),
 }
 
+#[derive(Clone)]
+pub(crate) struct ActionBanner(Arc<Value>);
+
+impl ActionBanner {
+    pub(crate) fn new(text: String, color: &str) -> Self {
+        Self(Arc::new(serde_json::json!({
+            "type":"annotations.label", "x":36, "y":94, "size":28, "color":color, "text":text
+        })))
+    }
+
+    fn composite(self, jpeg: Vec<u8>) -> Result<Vec<u8>> {
+        let rgba = image::load_from_memory_with_format(&jpeg, ImageFormat::Jpeg)?.into_rgba8();
+        let (w, h) = rgba.dimensions();
+        let mut frame = tiny_skia::Pixmap::from_vec(
+            rgba.into_raw(),
+            tiny_skia::IntSize::from_wh(w, h).context("Empty capture")?,
+        )
+        .context("Invalid capture pixels")?;
+        Ink::new(w, h).draw_shape(&mut frame, tiny_skia::Transform::identity(), &self.0)?;
+        let rgba = RgbaImage::from_raw(w, h, frame.take()).context("Invalid banner pixels")?;
+        let mut encoded = Vec::new();
+        JpegEncoder::new_with_quality(&mut encoded, 80).encode_image(&rgba)?;
+        Ok(encoded)
+    }
+}
+
+#[derive(Clone)]
+pub struct Capture {
+    source: Source,
+    banner: watch::Sender<(u64, Option<ActionBanner>)>,
+}
+
 impl Capture {
+    pub(crate) fn new(source: Source) -> Self {
+        Self {
+            source,
+            banner: watch::Sender::new((0, None)),
+        }
+    }
+
+    pub(crate) fn clear_banner(&self) -> u64 {
+        let mut next = 0;
+        self.banner.send_modify(|(revision, current)| {
+            *revision += 1;
+            *current = None;
+            next = *revision;
+        });
+        next
+    }
+
+    pub(super) fn has_banner(&self) -> bool {
+        self.banner.borrow().1.is_some()
+    }
+
+    pub(crate) fn set_banner_if_unchanged(&self, expected: u64, banner: ActionBanner) {
+        self.banner.send_if_modified(|(revision, current)| {
+            if *revision != expected {
+                return false;
+            }
+            *revision += 1;
+            *current = Some(banner);
+            true
+        });
+    }
+
+    pub(crate) fn watch_banner(&self) -> watch::Receiver<(u64, Option<ActionBanner>)> {
+        self.banner.subscribe()
+    }
+
+    pub(crate) fn banner_revision(&self) -> u64 {
+        self.banner.borrow().0
+    }
+
     pub async fn jpeg(&self) -> Result<Vec<u8>> {
+        let jpeg = self.source.jpeg().await?;
+        let Some(banner) = self.banner.borrow().1.clone() else {
+            return Ok(jpeg);
+        };
+        tokio::task::spawn_blocking(move || banner.composite(jpeg)).await?
+    }
+}
+
+impl Source {
+    async fn jpeg(&self) -> Result<Vec<u8>> {
         let (data, format, screen, dimensions) = match self {
             #[cfg(test)]
             Self::Unavailable(attempts) => {
@@ -629,6 +713,67 @@ fn convert(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(unix)]
+    async fn action_desktop() -> Result<crate::backend::Backend> {
+        use crate::{
+            backend::{Backend, Input, Windows},
+            options::Options,
+        };
+        use clap::Parser;
+
+        let mut desktop = Backend::open(&Options::parse_from(["freefall", "--ui"])).await?;
+        desktop.input = Input::Windows(Box::new(Windows::new(Monitor::default_for(
+            Compositor::Windows,
+        ))));
+        Ok(desktop)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_clear_invalidates_an_in_flight_action() -> Result<()> {
+        let mut desktop = action_desktop().await?;
+        let dir = tempfile::tempdir()?;
+        let release = dir.path().join("release");
+        desktop.actions = serde_json::from_value(json!({
+            "list": {"description":"List", "argv":["sh","-c",
+                r#"while [ ! -f "$1" ]; do sleep 0.01; done; echo windows"#, "list", release]}
+        }))?;
+        let capture = desktop.capture.clone();
+        let plain = capture.jpeg().await?;
+        let list = json!({"type":"computer.text","text":"@ff list"});
+        let mut action = std::pin::pin!(desktop.execute(&list));
+        assert!(futures_util::poll!(&mut action).is_pending());
+        capture.clear_banner();
+        std::fs::write(release, "")?;
+        action.await?;
+        assert!(capture.jpeg().await? == plain);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_wait_and_sleep_preserve_action_output() -> Result<()> {
+        let mut desktop = action_desktop().await?;
+        desktop.actions = serde_json::from_value(json!({
+            "list": {"description":"List", "argv":["sh","-c","echo windows"]}
+        }))?;
+        let capture = desktop.capture.clone();
+        let plain = capture.jpeg().await?;
+        let list = json!({"type":"computer.text","text":"@ff list"});
+        desktop.execute(&list).await?;
+        for kind in ["computer.wait", "computer.sleep"] {
+            desktop.execute(&json!({"type":kind,"ms":0})).await?;
+            assert!(capture.jpeg().await? != plain);
+        }
+        desktop.execute(&json!({"type":"computer.stop"})).await?;
+        assert!(capture.jpeg().await? == plain);
+        desktop.execute(&list).await?;
+        desktop.reset().await;
+        assert!(capture.jpeg().await? == plain);
+        Ok(())
+    }
+
     #[test]
     fn monitor_coordinates_use_focused_output_scale_and_signed_offsets() -> Result<()> {
         let monitor = Monitor::hyprland(

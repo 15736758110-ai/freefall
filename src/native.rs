@@ -29,8 +29,7 @@ async fn write(mut writer: ChildStdin, mut packets: mpsc::Receiver<Packet>) -> R
         match packet {
             Packet::Json(event) => send(&mut writer, &serde_json::to_vec(&event)?).await?,
             Packet::Frame(jpeg, delivered) => {
-                send(&mut writer, &jpeg).await?;
-                delivered.send_replace(Some(std::time::Instant::now()));
+                delivered.transmit(send(&mut writer, &jpeg)).await?;
             }
         }
     }
@@ -106,7 +105,7 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
         }
     }
     let mut worker = Worker::start("freefall-rtc")?;
-    let (session, events, peer) = session::pair(opts, &trace);
+    let (session, events, peer) = session::pair(opts, &trace, &backend.capture);
     let ready = peer.ready;
     let mut writer = None;
     let mut interrupted = false;
@@ -214,7 +213,7 @@ pub async fn run_controlled(
         }
     };
 
-    let (session, events, peer) = session::pair(opts, &trace);
+    let (session, events, peer) = session::pair(opts, &trace, &backend.capture);
     let session = session.with_observer(observer.clone());
     let ready = peer.ready;
     let mut writer = None;

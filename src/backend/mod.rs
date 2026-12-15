@@ -28,7 +28,7 @@ use crate::{
 };
 use android::Android;
 pub use capture::Capture;
-use capture::{Compositor, Monitor, current_compositor};
+use capture::{Compositor, Monitor, Source, current_compositor};
 use linux::Linux;
 use windows::Windows;
 
@@ -120,7 +120,7 @@ impl Backend {
                 let renderer = Renderer::sandbox(opts.demo() || !opts.steer_on_step2.is_empty())?;
                 (
                     sandbox::SCREEN,
-                    Capture::Sandbox(renderer.clone()),
+                    Capture::new(Source::Sandbox(renderer.clone())),
                     Some(renderer),
                     Input::Sandbox,
                 )
@@ -146,7 +146,7 @@ impl Backend {
                 } else {
                     None
                 };
-                let capture = Capture::Linux(monitor.clone());
+                let capture = Capture::new(Source::Linux(monitor.clone()));
                 let screen = monitor.screen;
                 #[cfg(target_os = "linux")]
                 let linux = Linux::with_portal(monitor, portal_input);
@@ -172,7 +172,7 @@ impl Backend {
                 } else {
                     None
                 };
-                let capture = Capture::Windows(monitor.clone());
+                let capture = Capture::new(Source::Windows(monitor.clone()));
                 let screen = monitor.screen;
                 let input = Input::Windows(Box::new(Windows::new(monitor)));
                 (screen, capture, renderer, input)
@@ -180,7 +180,7 @@ impl Backend {
             Mode::Android => {
                 let dimensions = Arc::new(RwLock::new((0, 0)));
                 let screen = android::SCREEN;
-                let capture = Capture::Android(screen, dimensions.clone());
+                let capture = Capture::new(Source::Android(screen, dimensions.clone()));
                 let input = Input::Android(Android::new(dimensions));
                 (screen, capture, None, input)
             }
@@ -219,6 +219,20 @@ impl Backend {
 
     pub async fn execute(&mut self, cmd: &Value) -> Result<()> {
         let kind = cmd["type"].as_str().context("Missing command type")?;
+        if matches!(self.input, Input::Linux(_) | Input::Windows(_))
+            && kind == "computer.text"
+            && let Some(text) = cmd["text"].as_str()
+            && let Some(name) = self.actions.request(text)
+        {
+            self.renderer
+                .as_ref()
+                .context("Local actions require an overlay")?;
+            return self.actions.run(name, &self.capture).await;
+        }
+        // Ordinary input must not invalidate frames while there is no banner to dismiss.
+        if !matches!(kind, "computer.wait" | "computer.sleep") && self.capture.has_banner() {
+            self.capture.clear_banner();
+        }
         if is_drawing(kind) {
             self.renderer
                 .as_ref()
@@ -267,34 +281,8 @@ impl Backend {
                     .apply(cmd)
                     .await?
             }
-            Input::Linux(linux) => {
-                if kind == "computer.text"
-                    && let Some(text) = cmd["text"].as_str()
-                    && let Some(name) = self.actions.request(text)
-                {
-                    let renderer = self
-                        .renderer
-                        .as_ref()
-                        .context("Local actions require an overlay")?;
-                    self.actions.run(name, renderer).await?;
-                } else {
-                    linux.execute(kind, cmd).await?;
-                }
-            }
-            Input::Windows(windows) => {
-                if kind == "computer.text"
-                    && let Some(text) = cmd["text"].as_str()
-                    && let Some(name) = self.actions.request(text)
-                {
-                    let renderer = self
-                        .renderer
-                        .as_ref()
-                        .context("Local actions require an overlay")?;
-                    self.actions.run(name, renderer).await?;
-                } else {
-                    windows.execute(kind, cmd).await?;
-                }
-            }
+            Input::Linux(linux) => linux.execute(kind, cmd).await?,
+            Input::Windows(windows) => windows.execute(kind, cmd).await?,
             Input::Android(android) => android.execute(kind, cmd).await?,
         }
         Ok(())
@@ -307,6 +295,7 @@ impl Backend {
     }
 
     pub async fn reset(&mut self) {
+        self.capture.clear_banner();
         self.discard_pending_gesture();
         match &mut self.input {
             Input::Linux(linux) => linux.reset().await,
@@ -395,7 +384,7 @@ mod tests {
             let monitor = Monitor::default_for(compositor);
             let backend = Backend {
                 screen: monitor.screen,
-                capture: Capture::Linux(monitor.clone()),
+                capture: Capture::new(Source::Linux(monitor.clone())),
                 renderer: None,
                 input: Input::Linux(Box::new(Linux::new(monitor))),
                 actions: Actions::default(),
