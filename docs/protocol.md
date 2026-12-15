@@ -86,6 +86,7 @@ freefall logs failure details locally. The service rejected unsupported result f
 - `computer.move` uses absolute or relative image coordinates. `computer.drag` can start a held button followed by moves and a release. Negative vertical scroll moves down in the tested apps.
 - On Android, a drag can span several command batches. freefall stores its starting point, tracks moves locally and submits a single ADB swipe on release. A scroll command also becomes a swipe. A stale frame or disconnect discards unfinished gestures.
 - `computer.hold`, `computer.press`, `computer.text` and `computer.release` handle keyboard actions. The Linux backend maps the `spotlight` hotkey to a launcher and the `cmd` modifier to Super, and the context reserves Ctrl for app shortcuts.
+- On Linux, `{"type":"computer.hold","character":"w"}` keeps the physical W key down across commands. Release it with `{"type":"computer.release","character":"w"}` or release all held inputs with `{"type":"computer.release"}`. Only modifiers appear in `held_modifiers`.
 - `computer.safety.started`, `computer.safety.finished` and `computer.label.updated` supply status information. `computer.hangup` is acknowledged before disconnecting.
 - `--trace` records the start, negotiated directions, channel events, command results, audio statistics and shutdown. It can contain private text. Keep traces outside the checkout.
 
