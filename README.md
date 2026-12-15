@@ -50,7 +50,7 @@ The client scales captures to a 540×1200 portrait stream and maps gestures back
 
 ## Diagnostics
 
-`nix run . -- --probe` checks the local environment and account endpoints without opening a WebRTC session. Signaling reads `$CODEX_HOME/auth.json` or `~/.codex/auth.json`. The Rust worker and the browser do not need the OAuth token.
+`nix run . -- --probe` checks the installed workers, local tools, Wayland layer-shell support and account endpoints without opening a WebRTC session or capturing the screen. Signaling reads `$CODEX_HOME/auth.json` or `~/.codex/auth.json`. The Rust worker and the browser do not need the OAuth token.
 
 Add `--trace /path/to/private/session.jsonl` for timestamped events, command results and audio counts. New files use mode 0600. Traces and terminal output can include prompts, labels, typed text and session identifiers. Keep them private. See [protocol notes](docs/protocol.md) for the event formats and native transport.
 

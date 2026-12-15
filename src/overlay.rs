@@ -123,6 +123,17 @@ pub struct Overlay {
     ink: Ink,
 }
 
+pub(crate) fn layer_shell_version() -> Result<u32> {
+    let conn = Connection::connect_to_env()?;
+    let (globals, _) = registry_queue_init::<State>(&conn)?;
+    globals.contents().with_list(|list| {
+        list.iter()
+            .find(|g| g.interface == "zwlr_layer_shell_v1")
+            .map(|g| g.version)
+            .context("Compositor does not advertise wlr-layer-shell")
+    })
+}
+
 impl Overlay {
     pub fn open(screen: Screen, name: Option<&str>) -> Result<Self> {
         let conn = Connection::connect_to_env()?;

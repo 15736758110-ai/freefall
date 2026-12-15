@@ -110,6 +110,25 @@ pub async fn probe() -> Result<()> {
             }
         );
     }
+    if env::var_os("WAYLAND_DISPLAY").is_some() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::overlay::layer_shell_version());
+        });
+        let layer = match tokio::time::timeout(Duration::from_secs(2), rx).await {
+            Ok(Ok(Ok(v))) => format!("supported (v{v})"),
+            Ok(Ok(Err(e))) => format!("unavailable ({e:#})"),
+            Ok(Err(_)) => "probe failed".into(),
+            Err(_) => "compositor timed out".into(),
+        };
+        println!("  wlr-layer-shell : {layer}");
+    }
+    for name in ["freefall-rtc", "freefall-wayland"] {
+        match crate::process::sibling(name) {
+            Ok(path) => println!("  {name:16}: {}", path.display()),
+            Err(e) => println!("  {name:16}: {e}"),
+        }
+    }
     for tool in [
         "grim",
         "hyprctl",
