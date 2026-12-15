@@ -37,12 +37,17 @@ async fn write(mut writer: ChildStdin, mut packets: mpsc::Receiver<Packet>) -> R
     Ok(())
 }
 
-async fn read(worker: &mut Worker, incoming: mpsc::Sender<Value>) -> Result<()> {
-    while let Some(line) = worker.reader.next_line().await? {
-        incoming
-            .send(serde_json::from_str(&line)?)
-            .await
-            .context("Session closed")?;
+async fn read(
+    reader: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
+    incoming: mpsc::Sender<Value>,
+) -> Result<()> {
+    while let Some(line) = reader.next_line().await? {
+        let event: Value = serde_json::from_str(&line)?;
+        // EOF can win the session's select before a queued fatal event is read.
+        if event["kind"] == "fatal" {
+            bail!("{}", event["message"].as_str().unwrap_or("Media error"));
+        }
+        incoming.send(event).await.context("Session closed")?;
     }
     bail!("Media worker closed unexpectedly")
 }
@@ -53,7 +58,10 @@ async fn handshake(
     worker: &mut Worker,
     trace: &Trace,
 ) -> Result<()> {
-    let config = json!({"mic":opts.mic,"play":opts.play_audio,"input":opts.audio_input,"output":opts.audio_output});
+    let mut config = json!({"mic":opts.mic,"play":opts.play_audio,"input":opts.audio_input,"output":opts.audio_output});
+    if opts.system_audio {
+        config["system_audio"] = json!(true);
+    }
     send(worker.stdin()?, &serde_json::to_vec(&config)?).await?;
     let line = worker
         .reader
@@ -110,7 +118,7 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
             writer = Some(tokio::spawn(write(stdin, peer.outgoing)));
             tokio::select! {
                 result = session.run(&mut backend,events) => result?,
-                result = read(&mut worker,peer.incoming) => result?,
+                result = read(&mut worker.reader,peer.incoming) => result?,
             }
             ensure!(
                 *ready.borrow(),
@@ -226,7 +234,7 @@ pub async fn run_controlled(
             writer = Some(tokio::spawn(write(stdin, peer.outgoing)));
             tokio::select! {
                 result = session.run_with_control(&mut backend, events, Some(control)) => result?,
-                result = read(&mut worker, peer.incoming) => result?,
+                result = read(&mut worker.reader, peer.incoming) => result?,
             }
             Ok::<(), anyhow::Error>(())
         };
@@ -275,4 +283,15 @@ pub async fn run_controlled(
         closed?;
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn worker_exit_preserves_the_fatal_diagnostic() {
+    use tokio::io::AsyncBufReadExt;
+    let output = b"{\"kind\":\"fatal\",\"message\":\"Audio negotiation failed\"}\n";
+    let (incoming, _rx) = mpsc::channel(1);
+    let error = read(&mut output.as_slice().lines(), incoming)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Audio negotiation failed");
 }

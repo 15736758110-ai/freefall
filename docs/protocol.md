@@ -42,8 +42,10 @@ The 16 KiB budget applies only to the shortcut list and is set by Freefall. In o
 | Stream | Client behavior |
 | --- | --- |
 | Video | Send-only H.264 at 90 kHz, packetization mode 1. The native worker encodes with OpenH264. Chrome uses a canvas stream. |
-| Audio | Send/receive Opus negotiated as `opus/48000/2`. The Rust source sends 20 ms frames from mono PCM, an input WAV or silence. |
+| Audio | Send/receive Opus negotiated as `opus/48000/2`. The Rust source sends 20 ms frames from mono PCM, an input WAV or silence. With both Linux inputs enabled it also offers a send-only `system-audio` track. |
 | Commands | A pre-negotiated ordered SCTP channel with ID 0 and an empty label, matching `transport.dcid`. Messages are UTF-8 JSON. |
+
+In a live test the server answered `sendrecv` for the primary audio section and `inactive` for the second. In that case Freefall selects a single source per frame. It buffers 100 ms of microphone audio to preserve speech onset and holds microphone priority for 400 ms after the last positive detection. Detection runs locally on the microphone only.
 
 A remote audio track and `sendrecv` SDP do not establish that speech was sent. The live voice tests received ink responses with zero incoming audio packets. A local loopback test independently verifies decoding and playback. `--speak-labels` is optional local synthesis.
 

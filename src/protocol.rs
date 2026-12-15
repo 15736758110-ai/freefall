@@ -470,9 +470,16 @@ pub async fn signal(
 fn directions(answer: &str) -> Value {
     let mut media = json!({});
     let mut kind = "";
+    let mut saw_audio = false;
     for line in answer.lines() {
         if let Some(desc) = line.strip_prefix("m=") {
             kind = desc.split_whitespace().next().unwrap_or_default();
+            if kind == "audio" {
+                if saw_audio {
+                    kind = "system_audio";
+                }
+                saw_audio = true;
+            }
         } else if !kind.is_empty()
             && matches!(
                 line,
@@ -621,6 +628,10 @@ mod tests {
 
     #[test]
     fn log_directions_without_identifiers() {
+        assert_eq!(
+            directions("m=audio 9\r\na=sendrecv\r\nm=audio 9\r\na=inactive\r\n"),
+            json!({"audio":"sendrecv","system_audio":"inactive"})
+        );
         assert_eq!(
             directions(
                 "v=0\r\nm=audio 9\r\na=sendrecv\r\nm=video 9\r\na=recvonly\r\na=ice-pwd:private\r\n"

@@ -89,7 +89,12 @@ async fn add_track(
     let track = Arc::new(TrackLocalStaticSample::new(
         codec,
         id.to_owned(),
-        "freefall".into(),
+        if id == "system-audio" {
+            "freefall-system"
+        } else {
+            "freefall"
+        }
+        .into(),
     ));
     let tx = pc
         .add_transceiver_from_track(
@@ -111,7 +116,7 @@ async fn run(
     h264: RTCRtpCodecCapability,
     sound: &mut audio::Audio,
 ) -> Result<()> {
-    let audio = add_track(pc, opus, "audio", RTCRtpTransceiverDirection::Sendrecv).await?;
+    let audio = sound.add_tracks(pc, opus).await?;
     let video = add_track(pc, h264, "screen", RTCRtpTransceiverDirection::Sendonly).await?;
     let dc = pc
         .create_data_channel(
@@ -168,8 +173,16 @@ async fn run(
     let answer: Value =
         serde_json::from_slice(&read_message(&mut reader)?.context("missing answer")?)?;
     let sdp = answer["sdp"].as_str().context("expected SDP answer")?;
-    pc.set_remote_description(RTCSessionDescription::answer(sdp.to_string())?)
-        .await?;
+    let answer = RTCSessionDescription::answer(sdp.to_string())?;
+    #[cfg(target_os = "linux")]
+    let audio = match sound.negotiate(audio, &answer) {
+        Ok(tracks) => tracks,
+        Err(e) => {
+            send(json!({"kind":"fatal","message":format!("Audio negotiation failed: {e:#}")}));
+            return Ok(());
+        }
+    };
+    pc.set_remote_description(answer).await?;
 
     let mut encoder = encoder()?;
     let mut previous = Instant::now();

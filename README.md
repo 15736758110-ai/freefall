@@ -67,6 +67,7 @@ freefall.exe --mode windows --bar
 - The window is transparent around a rounded panel. On Hyprland, add a rule such as `float`, `decorate = false`, `no_shadow`, `no_blur` for class `freefall-bar` so the compositor does not frame it.
 - **Test overlay** works offline before connecting.
 - **Connect** starts a live session; the button turns into **Cancel** while connecting and **Stop** once connected.
+- **System audio** (native Linux only) shares everything playing on the default output, including notifications, calls and local speech playback. It is off by default. For desktop sound alone, turn **Mic** off and use **Connect**. **Wake** sessions always use the microphone and also share the desktop output if **System audio** is on. Stop the session before changing either input.
 - **Wake** toggles offline hands-free voice triggering on or off (off by default): say **“hey freefall”** to start a voice session and **“stop freefall”** to immediately stop it locally, release held input, and clear the overlay.
 - Pressing `Esc` twice while the bar is focused immediately stops the session, releases any held input, and clears the overlay.
 - Uses a light theme by default; pass `--bar-theme dark` for dark mode.
@@ -76,6 +77,10 @@ freefall.exe --mode windows --bar
 ```sh
 nix run . -- --mode linux --mic --interactive --timeout 300
 ```
+
+On Linux, add `--system-audio` to include playback from the default output monitor through `pacat` (PulseAudio or PipeWire-Pulse). Freefall leaves the system default devices unchanged. To prevent feedback, avoid playing Skydive responses through the captured output.
+
+With both inputs enabled, Freefall offers a separate Opus track for each source. If the server accepts just one, local speech detection switches that track to your microphone while you speak. Playback resumes after a short pause. Audio skipped during speech is discarded. The log shows which mode the server negotiated.
 
 Wait for `[READY]`, switch to the window you want help with, and speak (“What am I looking at?”, “Show me where to click”) or type in the terminal. Use `/clear` to erase ink and `/quit`, `EOF`, or `Ctrl+C` to disconnect. The default terminal time limit is 35 seconds (unlimited in `--bar` and `--ui`). Add `--no-overlay` if you want Skydive to draw directly inside a paint app without the annotation layer.
 
