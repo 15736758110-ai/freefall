@@ -7,6 +7,7 @@
   :root { color-scheme:dark; font:14px system-ui,sans-serif; color:#e9eef7; background:#12151b; }
   body { max-width:1400px; margin:0 auto; padding:16px; }
   canvas { border:1px solid #303945; max-width:100%; max-height:55vh; height:auto; display:block; margin:auto; }
+  canvas[hidden] { display:none; }
   #topbar { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:10px; }
   #statusPill {
     padding:6px 12px; border-radius:999px; background:#1c2430;
@@ -22,27 +23,29 @@
   button.secondary { background:#445; }
   button:disabled { opacity:0.45; cursor:not-allowed; }
   pre { background:#0a0e15; padding:10px; max-height:18vh; white-space:pre-wrap; overflow-wrap:anywhere; overflow:auto; font-size:12px; }
-  #reply { margin:10px 0; padding-left:12px; border-left:3px solid #5cd8ec; color:#c3f5ff; font-size:18px; white-space:pre-wrap; }
+  #reply { margin:10px 0; padding-left:12px; border-left:3px solid #5cd8ec; color:#c3f5ff; font-size:18px; white-space:pre-wrap; overflow-wrap:anywhere; max-height:25vh; overflow:auto; }
   #reply:empty {display:none;}
 </style>
 </head>
 <body>
 <div id="topbar">
-  <strong>Freefall (@WIDTH@x@HEIGHT@)</strong>
+  <strong>Freefall</strong>
+  <span>@TARGET@</span>
   <button id="connectBtn">Connect</button>
   <button id="disconnectBtn" class="danger" disabled>Disconnect</button>
   <label><input type="checkbox" id="micEnabled"> Microphone</label>
   <button id="muteMicBtn" class="secondary" disabled>Mute Mic</button>
   <button id="clearAudioBtn" class="secondary" disabled>Interrupt Audio</button>
-  <button id="testOverlayBtn" class="secondary">Test Overlay</button>
-  <button id="clearOverlayBtn" class="secondary">Clear Overlay</button>
+  <button id="testOverlayBtn" class="secondary" @INK@>Test Overlay</button>
+  <button id="clearOverlayBtn" class="secondary" @INK@>Clear Overlay</button>
+  <button id="previewBtn" class="secondary" aria-controls="screen">Preview</button>
   <button id="unmuteBtn" class="secondary" style="display:none;">Enable Audio</button>
   <span id="statusPill">@STATUS@</span>
   <audio id="remoteAudio" controls autoplay style="height:28px;"></audio>
   <span id="audioStats">idle</span>
 </div>
 <div id="reply" role="status" aria-live="polite"></div>
-<canvas id="screen" width="@WIDTH@" height="@HEIGHT@"></canvas>
+<canvas id="screen" width="@WIDTH@" height="@HEIGHT@" @PREVIEW@></canvas>
 <div id="controls">
   <input id="promptInput" aria-label="Message" placeholder="Tell Skydive what to do on screen…" autocomplete="off" />
   <button id="sendBtn" disabled>Send</button>
@@ -124,7 +127,11 @@ function send(s, event) {
 
 function displayText(text) {
   if (!text) return;
-  el('reply').textContent = text;
+  const reply = el('reply');
+  const lines = reply.textContent ? reply.textContent.split('\n') : [];
+  if (lines.at(-1) !== text) lines.push(text);
+  reply.textContent = lines.slice(-12).join('\n');
+  reply.scrollTop = reply.scrollHeight;
   uiLog('[SKYDIVE TEXT] ' + text);
 }
 
@@ -143,8 +150,11 @@ function receive(s, data) {
     for (const update of event.updates) {
       const c = update.command;
       if (update.op !== 'ready' || !c || c.type === 'computer.text') continue;
+      if (c.type.endsWith('.clear')) el('reply').textContent = '';
       displayText(c.text || c.label || c.label_text || c.title);
     }
+  } else if (event.type === 'annotations.clear') {
+    el('reply').textContent = '';
   } else if (event.type === 'computer.label.updated') {
     displayText(event.title || event.label || event.text);
   } else if (event.type === 'computer.safety.started') {
@@ -221,7 +231,7 @@ async function stats(s) {
 async function connect(s) {
   const ws = s.ws;
   ws.binaryType = 'arraybuffer';
-  ws.onclose = () => closeSession(s, 'Disconnected');
+  ws.onclose = e => closeSession(s, e.reason || 'Disconnected', e.code === 1011 ? 'error' : '');
   await new Promise((resolve, reject) => {
     ws.onopen = resolve;
     ws.onerror = () => reject(new Error('Could not reach Freefall'));
@@ -292,7 +302,7 @@ async function connect(s) {
         if (pc.connectionState === 'disconnected') closeSession(s, 'Connection lost', 'error');
       }, 4000));
     }
-    if (state === 'connected' && dc.readyState === 'open') status('Connected');
+    if (state === 'connected' && s.ready) status('Connected');
   };
   s.timers.push(setInterval(() => stats(s).catch(() => {}), 1000));
   await pc.setLocalDescription(await pc.createOffer());
@@ -345,6 +355,7 @@ async function overlay(action) {
   try {
     const result = await (await fetch('/overlay/' + action, {method:'POST'})).json();
     if (!result.ok) throw new Error(result.reason);
+    if (action === 'clear') el('reply').textContent = '';
     uiLog('[OVERLAY] ' + action + ' succeeded');
   } catch (error) {
     status(error.message, 'error');
@@ -369,6 +380,15 @@ el('muteMicBtn').onclick = () => {
 el('clearAudioBtn').onclick = () => send(current, {type:'audio_clear'});
 el('testOverlayBtn').onclick = () => overlay('test');
 el('clearOverlayBtn').onclick = () => overlay('clear');
+function updatePreview() {
+  el('previewBtn').textContent = canvas.hidden ? 'Show Preview' : 'Hide Preview';
+  el('previewBtn').setAttribute('aria-expanded', String(!canvas.hidden));
+}
+el('previewBtn').onclick = () => {
+  canvas.hidden = !canvas.hidden;
+  updatePreview();
+};
+updatePreview();
 window.addEventListener('pagehide', () => closeSession(current, 'Disconnected'));
 window.addEventListener('error', e => uiLog('[JS ERR] ' + e.message));
 window.addEventListener('unhandledrejection', e => uiLog('[JS REJECT] ' + e.reason));

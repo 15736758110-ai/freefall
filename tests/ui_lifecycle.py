@@ -58,6 +58,13 @@ async function offline() {
     await until(() => ctx.getImageData(canvas.width/2,canvas.height/2-70,1,1).data[1]<120, 'clear');
     await disconnect(s);
   }
+  el('connectBtn').click();
+  const last = current;
+  await until(() => last.pc?.localDescription, 'final offer');
+  await until(() => !current, 'automatic disconnect');
+  check(last.tracks.every(t => t.readyState === 'ended'), 'Session limit left a track running');
+  check(last.pc.signalingState === 'closed', 'Session limit left the peer connected');
+  check(el('statusPill').textContent.includes('time limit'), 'Missing timeout status');
 }
 async function live() {
   el('micEnabled').checked = false;
@@ -154,7 +161,7 @@ async def run(live, voice):
             await asyncio.sleep(10)
             raise AssertionError("Offer was not canceled")
 
-        args = cli.parse_args(["--ui", "--trace", str(trace)])
+        args = cli.parse_args(["--ui", "--trace", str(trace), *([] if live else ["--timeout", "2"])])
         with (
             patch.object(cli.web.TCPSite, "start", listening),
             patch.object(cli, "build_html", page),
@@ -191,7 +198,7 @@ async def run(live, voice):
                     if "[TEST] PASS" not in text or "[JS ERR]" in text or "[JS REJECT]" in text:
                         raise RuntimeError("Browser lifecycle test failed")
                     events = [json.loads(line) for line in text.splitlines()]
-                    expected = 1 if voice else 2 if live else 3
+                    expected = 1 if voice else 2 if live else 4
                     if sum(e["dir"] == "end" for e in events) != expected:
                         raise RuntimeError(f"Missing disconnect event in {[e['dir'] for e in events]}")
                     if voice:
@@ -202,7 +209,7 @@ async def run(live, voice):
                     elif live:
                         if sum(e["event"].get("type") == "input.accepted" for e in events) != 2:
                             raise RuntimeError("Text steering not acknowledged")
-                    elif offers != 2:
+                    elif offers != 3:
                         raise RuntimeError(f"Unexpected signaling attempts: {offers}")
                 finally:
                     if proc.returncode is None:

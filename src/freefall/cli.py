@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from importlib.resources import files
 from typing import Any, Optional
 
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientError, ClientSession, ClientTimeout, web
 from PIL import Image, ImageDraw
 
 from .ink import InkLayer
@@ -39,7 +39,7 @@ def load_codex_auth() -> tuple[str, str]:
 
 def probe_environment() -> int:
     """Check Codex auth, Skydive usage/entitlement endpoints, and local Linux tooling (zero WebRTC usage)."""
-    print("=== Freefall Probe (offline-safe, zero WebRTC usage) ===")
+    print("=== Freefall Probe (account checks only, no WebRTC session) ===")
     ydotool_sock = os.environ.get("YDOTOOL_SOCKET") or (
         "/run/ydotoold/socket" if os.path.exists("/run/ydotoold/socket") else "(none)"
     )
@@ -1036,8 +1036,20 @@ class AndroidAdbBackend(BaseBackend):
 # ---------------------------------------------------------------------------
 
 
-def build_html(width: int, height: int, use_mic: bool, auto_connect: bool = True) -> str:
+def build_html(
+    width: int,
+    height: int,
+    use_mic: bool,
+    auto_connect: bool = True,
+    *,
+    mode: str = "sandbox",
+    live_input: bool = False,
+    ink_enabled: bool = True,
+) -> str:
     init_status = "Connecting..." if auto_connect else "Disconnected (click Connect to start)"
+    target = {"sandbox": "Sandbox", "linux": "Linux desktop", "android": "Android"}[mode]
+    if mode != "sandbox":
+        target += " · " + ("Live input" if live_input else "Overlays only" if ink_enabled else "Input disabled")
     return (
         files("freefall")
         .joinpath("ui.html")
@@ -1046,6 +1058,9 @@ def build_html(width: int, height: int, use_mic: bool, auto_connect: bool = True
         .replace("@HEIGHT@", str(height))
         .replace("@MIC@", json.dumps(use_mic))
         .replace("@AUTO@", json.dumps(auto_connect))
+        .replace("@TARGET@", target)
+        .replace("@INK@", "" if ink_enabled else "disabled")
+        .replace("@PREVIEW@", "hidden" if mode == "linux" else "")
         .replace("@STATUS@", init_status)
     )
 
@@ -1173,7 +1188,15 @@ async def run_poc(args: argparse.Namespace) -> None:
     async def handle_index(_request: web.Request) -> web.Response:
         auto_connect = (not args.ui) or args.auto_connect
         return web.Response(
-            text=build_html(backend.width, backend.height, use_mic=args.ui, auto_connect=auto_connect),
+            text=build_html(
+                backend.width,
+                backend.height,
+                use_mic=args.ui,
+                auto_connect=auto_connect,
+                mode=args.mode,
+                live_input=args.live_input,
+                ink_enabled=backend.supports_ink,
+            ),
             content_type="text/html",
         )
 
@@ -1213,8 +1236,16 @@ async def run_poc(args: argparse.Namespace) -> None:
             ws = web.WebSocketResponse(heartbeat=10)
             await ws.prepare(request)
             active = ws
+            session_ready.clear()
             try:
-                await exchange(BrowserPeer(ws))
+                async with asyncio.timeout(args.timeout if args.ui else None):
+                    await exchange(BrowserPeer(ws))
+            except TimeoutError:
+                print(f"[TIMEOUT] Reached {args.timeout}s, disconnecting", flush=True)
+                await ws.close(message=b"Session time limit reached")
+            except RuntimeError as exc:
+                print(f"[SESSION] {exc}", flush=True)
+                await ws.close(code=1011, message=b"Session failed. Check Freefall logs.")
             finally:
                 active = None
                 await ws.close()
@@ -1256,6 +1287,8 @@ async def run_poc(args: argparse.Namespace) -> None:
                     write_trace("ui", {"message": pkt["message"]})
                 elif kind == "stats":
                     on_stats(pkt)
+                elif kind == "dc_open":
+                    write_trace("channel", {"state": "open"})
                 elif kind == "fatal":
                     raise RuntimeError(pkt["message"])
                 elif kind == "sent":
@@ -1561,7 +1594,12 @@ async def run_poc(args: argparse.Namespace) -> None:
             try:
                 await asyncio.wait_for(finished.wait(), timeout=args.timeout)
             except asyncio.TimeoutError:
+                if not session_ready.is_set():
+                    raise RuntimeError("Timed out before the session started") from None
                 print(f"[TIMEOUT] Reached {args.timeout}s", flush=True)
+            else:
+                if not session_ready.is_set():
+                    raise RuntimeError("Connection closed before the session started")
             finally:
                 if proc:
                     proc.terminate()
@@ -1604,7 +1642,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--reasoning-effort", default="low", choices=["none", "xlow", "low", "medium", "high"])
     p.add_argument("--fps", type=float, default=10.0)
-    p.add_argument("--timeout", type=float, default=35.0)
+    p.add_argument("--timeout", type=float, help="Session limit in seconds (default 35, unlimited in --ui)")
     p.add_argument("--port", type=int, default=0)
     p.add_argument(
         "--ui", action="store_true", help="Keep server open so you can open it in Chrome with real mic/audio"
@@ -1651,7 +1689,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         and not args.mic
         and not args.audio_input
     )
-    if not 0 < args.fps <= 30 or not 0 < args.timeout < float("inf"):
+    if args.timeout is None and not args.ui:
+        args.timeout = 35.0
+    if not 0 < args.fps <= 30 or (args.timeout is not None and not 0 < args.timeout < float("inf")):
         p.error("Use a positive timeout and a frame rate between 0 and 30")
     if args.ui and args.transport == "rust":
         p.error("--ui requires --transport chrome")
@@ -1674,7 +1714,7 @@ def main() -> None:
         asyncio.run(run_poc(args))
     except KeyboardInterrupt:
         pass
-    except (OSError, RuntimeError, KeyError) as exc:
+    except (OSError, RuntimeError, KeyError, ClientError, json.JSONDecodeError) as exc:
         raise SystemExit(f"Freefall: {exc}") from None
 
 
