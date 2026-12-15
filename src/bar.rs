@@ -1542,7 +1542,7 @@ impl eframe::App for BarApp {
                             !session_running && self.state.base_opts.audio_input.is_none(),
                             false,
                         )
-                        .on_hover_text("Share all sound from the default output, including calls and notifications, on the next Connect or Wake")
+                        .on_hover_text("Share all playback, including calls and notifications, on the next Connect or Wake. With Mic, use separate tracks when available. On one track, speech replaces playback.")
                         .clicked();
                     }
 

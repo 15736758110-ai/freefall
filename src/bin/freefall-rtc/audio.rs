@@ -25,15 +25,18 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(not(windows))]
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
-use tokio::task::JoinHandle;
+use tokio::task::JoinSet;
 use tokio::time::{self, MissedTickBehavior};
 use webrtc::data_channel::{RTCDataChannel, data_channel_state::RTCDataChannelState};
 use webrtc::media::Sample;
 use webrtc::peer_connection::RTCPeerConnection;
-use webrtc::rtp_transceiver::rtp_codec::RTPCodecType;
+#[cfg(any(target_os = "linux", test))]
+use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+use webrtc::rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTPCodecType};
+use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
-use crate::{log, send};
+use crate::{add_track, log, send};
 
 const SPEC: WavSpec = WavSpec {
     channels: 1,
@@ -462,20 +465,83 @@ mod wasapi {
     }
 }
 
+#[cfg(not(windows))]
+async fn read_frame(child: &mut Child, pcm: &mut [i16; FRAME]) -> Result<()> {
+    let mut raw = [0u8; FRAME * 2];
+    let stdout = child.stdout.as_mut().context("audio capture pipe closed")?;
+    time::timeout(Duration::from_secs(4), stdout.read_exact(&mut raw)).await??;
+    for (sample, pair) in pcm.iter_mut().zip(raw.as_chunks::<2>().0) {
+        *sample = i16::from_le_bytes(*pair);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct MicPriority {
+    detector: earshot::Detector,
+    samples: Vec<i16>,
+    preroll: std::collections::VecDeque<[i16; FRAME]>,
+    hold: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl MicPriority {
+    // Each outgoing packet spans 20 ms. Delay only the microphone to preserve
+    // the first syllable and hold it through brief pauses between words.
+    const PREROLL_FRAMES: usize = 5;
+    const HOLD_FRAMES: usize = 20;
+
+    fn select(&mut self, mic: [i16; FRAME], desktop: [i16; FRAME]) -> [i16; FRAME] {
+        // The detector takes 16 ms at 16 kHz. Keep the remainder between 20 ms Opus frames.
+        self.samples.extend(
+            mic.as_chunks::<3>()
+                .0
+                .iter()
+                .map(|&[a, b, c]| ((i32::from(a) + i32::from(b) + i32::from(c)) / 3) as i16),
+        );
+        let mut speech = false;
+        while self.samples.len() >= earshot::FRAME_SIZE {
+            speech |= self
+                .detector
+                .predict(&self.samples[..earshot::FRAME_SIZE])
+                .is_voice();
+            self.samples.drain(..earshot::FRAME_SIZE);
+        }
+        self.route(speech, mic, desktop)
+    }
+
+    fn route(&mut self, speech: bool, mic: [i16; FRAME], desktop: [i16; FRAME]) -> [i16; FRAME] {
+        self.preroll.push_back(mic);
+        let delayed = if self.preroll.len() > Self::PREROLL_FRAMES {
+            self.preroll.pop_front().unwrap()
+        } else {
+            [0; FRAME]
+        };
+        if speech {
+            self.hold = Self::HOLD_FRAMES;
+        }
+        if self.hold > 0 {
+            self.hold -= 1;
+            delayed
+        } else {
+            desktop
+        }
+    }
+}
+
 enum Source {
     Silent,
     Wav(WavReader<BufReader<File>>),
-    #[cfg(windows)]
     Mic,
-    #[cfg(not(windows))]
-    Live {
-        mic: bool,
-        system_audio: bool,
-    },
+    #[cfg(target_os = "linux")]
+    Monitor,
+    #[cfg(target_os = "linux")]
+    MicPriority,
 }
 
 impl Source {
-    fn open(options: &Options) -> Result<Self> {
+    fn open(options: &Options) -> Result<Vec<Self>> {
         if let Some(path) = &options.input {
             ensure!(
                 !options.mic && !options.system_audio,
@@ -486,24 +552,24 @@ impl Source {
                 reader.spec() == SPEC && reader.len() > 0,
                 "expected nonempty 48 kHz mono 16-bit PCM WAV"
             );
-            return Ok(Self::Wav(reader));
-        }
-        if !options.mic && !options.system_audio {
-            return Ok(Self::Silent);
+            return Ok(vec![Self::Wav(reader)]);
         }
         ensure!(
             !options.system_audio || cfg!(target_os = "linux"),
             "System audio requires Linux"
         );
-        #[cfg(windows)]
-        {
-            Ok(Self::Mic)
+        let mut sources = Vec::new();
+        if options.mic {
+            sources.push(Self::Mic);
         }
-        #[cfg(not(windows))]
-        Ok(Self::Live {
-            mic: options.mic,
-            system_audio: options.system_audio,
-        })
+        #[cfg(target_os = "linux")]
+        if options.system_audio {
+            sources.push(Self::Monitor);
+        }
+        if sources.is_empty() {
+            sources.push(Self::Silent);
+        }
+        Ok(sources)
     }
 
     async fn transmit(
@@ -512,17 +578,19 @@ impl Source {
         stats: Arc<Stats>,
     ) -> Result<()> {
         #[cfg(not(windows))]
-        let mut inputs = {
-            let mut streams = Vec::new();
-            if let Self::Live { mic, system_audio } = self {
-                if mic {
-                    streams.push(pulse(PulseStream::Microphone)?);
-                }
-                if system_audio {
-                    streams.push(pulse(PulseStream::Monitor)?);
-                }
-            }
-            streams
+        let mut input = match self {
+            Self::Mic => Some(pulse(PulseStream::Microphone)?),
+            #[cfg(target_os = "linux")]
+            Self::Monitor => Some(pulse(PulseStream::Monitor)?),
+            #[cfg(target_os = "linux")]
+            Self::MicPriority => Some(pulse(PulseStream::Microphone)?),
+            _ => None,
+        };
+        #[cfg(target_os = "linux")]
+        let mut priority = if matches!(self, Self::MicPriority) {
+            Some((pulse(PulseStream::Monitor)?, MicPriority::default()))
+        } else {
+            None
         };
         #[cfg(windows)]
         let mut mic = if matches!(self, Self::Mic) {
@@ -537,24 +605,6 @@ impl Source {
         loop {
             clock.tick().await;
             match &mut self {
-                #[cfg(not(windows))]
-                Self::Live { .. } => {
-                    for (index, input) in inputs.iter_mut().enumerate() {
-                        let mut raw = [0u8; FRAME * 2];
-                        let stdout = input.stdout.as_mut().context("audio capture pipe closed")?;
-                        time::timeout(Duration::from_secs(4), stdout.read_exact(&mut raw))
-                            .await??;
-                        for (sample, pair) in pcm.iter_mut().zip(raw.as_chunks::<2>().0) {
-                            let value = i16::from_le_bytes(*pair);
-                            // Keep a single source at full volume. Average two inputs in i32.
-                            *sample = if index == 0 {
-                                value
-                            } else {
-                                ((i32::from(*sample) + i32::from(value)) / 2) as i16
-                            };
-                        }
-                    }
-                }
                 #[cfg(windows)]
                 Self::Mic => {
                     mic.as_mut()
@@ -575,6 +625,17 @@ impl Source {
                     }
                 }
                 Self::Silent => pcm.fill(0),
+                #[cfg(not(windows))]
+                _ => {
+                    let capture = input.as_mut().context("Missing audio capture process")?;
+                    read_frame(capture, &mut pcm).await?;
+                    #[cfg(target_os = "linux")]
+                    if let Some((monitor, selector)) = &mut priority {
+                        let mut desktop = [0; FRAME];
+                        read_frame(monitor, &mut desktop).await?;
+                        pcm = selector.select(pcm, desktop);
+                    }
+                }
             }
             let data = Bytes::from(codec.encode_vec(&pcm, 4000)?);
             track
@@ -676,19 +737,19 @@ impl Sink {
 }
 
 pub struct Audio {
-    source: Option<Source>,
+    sources: Vec<Source>,
     sink: Arc<Mutex<Sink>>,
     stats: Arc<Stats>,
-    tx: Option<JoinHandle<()>>,
+    tx: JoinSet<()>,
 }
 
 impl Audio {
     pub fn open(options: &Options) -> Result<Self> {
         Ok(Self {
-            source: Some(Source::open(options)?),
+            sources: Source::open(options)?,
             sink: Arc::new(Mutex::new(Sink::open(options)?)),
             stats: Arc::default(),
-            tx: None,
+            tx: JoinSet::new(),
         })
     }
 
@@ -724,24 +785,85 @@ impl Audio {
         }));
     }
 
-    pub fn start(&mut self, track: Arc<TrackLocalStaticSample>, dc: Arc<RTCDataChannel>) {
-        let stats = self.stats.clone();
-        let source = self.source.take().expect("audio already started");
-        self.tx = Some(tokio::spawn(async move {
-            while dc.ready_state() != RTCDataChannelState::Open {
-                time::sleep(PERIOD).await;
+    pub async fn add_tracks(
+        &self,
+        pc: &RTCPeerConnection,
+        opus: RTCRtpCodecCapability,
+    ) -> Result<Vec<Arc<TrackLocalStaticSample>>> {
+        let mut tracks = vec![
+            add_track(
+                pc,
+                opus.clone(),
+                "audio",
+                RTCRtpTransceiverDirection::Sendrecv,
+            )
+            .await?,
+        ];
+        if self.sources.len() == 2 {
+            tracks.push(
+                add_track(
+                    pc,
+                    opus,
+                    "system-audio",
+                    RTCRtpTransceiverDirection::Sendonly,
+                )
+                .await?,
+            );
+        }
+        Ok(tracks)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn negotiate(
+        &mut self,
+        mut tracks: Vec<Arc<TrackLocalStaticSample>>,
+        answer: &RTCSessionDescription,
+    ) -> Result<Vec<Arc<TrackLocalStaticSample>>> {
+        if tracks.len() == 2 {
+            let sdp = answer.unmarshal()?;
+            let accepted: Vec<_> = sdp
+                .media_descriptions
+                .iter()
+                .filter(|m| m.media_name.media == "audio")
+                .take(2)
+                .enumerate()
+                .filter(|(_, m)| {
+                    m.media_name.port.value != 0
+                        && (m.has_attribute("sendrecv") || m.has_attribute("recvonly"))
+                })
+                .map(|(index, _)| index)
+                .collect();
+            match accepted.as_slice() {
+                [] => bail!("Server declined both audio inputs"),
+                [index] => {
+                    log("[AUDIO] One track accepted. Speech takes priority over system audio.");
+                    self.sources = vec![Source::MicPriority];
+                    return Ok(vec![tracks.remove(*index)]);
+                }
+                _ => log("[AUDIO] Sending microphone and system audio on separate tracks."),
             }
-            if let Err(e) = source.transmit(track, stats).await {
-                send(json!({"kind":"fatal","message":format!("Audio input failed: {e:#}")}));
-            }
-        }));
+        }
+        Ok(tracks)
+    }
+
+    pub fn start(&mut self, tracks: Vec<Arc<TrackLocalStaticSample>>, dc: Arc<RTCDataChannel>) {
+        assert_eq!(tracks.len(), self.sources.len());
+        for (source, track) in self.sources.drain(..).zip(tracks) {
+            let stats = self.stats.clone();
+            let dc = dc.clone();
+            self.tx.spawn(async move {
+                while dc.ready_state() != RTCDataChannelState::Open {
+                    time::sleep(PERIOD).await;
+                }
+                if let Err(e) = source.transmit(track, stats).await {
+                    send(json!({"kind":"fatal","message":format!("Audio input failed: {e:#}")}));
+                }
+            });
+        }
     }
 
     pub async fn finish(&mut self) -> Result<()> {
-        if let Some(tx) = self.tx.take() {
-            tx.abort();
-            let _ = tx.await;
-        }
+        self.tx.shutdown().await;
         self.sink.lock().await.finish().await?;
         send(self.stats.snapshot(true));
         Ok(())
@@ -751,10 +873,8 @@ impl Audio {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{add_track, rtc_api};
+    use crate::rtc_api;
     use webrtc::api::setting_engine::SettingEngine;
-    use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
-    use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
 
     async fn gather(
         pc: &RTCPeerConnection,
@@ -785,7 +905,7 @@ mod tests {
             input: Some(input),
             ..Default::default()
         })?;
-        let pcm = round_trip(source, output).await?;
+        let pcm = round_trip(source.into_iter().next().unwrap(), output).await?;
         assert!(peak(&pcm) > 5000);
         let crossings = pcm.windows(2).filter(|s| s[0] < 0 && s[1] >= 0).count();
         let hz = crossings * 48000 / pcm.len();
@@ -795,7 +915,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn mixes_microphone_and_output_monitor_over_webrtc() -> Result<()> {
+    async fn isolates_microphone_and_output_monitor_over_webrtc() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
         // Run with a private PATH so the test can never open the host microphone.
@@ -825,7 +945,7 @@ esac
             let status = Command::new(std::env::current_exe()?)
                 .args([
                     "--exact",
-                    "audio::tests::mixes_microphone_and_output_monitor_over_webrtc",
+                    "audio::tests::isolates_microphone_and_output_monitor_over_webrtc",
                 ])
                 .env_clear()
                 .env("FREEFALL_FAKE_PACAT", dir.path())
@@ -846,33 +966,85 @@ esac
         );
         for (mic, system) in [(false, false), (true, false), (false, true), (true, true)] {
             let opts: Options = serde_json::from_value(json!({"mic":mic, "system_audio":system}))?;
-            let file = PathBuf::from(format!("received-{mic}-{system}.wav"));
-            let pcm = time::timeout(
-                Duration::from_secs(8),
-                round_trip(Source::open(&opts)?, file),
-            )
-            .await??;
-            for (hz, present) in [(440.0, mic), (1320.0, system)] {
-                let (mut x, mut y) = (0.0, 0.0);
-                for (i, &v) in pcm.iter().enumerate() {
-                    let angle = std::f64::consts::TAU * hz * i as f64 / 48_000.0;
-                    x += f64::from(v) * angle.cos();
-                    y += f64::from(v) * angle.sin();
+            let sources = Source::open(&opts)?;
+            assert_eq!(sources.len(), if mic && system { 2 } else { 1 });
+            for (i, source) in sources.into_iter().enumerate() {
+                let file = PathBuf::from(format!("received-{mic}-{system}-{i}.wav"));
+                let pcm = time::timeout(Duration::from_secs(8), round_trip(source, file)).await??;
+                for (hz, present) in [(440.0, mic && i == 0), (1320.0, system && (!mic || i == 1))]
+                {
+                    let (mut x, mut y) = (0.0, 0.0);
+                    for (i, &v) in pcm.iter().enumerate() {
+                        let angle = std::f64::consts::TAU * hz * i as f64 / 48_000.0;
+                        x += f64::from(v) * angle.cos();
+                        y += f64::from(v) * angle.sin();
+                    }
+                    let amplitude = 2.0 * x.hypot(y) / pcm.len() as f64;
+                    let expected = if present { 8500.0..15000.0 } else { 0.0..500.0 };
+                    assert!(
+                        expected.contains(&amplitude),
+                        "{hz} Hz amplitude {amplitude}, mic={mic}, system={system}, track={i}"
+                    );
                 }
-                let amplitude = 2.0 * x.hypot(y) / pcm.len() as f64;
-                let expected = if !present {
-                    0.0..500.0
-                } else if mic && system {
-                    3500.0..8500.0
-                } else {
-                    8500.0..15000.0
-                };
-                assert!(
-                    expected.contains(&amplitude),
-                    "{hz} Hz amplitude {amplitude}, mic={mic}, system={system}"
-                );
             }
         }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn priority_preserves_onset_and_pauses_then_restores_playback() {
+        let mut selector = MicPriority::default();
+        let desktop = [1234; FRAME];
+        for _ in 0..10 {
+            assert_eq!(selector.select([0; FRAME], desktop), desktop);
+        }
+        let mic = [-456; FRAME];
+        for _ in 0..MicPriority::PREROLL_FRAMES {
+            assert_eq!(selector.route(false, mic, desktop), desktop);
+        }
+        assert_eq!(selector.route(true, mic, desktop), mic);
+        for _ in 0..10 {
+            assert_eq!(selector.route(false, mic, desktop), mic);
+        }
+        assert_eq!(selector.route(true, mic, desktop), mic);
+        for _ in 1..MicPriority::HOLD_FRAMES {
+            assert_eq!(selector.route(false, mic, desktop), mic);
+        }
+        assert_eq!(selector.route(false, mic, desktop), desktop);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn remote_audio_directions_choose_separate_tracks_or_mic_priority() -> Result<()> {
+        use webrtc::track::track_local::TrackLocal;
+        let (api, opus, _) = rtc_api(SettingEngine::default())?;
+        let pc = api.new_peer_connection(Default::default()).await?;
+        let mut audio = Audio::open(&Options {
+            mic: true,
+            system_audio: true,
+            ..Default::default()
+        })?;
+        let tracks = audio.add_tracks(&pc, opus).await?;
+        assert_eq!(tracks[0].id(), "audio");
+        assert_eq!(tracks[1].id(), "system-audio");
+        let answer = |second: &str| {
+            RTCSessionDescription::answer(format!(
+                "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendrecv\r\nm=audio {second}\r\n"
+            ))
+        };
+        let both = answer("9 UDP/TLS/RTP/SAVPF 111\r\na=recvonly")?;
+        assert_eq!(audio.negotiate(tracks.clone(), &both)?.len(), 2);
+        assert!(matches!(
+            audio.sources.as_slice(),
+            [Source::Mic, Source::Monitor]
+        ));
+        let one = answer("9 UDP/TLS/RTP/SAVPF 111\r\na=inactive")?;
+        let selected = audio.negotiate(tracks, &one)?;
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id(), "audio");
+        assert!(matches!(audio.sources.as_slice(), [Source::MicPriority]));
+        pc.close().await?;
         Ok(())
     }
 

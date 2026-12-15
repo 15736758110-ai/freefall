@@ -81,7 +81,9 @@ freefall.exe --mode windows --bar
 nix run . -- --mode linux --mic --interactive --timeout 300
 ```
 
-On Linux, add `--system-audio` to that command to include playback. Freefall reads the default output monitor through `pacat` (PulseAudio or PipeWire-Pulse). With both inputs enabled, it mixes them at half volume each into one mono Opus track. It leaves the system default devices unchanged. To prevent feedback, avoid playing Skydive responses through the captured output.
+On Linux, add `--system-audio` to include playback from the default output monitor through `pacat` (PulseAudio or PipeWire-Pulse). Freefall leaves the system default devices unchanged. To prevent feedback, avoid playing Skydive responses through the captured output.
+
+With both inputs enabled, Freefall offers a separate Opus track for each source. If the server accepts just one, local speech detection switches that track to your microphone while you speak. Playback resumes after a short pause. Audio skipped during speech is discarded. The log shows which mode the server negotiated.
 
 Wait for `[READY]`, switch to the window you want help with, and speak (“What am I looking at?”, “Show me where to click”) or type in the terminal. Use `/clear` to erase ink and `/quit`, `EOF`, or `Ctrl+C` to disconnect. The default terminal time limit is 35 seconds (unlimited in `--bar` and `--ui`). Add `--no-overlay` if you want Skydive to draw directly inside a paint app without the annotation layer.
 

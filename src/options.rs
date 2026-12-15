@@ -168,7 +168,7 @@ pub struct Options {
     /// Send the default system microphone (Rust: PulseAudio/PipeWire on Linux, WASAPI on Windows).
     #[arg(long, conflicts_with = "audio_input")]
     pub mic: bool,
-    /// Share all sound from the default Linux output. Add --mic to mix in your voice.
+    /// Share the default Linux output. With --mic, use separate tracks or prioritize speech.
     #[cfg_attr(target_os = "linux", arg(long, conflicts_with = "audio_input"))]
     #[cfg_attr(not(target_os = "linux"), arg(skip))]
     pub system_audio: bool,
