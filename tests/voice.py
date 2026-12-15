@@ -117,6 +117,8 @@ def virtual_audio(output, *, record_mic=False):
                         stack.callback(stop, recorder)
                         clips[device] = (recorder, raw)
                     wait_for(lambda: len(pulse("list", "short", "source-outputs").splitlines()) == len(devices))
+                    # Null sinks can register before the first audio block reaches a monitor.
+                    wait_for(lambda: all(os.fstat(raw.fileno()).st_size >= 9600 for _, raw in clips.values()))
                     yield
                     timing = {}
                     for device, (recorder, raw) in clips.items():
