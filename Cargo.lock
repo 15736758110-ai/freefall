@@ -1812,6 +1812,7 @@ dependencies = [
  "anyhow",
  "ashpd",
  "axum",
+ "base64 0.22.1",
  "bytes",
  "clap",
  "cosmic-text",

@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     backend::Backend,
-    demo,
+    brand, demo,
     ink::Tone,
     options::{BarTheme, Mode, Options},
     protocol::{Screen, Trace},
@@ -587,6 +587,7 @@ fn spawn_driver(
 struct BarApp {
     state: BarState,
     palette: Palette,
+    wordmark: egui::TextureHandle,
     actions: mpsc::UnboundedSender<BarAction>,
     events: mpsc::UnboundedReceiver<SessionEvent>,
     repaint: Arc<Mutex<Option<egui::Context>>>,
@@ -596,6 +597,7 @@ struct BarApp {
 impl BarApp {
     fn new(
         opts: Options,
+        wordmark: egui::TextureHandle,
         actions: mpsc::UnboundedSender<BarAction>,
         events: mpsc::UnboundedReceiver<SessionEvent>,
         repaint: Arc<Mutex<Option<egui::Context>>>,
@@ -603,6 +605,7 @@ impl BarApp {
         Self {
             palette: Palette::for_theme(opts.bar_theme),
             state: BarState::new(opts),
+            wordmark,
             actions,
             events,
             repaint,
@@ -1140,7 +1143,11 @@ impl eframe::App for BarApp {
 
                 ui.horizontal(|ui| {
                     ui.set_min_height(ButtonSpec::ACTION.height);
-                    ui.label(RichText::new("freefall").size(17.0).color(p.text));
+                    ui.add(
+                        egui::Image::new(&self.wordmark)
+                            .max_height(25.0)
+                            .alt_text("Freefall"),
+                    );
                     ui.label(RichText::new(self.mode_badge()).size(11.5).color(p.muted));
                     let (badge_text, badge_color) = self.connection_badge();
                     status_pill(ui, &p, badge_text, badge_color);
@@ -1402,7 +1409,21 @@ impl eframe::App for BarApp {
     }
 }
 
+fn load_wordmark(theme: BarTheme) -> Result<egui::ColorImage> {
+    let png = match theme {
+        BarTheme::Light => brand::WORDMARK,
+        BarTheme::Dark => brand::WORDMARK_DARK,
+    };
+    let image = image::load_from_memory(png)?.into_rgba8();
+    Ok(egui::ColorImage::from_rgba_unmultiplied(
+        [image.width() as usize, image.height() as usize],
+        &image,
+    ))
+}
+
 pub fn run(opts: Options, runtime: Handle) -> Result<()> {
+    let icon = eframe::icon_data::from_png_bytes(brand::ICON)?;
+    let wordmark = load_wordmark(opts.bar_theme)?;
     let trace = Trace::open(opts.trace.as_deref())?;
     let (action_tx, action_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -1422,6 +1443,7 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         viewport: ViewportBuilder::default()
             .with_title("freefall")
             .with_app_id("freefall-bar")
+            .with_icon(icon)
             .with_inner_size(initial_size)
             .with_min_inner_size(initial_size)
             .with_max_inner_size(initial_size)
@@ -1438,7 +1460,14 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         native_options,
         Box::new(move |cc| {
             configure_visuals(&cc.egui_ctx, &palette);
-            Ok(Box::new(BarApp::new(opts, action_tx, event_rx, repaint)))
+            let wordmark = cc.egui_ctx.load_texture(
+                "freefall-wordmark",
+                wordmark,
+                egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+            );
+            Ok(Box::new(BarApp::new(
+                opts, wordmark, action_tx, event_rx, repaint,
+            )))
         }),
     );
 
@@ -1454,6 +1483,21 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn wordmark_background_blends_into_both_panels() -> Result<()> {
+        for theme in [BarTheme::Light, BarTheme::Dark] {
+            let logo = load_wordmark(theme)?;
+            assert_eq!(logo[(0, 0)], Color32::TRANSPARENT);
+            assert!(logo.pixels().iter().any(|p| p.a() == 255));
+            assert!(
+                logo.pixels()
+                    .iter()
+                    .all(|p| p.a() != 0 || *p == Color32::TRANSPARENT)
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn double_escape_triggers_within_window_and_resets() {

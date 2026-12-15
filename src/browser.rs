@@ -18,6 +18,7 @@ use axum::{
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use futures_util::{
     SinkExt, StreamExt,
     stream::{SplitSink, SplitStream},
@@ -34,6 +35,7 @@ use uuid::Uuid;
 
 use crate::{
     backend::Backend,
+    brand,
     ink::Tone,
     options::{Mode, Options, chrome},
     process::{command, isolate_process_group, terminate_gracefully},
@@ -73,6 +75,8 @@ fn page(opts: &Options, screen: Screen) -> String {
                 "Disconnected (click Connect to start)"
             },
         )
+        .replace("@ICON@", &BASE64_STANDARD.encode(brand::ICON))
+        .replace("@WORDMARK@", &BASE64_STANDARD.encode(brand::WORDMARK_DARK))
 }
 
 struct OfferSlot {
