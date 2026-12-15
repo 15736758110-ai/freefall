@@ -22,6 +22,13 @@ pub enum Transport {
     Chrome,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum BarTheme {
+    #[default]
+    Light,
+    Dark,
+}
+
 #[derive(Clone, Debug, Parser)]
 #[command(
     name = "freefall",
@@ -41,6 +48,9 @@ pub struct Options {
     /// Launch the native floating desktop control bar (Rust).
     #[arg(long)]
     pub bar: bool,
+    /// Color scheme for --bar.
+    #[arg(long, value_enum, default_value = "light", requires = "bar")]
+    pub bar_theme: BarTheme,
     /// WebRTC peer. Defaults to Rust or Chrome with --ui.
     #[arg(long, value_enum)]
     transport: Option<Transport>,

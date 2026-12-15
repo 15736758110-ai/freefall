@@ -25,6 +25,8 @@ Or launch the native floating Rust desktop control bar (no Chrome tab needed; pr
 nix run . -- --mode linux --bar
 ```
 
+The bar floats on tiling compositors and uses a light theme. Pass `--bar-theme dark` for the dark one.
+
 ## Ask by voice and get an overlay
 
 Run from the checkout on a Wayland desktop with Nix flakes enabled, or use `target/release/freefall` after following [Build without Nix](#build-without-nix). freefall uses the default PulseAudio or PipeWire-Pulse microphone. Close sensitive windows before connecting.
