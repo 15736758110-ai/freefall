@@ -364,10 +364,13 @@ fn hyprland_falls_back_only_before_input() -> Result<()> {
         )?;
         let mut desktop = Backend::open(&opts).await?;
         desktop.execute(&click).await?;
+        desktop
+            .execute(&json!({"type":"computer.hold","character":"w"}))
+            .await?;
         desktop.reset().await;
         assert_eq!(
             fs::read_to_string("calls")?,
-            "hyprctl monitors -j\nunavailable\nydotool click 0x40\nydotool click 0x80\n"
+            "hyprctl monitors -j\nunavailable\nydotool click 0x40\nydotool click 0x80\nydotool key 17:1\nydotool key 17:0\n"
         );
 
         // Once a press may have reached the compositor, never replay it via ydotool.
@@ -376,6 +379,8 @@ fn hyprland_falls_back_only_before_input() -> Result<()> {
         fs::write("lose_ack", "")?;
         // Reset allows a fresh handshake, even after using the fallback.
         assert!(desktop.execute(&click).await.is_err());
+        desktop.reset().await;
+        fs::remove_file("lose_ack")?;
         desktop.reset().await;
         assert_eq!(
             wayland_packets()?,
@@ -519,11 +524,13 @@ fn hyprland_retries_failed_holds_after_worker_recovery() -> Result<()> {
     isolated(
         "hyprland_retries_failed_holds_after_worker_recovery",
         async {
+            fs::remove_file("ydotool")?;
             let opts = Options::parse_from(["freefall", "--mode", "linux", "--no-overlay"]);
             let mut desktop = Backend::open(&opts).await?;
             let hold = json!({"type":"computer.hold","character":"w"});
             assert!(desktop.execute(&hold).await.is_err());
             assert!(desktop.execute(&hold).await.is_err());
+            desktop.reset().await;
             wayland_stub()?;
             fs::write(
                 "freefall-wayland",

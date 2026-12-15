@@ -887,17 +887,17 @@ impl Linux {
         if self.held_keys.contains(&code) == down {
             return Ok(());
         }
+        let virtual_input = self.use_virtual_input().await;
         if down {
             // Track even an unacknowledged press so cancellation can release it.
             self.held_keys.insert(code);
-        } else if ((self.sway() || self.hyprland()) && self.devices.is_none())
-            || (self.x11() && self.enigo.is_none())
+        } else if (virtual_input && self.devices.is_none()) || (self.x11() && self.enigo.is_none())
         {
             // Device startup failed before the press could be sent.
             self.held_keys.remove(&code);
             return Ok(());
         }
-        if self.sway() || self.hyprland() {
+        if virtual_input {
             self.devices()
                 .await?
                 .input(json!({"op":"key","code":code,"down":down}))
