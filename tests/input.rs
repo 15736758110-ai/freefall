@@ -268,6 +268,7 @@ fn wayland_stub() -> Result<()> {
     fs::write(
         "freefall-wayland",
         r#"#!/bin/sh
+echo freefall-wayland >> calls
 echo ready
 while IFS= read -r packet; do
     echo "$packet" >> packets
@@ -324,7 +325,9 @@ fn hyprland_without_ydotoold() -> Result<()> {
             ]
         );
         let calls = fs::read_to_string("calls")?;
-        assert!(calls.contains("hyprctl dispatch hl.dsp.cursor.move({x=40,y=60})"));
+        assert!(
+            calls.contains("freefall-wayland\nhyprctl dispatch hl.dsp.cursor.move({x=40,y=60})")
+        );
         assert!(!calls.contains("ydotool"));
         Ok(())
     })
@@ -584,7 +587,10 @@ fn hyprland_super_shortcuts_use_physical_keys() -> Result<()> {
                 json!({"op":"press","mods":12,"code":59}),
             ]
         );
-        assert_eq!(fs::read_to_string("calls")?, "hyprctl monitors -j\n");
+        assert_eq!(
+            fs::read_to_string("calls")?,
+            "hyprctl monitors -j\nfreefall-wayland\n"
+        );
         Ok(())
     })
 }

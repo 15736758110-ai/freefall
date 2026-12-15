@@ -334,6 +334,9 @@ impl Linux {
                 .input(json!({"op":"move","x":x,"y":y,"width":screen.width,"height":screen.height}))
                 .await?;
         } else if self.hyprland() {
+            // A seat without a mouse needs the virtual pointer before the
+            // first cursor warp can give a window pointer focus.
+            self.use_virtual_input().await;
             self.dispatch(
                 &format!("hl.dsp.cursor.move({{x={sx},y={sy}}})"),
                 &["movecursor", &sx.to_string(), &sy.to_string()],
