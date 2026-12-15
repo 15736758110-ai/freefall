@@ -34,29 +34,62 @@ if (-not $TarCmd) {
     throw 'tar is required to extract the crate archive'
 }
 
-function Test-Prepared {
-    $cargoToml = Join-Path $DestDir 'Cargo.toml'
-    $assocMod = Join-Path $DestDir 'src/association/mod.rs'
-    if (-not (Test-Path $cargoToml) -or -not (Test-Path $assocMod)) {
-        return $false
+# Normalize CRLF -> LF and ensure empty context lines inside unified diff hunks
+# carry a leading space so `git apply` accepts the patch regardless of checkout
+# line-ending settings.
+function Write-NormalizedPatch([string]$SourcePath, [string]$DestPath) {
+    $raw = [System.IO.File]::ReadAllText($SourcePath).Replace("`r`n", "`n").Replace("`r", "`n")
+    $lines = $raw.Split("`n")
+    $inHunk = $false
+    $out = New-Object System.Collections.Generic.List[string]
+    for ($i = 0; $i -lt $lines.Length; $i++) {
+        $line = $lines[$i]
+        if ($i -eq $lines.Length - 1 -and $line -eq '') {
+            break
+        }
+        if ($line.StartsWith('@@ ')) {
+            $inHunk = $true
+            $out.Add($line)
+        } elseif ($line.StartsWith('--- ') -or $line.StartsWith('+++ ')) {
+            $inHunk = $false
+            $out.Add($line)
+        } elseif ($inHunk -and $line -eq '') {
+            $out.Add(' ')
+        } else {
+            $out.Add($line)
+        }
     }
-    $tomlText = Get-Content -Raw $cargoToml
-    if (-not $tomlText.Contains("version = `"$CrateVersion`"")) {
-        return $false
-    }
-    & git apply --reverse --check --directory $DestDir $PatchFile 2>$null
-    return ($LASTEXITCODE -eq 0)
-}
-
-if (-not $Force -and (Test-Prepared)) {
-    Write-Host "$DestDir is already prepared and patched ($CrateName $CrateVersion)."
-    exit 0
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($DestPath, ($out -join "`n") + "`n", $utf8NoBom)
 }
 
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("freefall-prepare-deps-" + [System.Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $TmpDir | Out-Null
 
 try {
+    $NormalizedPatch = Join-Path $TmpDir 'reserve-stream-zero.patch'
+    Write-NormalizedPatch -SourcePath $PatchFile -DestPath $NormalizedPatch
+
+    if (-not $Force) {
+        $cargoToml = Join-Path $DestDir 'Cargo.toml'
+        $assocMod = Join-Path $DestDir 'src/association/mod.rs'
+        if ((Test-Path $cargoToml) -and (Test-Path $assocMod)) {
+            $tomlText = Get-Content -Raw $cargoToml
+            if ($tomlText.Contains("version = `"$CrateVersion`"")) {
+                Push-Location $DestDir
+                try {
+                    & git apply --reverse --check $NormalizedPatch 2>$null
+                    if ($LASTEXITCODE -eq 0) {
+                        Write-Host "$DestDir is already prepared and patched ($CrateName $CrateVersion)."
+                        exit 0
+                    }
+                } finally {
+                    Pop-Location
+                }
+            }
+        }
+    }
+
     $Archive = Join-Path $TmpDir "$CrateName-$CrateVersion.crate"
     Write-Host "Downloading $CrateName $CrateVersion..."
     Invoke-WebRequest -Uri $CrateUrl -OutFile $Archive -UseBasicParsing
@@ -79,7 +112,7 @@ try {
     Write-Host "Applying $(Split-Path -Leaf $PatchFile)..."
     Push-Location $ExtractedDir
     try {
-        & git apply --whitespace=nowarn $PatchFile
+        & git apply --whitespace=nowarn $NormalizedPatch
         if ($LASTEXITCODE -ne 0) {
             throw "git apply failed with exit code $LASTEXITCODE"
         }

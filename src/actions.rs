@@ -313,7 +313,11 @@ mod tests {
     async fn large_output_is_drained_and_bounded() -> Result<()> {
         let action = Action {
             description: "Large output".into(),
-            argv: vec!["printf".into(), "%0100000d".into(), "1".into()],
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                r#"head -c 100000 /dev/zero | tr '\0' '0'"#.into(),
+            ],
         };
         let output = action.run().await?;
         assert_eq!(output, format!("{}…", "0".repeat(512)));
