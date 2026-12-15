@@ -101,8 +101,8 @@ pub enum BarAction {
     Connect {
         prompt: Option<String>,
         mic: bool,
-        live_input: bool,
         overlay: bool,
+        hyprland_bindings: bool,
     },
     SendText(String),
     Disconnect,
@@ -121,8 +121,8 @@ pub struct BarState {
     pub connection: ConnectionState,
     pub prompt_draft: String,
     pub mic: bool,
-    pub live_input: bool,
     pub overlay: bool,
+    pub hyprland_bindings: bool,
     pub status_line: String,
     pub status_tone: Tone,
     pub log_open: bool,
@@ -133,16 +133,16 @@ pub struct BarState {
 impl BarState {
     pub fn new(opts: Options) -> Self {
         let mic = opts.mic;
-        let live_input = opts.live_input;
         let overlay = !opts.no_overlay && opts.mode != Mode::Android;
+        let hyprland_bindings = opts.share_hyprland_bindings();
         let prompt_draft = opts.prompt().to_owned();
         Self {
             base_opts: opts,
             connection: ConnectionState::Disconnected,
             prompt_draft,
             mic,
-            live_input,
             overlay,
+            hyprland_bindings,
             status_line: "Ready — enter a prompt or click Connect".into(),
             status_tone: Tone::Info,
             log_open: false,
@@ -177,8 +177,8 @@ impl BarState {
     pub fn session_options(&self, prompt: Option<String>) -> Options {
         let mut opts = self.base_opts.clone();
         opts.mic = self.mic;
-        opts.live_input = self.live_input;
         opts.no_overlay = !self.overlay;
+        opts.set_share_hyprland_bindings(self.hyprland_bindings);
         opts.set_prompt(prompt);
         opts
     }
@@ -201,8 +201,8 @@ impl BarState {
             Some(BarAction::Connect {
                 prompt: Some(text),
                 mic: self.mic,
-                live_input: self.live_input,
                 overlay: self.overlay,
+                hyprland_bindings: self.hyprland_bindings,
             })
         }
     }
@@ -225,8 +225,8 @@ impl BarState {
         Some(BarAction::Connect {
             prompt,
             mic: self.mic,
-            live_input: self.live_input,
             overlay: self.overlay,
+            hyprland_bindings: self.hyprland_bindings,
         })
     }
 
@@ -385,16 +385,16 @@ fn spawn_driver(
                 BarAction::Connect {
                     prompt,
                     mic,
-                    live_input,
                     overlay,
+                    hyprland_bindings,
                 } => {
                     stop_active(&mut active).await;
                     drop_preview(&mut preview).await;
 
                     let mut session_opts = base_opts.clone();
                     session_opts.mic = mic;
-                    session_opts.live_input = live_input;
                     session_opts.no_overlay = !overlay;
+                    session_opts.set_share_hyprland_bindings(hyprland_bindings);
                     session_opts.set_prompt(prompt);
 
                     #[cfg(not(windows))]
@@ -1257,33 +1257,40 @@ impl eframe::App for BarApp {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
                     toggle_chip(ui, &p, &mut self.state.mic, "Mic", !session_running, false)
-                        .on_hover_text("Stream PulseAudio microphone (applies on next Connect)");
+                        .on_hover_text("Stream microphone (applies on next Connect)");
 
+                    let overlay_supported = self.state.base_opts.mode != Mode::Android;
                     let actions = self.state.base_opts.has_local_actions() && self.state.overlay;
                     toggle_chip(
                         ui,
                         &p,
-                        &mut self.state.live_input,
-                        if actions { "Live input + @ff" } else { "Live input" },
-                        !session_running,
-                        true,
-                    )
-                    .on_hover_text(if actions {
-                        "Allow keyboard and mouse input and run configured @ff commands automatically. Results appear on the shared overlay."
-                    } else {
-                        "OFF by default (dry-run). Enable to allow real keyboard/mouse input."
-                    });
-
-                    let overlay_supported = self.state.base_opts.mode != Mode::Android;
-                    toggle_chip(
-                        ui,
-                        &p,
                         &mut self.state.overlay,
-                        "Overlay",
+                        if actions { "Overlay + @ff" } else { "Overlay" },
                         !session_running && overlay_supported,
                         false,
                     )
-                    .on_hover_text("Click-through desktop ink overlay");
+                    .on_hover_text(if actions {
+                        "Click-through desktop ink overlay and configured @ff actions"
+                    } else {
+                        "Click-through desktop ink overlay"
+                    });
+
+                    if self.state.base_opts.mode == Mode::Linux
+                        && crate::backend::capture::current_compositor()
+                            == crate::backend::capture::Compositor::Hyprland
+                    {
+                        toggle_chip(
+                            ui,
+                            &p,
+                            &mut self.state.hyprland_bindings,
+                            "Shortcuts",
+                            !session_running,
+                            false,
+                        )
+                        .on_hover_text(
+                            "Share described Hyprland Super shortcuts in session context (applies on next Connect)",
+                        );
+                    }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let clear = action_button(
@@ -1484,17 +1491,17 @@ mod tests {
         let mut state = BarState::new(opts);
 
         assert_eq!(state.connection, ConnectionState::Disconnected);
-        assert!(!state.live_input, "Live Input must default to OFF");
         assert!(!state.mic);
         assert!(state.overlay);
+        assert!(state.hyprland_bindings);
 
         state.mic = true;
-        state.live_input = true;
         state.overlay = false;
+        state.hyprland_bindings = false;
         let session_opts = state.session_options(Some("Open calculator".into()));
         assert!(session_opts.mic);
-        assert!(session_opts.live_input);
         assert!(session_opts.no_overlay);
+        assert!(!session_opts.share_hyprland_bindings());
         assert_eq!(session_opts.prompt(), "Open calculator");
     }
 
@@ -1514,8 +1521,8 @@ mod tests {
             Some(BarAction::Connect {
                 prompt: Some("Point at the green button".into()),
                 mic: false,
-                live_input: false,
                 overlay: true,
+                hyprland_bindings: true,
             })
         );
         assert!(state.prompt_draft.is_empty());

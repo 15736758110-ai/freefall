@@ -895,7 +895,7 @@ mod linux {
         });
 
         {
-            let mut replay = ReplayClient::spawn(desktop, &["--live-input"])?;
+            let mut replay = ReplayClient::spawn(desktop, &[])?;
             for (i, app) in ["mousepad", "galculator"].into_iter().enumerate() {
                 let ws = (i + 1).to_string();
                 desktop.run("swaymsg", &["workspace", &ws])?;
@@ -1054,55 +1054,6 @@ mod linux {
             );
             replay.close().await?;
         }
-
-        // Let GTK repaint after the live replay's virtual pointer disappears.
-        sleep(Duration::from_millis(350)).await;
-        let baseline = desktop.capture()?;
-        baseline.save(output.join("before-overlay-only.png"))?;
-        {
-            let mut replay = ReplayClient::spawn(desktop, &[])?;
-            replay
-            .perform(
-                json!({"type": "computer.move", "x": {"absolute": 310}, "y": {"absolute": 360}}),
-            )
-            .await?;
-            replay
-                .perform(json!({"type": "computer.click", "button": "left"}))
-                .await?;
-            let willow = json!({
-                "type": "computer.ink",
-                "tool": "text1",
-                "color": "cyan",
-                "size": 58,
-                "points": ["190,315"],
-                "text": "WILLOW",
-            });
-            replay.perform(willow.clone()).await?;
-            replay
-                .perform(json!({"type": "computer.text", "text": "97"}))
-                .await?;
-            replay
-                .perform(json!({"type": "computer.press", "key": "enter"}))
-                .await?;
-            sleep(Duration::from_millis(200)).await;
-            let frame = desktop.capture()?;
-            frame.save(output.join("overlay-only.png"))?;
-            check_label(&cyan(&frame), &willow, "WILLOW")?;
-            ensure!(
-                read_result(&frame)? == "102",
-                "Overlay-only input changed the calculator"
-            );
-            replay.close().await?;
-        }
-        sleep(Duration::from_millis(150)).await;
-        let cleared = desktop.capture()?;
-        cleared.save(output.join("after-overlay-only.png"))?;
-        let changes = bbox_rgb(&difference_rgb(&cleared, &baseline));
-        ensure!(
-            changes.is_none(),
-            "Desktop changed during overlay-only replay at {changes:?}"
-        );
-        println!("Verified overlay-only replay blocked clicks and typing and cleared on exit");
         Ok(())
     }
 
@@ -1245,7 +1196,6 @@ mod linux {
             "linux",
             "--transport",
             "rust",
-            "--live-input",
             "--no-overlay",
             "--trace",
         ])
@@ -1676,7 +1626,6 @@ mod linux {
             "linux",
             "--transport",
             "rust",
-            "--live-input",
             "--no-overlay",
             "--trace",
         ])
@@ -1769,7 +1718,6 @@ mod linux {
             "linux",
             "--transport",
             args.transport.as_str(),
-            "--live-input",
             "--trace",
         ])
         .arg(&trace)

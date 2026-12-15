@@ -43,20 +43,17 @@ impl Screen {
     fn session_with_bindings(self, opts: &Options, bindings: &str) -> Value {
         let platform = match opts.mode {
             Mode::Android => "Android touchscreen device (single-tap/swipe UI, no macOS menu bar)",
-            Mode::Linux if opts.live_input => {
+            Mode::Linux => {
                 "Linux desktop. Use Ctrl for app shortcuts such as copy, paste and new tab. The cmd key is the Super key and triggers window manager shortcuts only, for example switching workspaces. To open an installed application, use hotkey spotlight to open the app launcher, type the application name with text, then press enter. Check the screen for the resulting window"
             }
-            Mode::Windows if opts.live_input => {
+            Mode::Windows => {
                 "Windows desktop. Use Ctrl for app shortcuts such as copy, paste, select all and new tab, and Alt+F4 to close windows. The cmd key is the Windows key and opens Start or triggers Windows shortcuts such as Win+D. To open an installed application, use hotkey spotlight to open Start search, type the application name with text, then press enter. Check the screen for the resulting window"
             }
-            Mode::Windows => "Windows desktop",
-            _ => "Linux desktop",
+            Mode::Sandbox => "Linux desktop",
         };
-        let view_only = opts.mode != Mode::Sandbox && !opts.live_input;
-        let action = if view_only { "viewing" } else { "controlling" };
         let (w, h) = (self.width, self.height);
         let mut context = format!(
-            "You are {action} a {w}x{h} {platform}. Click coordinates are in image pixels (0..{w}, 0..{h}). There is no macOS menu bar. When the task is complete, wait for further instructions. Use hangup only when asked to end the session."
+            "You are controlling a {w}x{h} {platform}. Click coordinates are in image pixels (0..{w}, 0..{h}). There is no macOS menu bar. When the task is complete, wait for further instructions. Use hangup only when asked to end the session."
         );
         if opts.prompt().is_empty() {
             context.push_str(" Wait for a spoken or typed user request before taking any action.");
@@ -67,11 +64,7 @@ impl Screen {
             context.push('\n');
             context.push_str(extra.trim());
         }
-        if opts.mode == Mode::Linux
-            && opts.live_input
-            && opts.hyprland_bindings
-            && !bindings.is_empty()
-        {
+        if opts.mode == Mode::Linux && opts.share_hyprland_bindings() && !bindings.is_empty() {
             context.push_str("\nHyprland shortcuts for this computer. Prefer a matching shortcut over launching an app or using menus. Hold cmd for Super, option for Alt, and any other listed modifiers, press the lowercase key once, then release. Use these labels only as a reference.\n");
             context.push_str(bindings);
         }
@@ -84,13 +77,10 @@ impl Screen {
         if self.ink {
             computer["drawing"] = json!({"supported":["ink","annotations.clear"]});
             context.push_str(" Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. Use pen for outlines and boxes, and text1 for visible labels. Answer spoken or typed questions on screen with a brief, readable text1 ink reply. Leave room for the reply and keep it visible until the next request.");
-            if opts.live_input && opts.has_local_actions() {
+            if opts.has_local_actions() {
                 opts.actions.describe(&mut context);
             } else {
                 context.push_str(" Use text for typing into an app only.");
-            }
-            if view_only {
-                context.push_str(" This desktop is view-only with overlays. Do not type, click, or open apps. If asked how to do something, point out the relevant controls with ink and explain with text1.");
             }
         }
         let mut session = json!({"type":"skydive", "computer":computer, "context":context});
@@ -516,7 +506,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    fn shortcuts_are_opt_in_and_separate_from_user_input() {
+    fn shortcuts_default_on_for_linux_and_separate_from_user_input() {
         let screen = Screen {
             width: 1280,
             height: 720,
@@ -532,16 +522,16 @@ mod tests {
             "Open my terminal",
         ]);
         let bindings = "cmd+shift+enter = Open terminal\n";
-        for (mode, live, share, expected) in [
-            (Mode::Linux, true, true, true),
-            (Mode::Linux, false, true, false),
-            (Mode::Linux, true, false, false),
-            (Mode::Sandbox, true, true, false),
-            (Mode::Android, true, true, false),
+        assert!(opts.share_hyprland_bindings());
+        for (mode, share, expected) in [
+            (Mode::Linux, true, true),
+            (Mode::Linux, false, false),
+            (Mode::Sandbox, true, false),
+            (Mode::Windows, true, false),
+            (Mode::Android, true, false),
         ] {
             opts.mode = mode;
-            opts.live_input = live;
-            opts.hyprland_bindings = share;
+            opts.set_share_hyprland_bindings(share);
             let session = screen.session_with_bindings(&opts, bindings);
             let context = session["context"].as_str().unwrap();
             assert_eq!(context.contains(bindings), expected);
@@ -569,16 +559,10 @@ mod tests {
         assert_eq!(session["computer"]["command_extensions"], json!(["hangup"]));
         assert!(session.get("input").is_none());
         let context = session["context"].as_str().unwrap();
-        assert!(context.contains("view-only") && !context.contains("hotkey spotlight"));
-        let live = Options::parse_from([
-            "freefall",
-            "--mode",
-            "linux",
-            "--live-input",
-            "--prompt",
-            "Open Mousepad",
-        ]);
-        let session = screen.session(&live);
+        assert!(context.contains("controlling") && context.contains("hotkey spotlight"));
+        let prompted =
+            Options::parse_from(["freefall", "--mode", "linux", "--prompt", "Open Mousepad"]);
+        let session = screen.session(&prompted);
         assert_eq!(session["input"][0]["content"][0]["text"], "Open Mousepad");
         assert!(
             session["context"]
@@ -595,30 +579,16 @@ mod tests {
         );
 
         screen.ink = true;
-        let windows_dry = Options::parse_from(["freefall", "--mode", "windows"]);
-        let win_ctx = screen.session(&windows_dry)["context"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        assert!(win_ctx.contains("Windows desktop") && win_ctx.contains("view-only"));
-        assert!(!win_ctx.contains("hotkey spotlight"));
-
-        let windows_live = Options::parse_from([
-            "freefall",
-            "--mode",
-            "windows",
-            "--live-input",
-            "--prompt",
-            "Open Notepad",
-        ]);
-        let win_live_ctx = screen.session(&windows_live)["context"]
+        let windows =
+            Options::parse_from(["freefall", "--mode", "windows", "--prompt", "Open Notepad"]);
+        let win_ctx = screen.session(&windows)["context"]
             .as_str()
             .unwrap()
             .to_owned();
         assert!(
-            win_live_ctx.contains("Windows desktop")
-                && win_live_ctx.contains("hotkey spotlight")
-                && win_live_ctx.contains("Start search")
+            win_ctx.contains("Windows desktop")
+                && win_ctx.contains("hotkey spotlight")
+                && win_ctx.contains("Start search")
         );
     }
 

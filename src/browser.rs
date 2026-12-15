@@ -51,17 +51,8 @@ fn page(opts: &Options, screen: Screen) -> String {
         Mode::Android => "Android",
     }
     .to_owned();
-    if opts.mode != Mode::Sandbox {
-        target.push_str(if opts.live_input {
-            " · Live input"
-        } else if screen.ink {
-            " · Overlays only"
-        } else {
-            " · Input disabled"
-        });
-        if opts.live_input && screen.ink && opts.has_local_actions() {
-            target.push_str(" · @ff actions");
-        }
+    if opts.mode != Mode::Sandbox && screen.ink && opts.has_local_actions() {
+        target.push_str(" · @ff actions");
     }
     include_str!("ui.html")
         .replace("@WIDTH@", &screen.width.to_string())
@@ -462,9 +453,7 @@ mod tests {
         ]);
         opts.load_session_config()?;
         let mut screen = crate::sandbox::SCREEN;
-        assert!(!page(&opts, screen).contains("@ff actions"));
-        opts.live_input = true;
-        assert!(page(&opts, screen).contains("Live input · @ff actions"));
+        assert!(page(&opts, screen).contains("Linux desktop · @ff actions"));
         screen.ink = false;
         assert!(!page(&opts, screen).contains("@ff actions"));
         Ok(())
@@ -484,7 +473,7 @@ mod tests {
         for token in [
             "AUTO_CONNECT = false",
             "USE_MIC = true",
-            "Linux desktop · Overlays only",
+            "Linux desktop",
             "width=\"1720\" height=\"720\" hidden",
             "Disconnected (click Connect to start)",
             "negotiated: true, id: 0",

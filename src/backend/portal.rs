@@ -1,8 +1,8 @@
 //! Unified XDG Desktop Portal backend for GNOME and KDE Plasma Wayland sessions.
 //!
 //! Uses `org.freedesktop.portal.ScreenCast` + PipeWire for continuous capture,
-//! and combines it with `org.freedesktop.portal.RemoteDesktop` + `libei` (`reis`)
-//! (with D-Bus `Notify*` fallback) when `--live-input` is enabled.
+//! combined with `org.freedesktop.portal.RemoteDesktop` + `libei` (`reis`)
+//! (with D-Bus `Notify*` fallback) for input.
 use std::{
     collections::{BTreeSet, HashMap},
     env, fs,
@@ -26,7 +26,7 @@ use ashpd::desktop::{
     },
     screencast::{
         CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
-        StartCastOptions, Stream as PortalStream,
+        Stream as PortalStream,
     },
 };
 use futures_util::StreamExt;
@@ -67,7 +67,6 @@ use super::{
 };
 use crate::{cursor::Cursor, protocol::Screen};
 
-const SCREENCAST_TOKEN_FILE: &str = "portal-screencast.token";
 const REMOTE_DESKTOP_TOKEN_FILE: &str = "portal-remote-desktop.token";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,13 +237,8 @@ fn save_restore_token(file_name: &str, token: Option<&str>) {
     }
 }
 
-enum ActivePortalSession {
-    Screencast(Session<Screencast>),
-    RemoteDesktop(Arc<Session<RemoteDesktop>>),
-}
-
 struct SessionCloser {
-    session: Mutex<Option<ActivePortalSession>>,
+    session: Mutex<Option<Arc<Session<RemoteDesktop>>>>,
     runtime: Handle,
 }
 
@@ -255,14 +249,7 @@ impl Drop for SessionCloser {
         };
         let handle = self.runtime.clone();
         handle.spawn(async move {
-            match session {
-                ActivePortalSession::Screencast(s) => {
-                    let _ = s.close().await;
-                }
-                ActivePortalSession::RemoteDesktop(s) => {
-                    let _ = s.close().await;
-                }
-            }
+            let _ = session.close().await;
         });
     }
 }
@@ -1563,174 +1550,60 @@ async fn preferred_cursor_mode(screencast: &Screencast) -> CursorMode {
     }
 }
 
-pub async fn open(live_input: bool) -> Result<PortalOpenResult> {
+pub async fn open() -> Result<PortalOpenResult> {
     let runtime = Handle::current();
     let screencast = Screencast::new()
         .await
         .map_err(|e| anyhow!("XDG Desktop Portal ScreenCast unavailable: {e}"))?;
     let cursor_mode = preferred_cursor_mode(&screencast).await;
 
-    if live_input {
-        let remote_desktop = RemoteDesktop::new()
-            .await
-            .map_err(|e| anyhow!("XDG Desktop Portal RemoteDesktop unavailable: {e}"))?;
-        let session = Arc::new(
-            remote_desktop
-                .create_session(Default::default())
-                .await
-                .map_err(|e| anyhow!("RemoteDesktop CreateSession failed: {e}"))?,
-        );
-        let saved_token = load_restore_token(REMOTE_DESKTOP_TOKEN_FILE);
-        remote_desktop
-            .select_devices(
-                &session,
-                SelectDevicesOptions::default()
-                    .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
-                    .set_persist_mode(PersistMode::ExplicitlyRevoked)
-                    .set_restore_token(saved_token.as_deref()),
-            )
-            .await
-            .map_err(|e| anyhow!("RemoteDesktop SelectDevices failed: {e}"))?
-            .response()
-            .map_err(|e| anyhow!("RemoteDesktop SelectDevices rejected: {e}"))?;
-        screencast
-            .select_sources(
-                &session,
-                SelectSourcesOptions::default()
-                    .set_sources(SourceType::MONITOR)
-                    .set_multiple(false)
-                    .set_cursor_mode(cursor_mode),
-            )
-            .await
-            .map_err(|e| anyhow!("ScreenCast SelectSources failed: {e}"))?
-            .response()
-            .map_err(|e| anyhow!("ScreenCast SelectSources rejected: {e}"))?;
-
-        let started = remote_desktop
-            .start(&session, None, StartOptions::default())
-            .await
-            .map_err(|e| anyhow!("RemoteDesktop Start failed: {e}"))?
-            .response()
-            .map_err(|e| anyhow!("RemoteDesktop permission denied or cancelled: {e}"))?;
-        save_restore_token(REMOTE_DESKTOP_TOKEN_FILE, started.restore_token());
-
-        let stream = started
-            .streams()
-            .first()
-            .context("Portal RemoteDesktop session returned no monitor stream")?
-            .clone();
-        let pw_fd = screencast
-            .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
-            .await
-            .map_err(|e| anyhow!("OpenPipeWireRemote failed: {e}"))?;
-
-        let closer = Arc::new(SessionCloser {
-            session: Mutex::new(Some(ActivePortalSession::RemoteDesktop(session.clone()))),
-            runtime,
-        });
-        let capture = PortalCapture::start(pw_fd, &stream, closer.clone())?;
-        let first_dims = capture.wait_first_frame(Duration::from_secs(5)).await?;
-        let logical_rect = capture.logical_rect;
-        let logical_size = logical_rect.map_or(first_dims, |(_, _, w, h)| (w, h));
-        let screen = scale_screen(first_dims.0, first_dims.1)?;
-
-        let transport = match remote_desktop
-            .connect_to_eis(&session, ConnectToEISOptions::default())
-            .await
-        {
-            Ok(eis_fd) => {
-                match EisClient::connect(
-                    eis_fd,
-                    stream.mapping_id().map(ToOwned::to_owned),
-                    logical_rect,
-                )
-                .await
-                {
-                    Ok(eis) => PortalInputTransport::Eis(eis),
-                    Err(e) => {
-                        eprintln!(
-                            "[INPUT] EIS handshake failed ({e:#}); falling back to RemoteDesktop D-Bus"
-                        );
-                        PortalInputTransport::Dbus(DbusPortalInput {
-                            proxy: remote_desktop,
-                            session,
-                            node_id: stream.pipe_wire_node_id(),
-                            logical_size,
-                            held_buttons: BTreeSet::new(),
-                            held_keys: BTreeSet::new(),
-                        })
-                    }
-                }
-            }
-            Err(e) => {
-                eprintln!(
-                    "[INPUT] ConnectToEIS unavailable ({e}); using RemoteDesktop D-Bus input"
-                );
-                PortalInputTransport::Dbus(DbusPortalInput {
-                    proxy: remote_desktop,
-                    session,
-                    node_id: stream.pipe_wire_node_id(),
-                    logical_size,
-                    held_buttons: BTreeSet::new(),
-                    held_keys: BTreeSet::new(),
-                })
-            }
-        };
-
-        let input = PortalInput {
-            transport,
-            _session: closer,
-        };
-        println!(
-            "[PORTAL] Combined RemoteDesktop + ScreenCast ready (node {}, input {}, frame {}x{} -> {}x{})",
-            stream.pipe_wire_node_id(),
-            input.backend_label(),
-            first_dims.0,
-            first_dims.1,
-            screen.width,
-            screen.height
-        );
-        return Ok(PortalOpenResult {
-            capture,
-            input: Some(input),
-            logical_rect,
-            dimensions: first_dims,
-            screen,
-        });
-    }
-
-    let session = screencast
-        .create_session(Default::default())
+    let remote_desktop = RemoteDesktop::new()
         .await
-        .map_err(|e| anyhow!("ScreenCast CreateSession failed: {e}"))?;
-    let saved_token = load_restore_token(SCREENCAST_TOKEN_FILE);
+        .map_err(|e| anyhow!("XDG Desktop Portal RemoteDesktop unavailable: {e}"))?;
+    let session = Arc::new(
+        remote_desktop
+            .create_session(Default::default())
+            .await
+            .map_err(|e| anyhow!("RemoteDesktop CreateSession failed: {e}"))?,
+    );
+    let saved_token = load_restore_token(REMOTE_DESKTOP_TOKEN_FILE);
+    remote_desktop
+        .select_devices(
+            &session,
+            SelectDevicesOptions::default()
+                .set_devices(DeviceType::KEYBOARD | DeviceType::POINTER)
+                .set_persist_mode(PersistMode::ExplicitlyRevoked)
+                .set_restore_token(saved_token.as_deref()),
+        )
+        .await
+        .map_err(|e| anyhow!("RemoteDesktop SelectDevices failed: {e}"))?
+        .response()
+        .map_err(|e| anyhow!("RemoteDesktop SelectDevices rejected: {e}"))?;
     screencast
         .select_sources(
             &session,
             SelectSourcesOptions::default()
                 .set_sources(SourceType::MONITOR)
                 .set_multiple(false)
-                .set_cursor_mode(cursor_mode)
-                .set_persist_mode(PersistMode::ExplicitlyRevoked)
-                .set_restore_token(saved_token.as_deref()),
+                .set_cursor_mode(cursor_mode),
         )
         .await
         .map_err(|e| anyhow!("ScreenCast SelectSources failed: {e}"))?
         .response()
         .map_err(|e| anyhow!("ScreenCast SelectSources rejected: {e}"))?;
 
-    let started = screencast
-        .start(&session, None, StartCastOptions::default())
+    let started = remote_desktop
+        .start(&session, None, StartOptions::default())
         .await
-        .map_err(|e| anyhow!("ScreenCast Start failed: {e}"))?
+        .map_err(|e| anyhow!("RemoteDesktop Start failed: {e}"))?
         .response()
-        .map_err(|e| anyhow!("ScreenCast permission denied or cancelled: {e}"))?;
-    save_restore_token(SCREENCAST_TOKEN_FILE, started.restore_token());
+        .map_err(|e| anyhow!("RemoteDesktop permission denied or cancelled: {e}"))?;
+    save_restore_token(REMOTE_DESKTOP_TOKEN_FILE, started.restore_token());
 
     let stream = started
         .streams()
         .first()
-        .context("Portal ScreenCast session returned no monitor stream")?
+        .context("Portal RemoteDesktop session returned no monitor stream")?
         .clone();
     let pw_fd = screencast
         .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
@@ -1738,16 +1611,64 @@ pub async fn open(live_input: bool) -> Result<PortalOpenResult> {
         .map_err(|e| anyhow!("OpenPipeWireRemote failed: {e}"))?;
 
     let closer = Arc::new(SessionCloser {
-        session: Mutex::new(Some(ActivePortalSession::Screencast(session))),
+        session: Mutex::new(Some(session.clone())),
         runtime,
     });
-    let capture = PortalCapture::start(pw_fd, &stream, closer)?;
+    let capture = PortalCapture::start(pw_fd, &stream, closer.clone())?;
     let first_dims = capture.wait_first_frame(Duration::from_secs(5)).await?;
     let logical_rect = capture.logical_rect;
+    let logical_size = logical_rect.map_or(first_dims, |(_, _, w, h)| (w, h));
     let screen = scale_screen(first_dims.0, first_dims.1)?;
+
+    let transport = match remote_desktop
+        .connect_to_eis(&session, ConnectToEISOptions::default())
+        .await
+    {
+        Ok(eis_fd) => {
+            match EisClient::connect(
+                eis_fd,
+                stream.mapping_id().map(ToOwned::to_owned),
+                logical_rect,
+            )
+            .await
+            {
+                Ok(eis) => PortalInputTransport::Eis(eis),
+                Err(e) => {
+                    eprintln!(
+                        "[INPUT] EIS handshake failed ({e:#}); falling back to RemoteDesktop D-Bus"
+                    );
+                    PortalInputTransport::Dbus(DbusPortalInput {
+                        proxy: remote_desktop,
+                        session,
+                        node_id: stream.pipe_wire_node_id(),
+                        logical_size,
+                        held_buttons: BTreeSet::new(),
+                        held_keys: BTreeSet::new(),
+                    })
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("[INPUT] ConnectToEIS unavailable ({e}); using RemoteDesktop D-Bus input");
+            PortalInputTransport::Dbus(DbusPortalInput {
+                proxy: remote_desktop,
+                session,
+                node_id: stream.pipe_wire_node_id(),
+                logical_size,
+                held_buttons: BTreeSet::new(),
+                held_keys: BTreeSet::new(),
+            })
+        }
+    };
+
+    let input = PortalInput {
+        transport,
+        _session: closer,
+    };
     println!(
-        "[PORTAL] ScreenCast PipeWire ready (node {}, frame {}x{} -> {}x{})",
+        "[PORTAL] Combined RemoteDesktop + ScreenCast ready (node {}, input {}, frame {}x{} -> {}x{})",
         stream.pipe_wire_node_id(),
+        input.backend_label(),
         first_dims.0,
         first_dims.1,
         screen.width,
@@ -1755,7 +1676,7 @@ pub async fn open(live_input: bool) -> Result<PortalOpenResult> {
     );
     Ok(PortalOpenResult {
         capture,
-        input: None,
+        input: Some(input),
         logical_rect,
         dimensions: first_dims,
         screen,
@@ -1903,15 +1824,15 @@ mod tests {
     fn restore_tokens_round_trip_with_private_mode() -> Result<()> {
         let dir = tempfile::tempdir()?;
         assert_eq!(
-            load_restore_token_from(dir.path(), SCREENCAST_TOKEN_FILE),
+            load_restore_token_from(dir.path(), REMOTE_DESKTOP_TOKEN_FILE),
             None
         );
-        save_restore_token_to(dir.path(), SCREENCAST_TOKEN_FILE, "tok-12345")?;
+        save_restore_token_to(dir.path(), REMOTE_DESKTOP_TOKEN_FILE, "tok-12345")?;
         assert_eq!(
-            load_restore_token_from(dir.path(), SCREENCAST_TOKEN_FILE).as_deref(),
+            load_restore_token_from(dir.path(), REMOTE_DESKTOP_TOKEN_FILE).as_deref(),
             Some("tok-12345")
         );
-        let mode = fs::metadata(dir.path().join(SCREENCAST_TOKEN_FILE))?
+        let mode = fs::metadata(dir.path().join(REMOTE_DESKTOP_TOKEN_FILE))?
             .permissions()
             .mode()
             & 0o777;

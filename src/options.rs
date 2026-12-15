@@ -14,7 +14,7 @@ use crate::actions::Actions;
 #[serde(default, deny_unknown_fields)]
 struct SessionConfig {
     context: Option<String>,
-    hyprland_bindings: bool,
+    hyprland_bindings: Option<bool>,
     actions: Actions,
 }
 
@@ -93,7 +93,7 @@ pub struct Options {
     /// Read ink labels locally (eSpeak NG on Linux, Windows Speech API on Windows).
     #[arg(long)]
     pub speak_labels: bool,
-    /// Capture target. Desktop and Android input require --live-input.
+    /// Capture target.
     #[arg(long, value_enum, default_value = "sandbox")]
     pub mode: Mode,
     /// Initial instruction. Without options freefall runs a two-click sandbox task.
@@ -105,9 +105,14 @@ pub struct Options {
     /// Show the session instructions locally without signaling or sending input.
     #[arg(long, conflicts_with_all = ["login", "probe", "demo"])]
     pub print_context: bool,
-    /// Share described Hyprland Super shortcuts with live Linux input.
-    #[arg(long)]
+    /// Share described Hyprland Super shortcuts in session context (default on Hyprland).
+    #[arg(long, conflicts_with = "no_hyprland_bindings")]
     pub hyprland_bindings: bool,
+    /// Disable sharing described Hyprland Super shortcuts in session context.
+    #[arg(long, conflicts_with = "hyprland_bindings")]
+    pub no_hyprland_bindings: bool,
+    #[arg(skip)]
+    config_hyprland_bindings: Option<bool>,
     /// Read session settings from JSON instead of $XDG_CONFIG_HOME/freefall/session.json.
     #[arg(long, value_name = "FILE")]
     pub session_config: Option<PathBuf>,
@@ -133,9 +138,6 @@ pub struct Options {
     /// Connect immediately when the control page loads.
     #[arg(long)]
     pub auto_connect: bool,
-    /// Allow real keyboard, pointer and launcher input, plus configured Linux actions.
-    #[arg(long)]
-    pub live_input: bool,
     /// Disable the transparent click-through annotation layer.
     #[arg(long)]
     pub no_overlay: bool,
@@ -147,6 +149,21 @@ pub struct Options {
 impl Options {
     pub(crate) fn has_local_actions(&self) -> bool {
         self.mode.is_desktop() && !self.actions.is_empty()
+    }
+
+    pub fn share_hyprland_bindings(&self) -> bool {
+        if self.no_hyprland_bindings {
+            false
+        } else if self.hyprland_bindings {
+            true
+        } else {
+            self.config_hyprland_bindings.unwrap_or(true)
+        }
+    }
+
+    pub fn set_share_hyprland_bindings(&mut self, enabled: bool) {
+        self.hyprland_bindings = enabled;
+        self.no_hyprland_bindings = !enabled;
     }
 
     pub fn load_session_config(&mut self) -> Result<()> {
@@ -168,7 +185,7 @@ impl Options {
         config.actions.validate()?;
         self.actions = config.actions;
         self.context = self.context.take().or(config.context);
-        self.hyprland_bindings |= config.hyprland_bindings;
+        self.config_hyprland_bindings = config.hyprland_bindings;
         Ok(())
     }
 
@@ -390,24 +407,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn session_file_supplies_context_but_cannot_enable_input() -> Result<()> {
+    fn session_file_supplies_context_and_hyprland_binding_override() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("session.json");
         let parse =
             || Options::parse_from(["freefall", "--session-config", path.to_str().unwrap()]);
         assert!(parse().load_session_config().is_err());
-        std::fs::write(
-            &path,
-            r#"{"context":"Speak briefly","hyprland_bindings":true}"#,
-        )?;
+
+        // Hyprland bindings default to on when omitted from config and CLI.
+        std::fs::write(&path, r#"{"context":"Speak briefly"}"#)?;
         let mut opts = parse();
         opts.load_session_config()?;
         assert_eq!(opts.context.as_deref(), Some("Speak briefly"));
-        assert!(opts.hyprland_bindings && !opts.live_input);
+        assert!(opts.share_hyprland_bindings());
+
+        // Config can disable Hyprland bindings, and CLI flags override config.
+        std::fs::write(
+            &path,
+            r#"{"context":"Speak briefly","hyprland_bindings":false}"#,
+        )?;
+        let mut opts = parse();
+        opts.load_session_config()?;
+        assert!(!opts.share_hyprland_bindings());
+
+        let mut forced_on = Options::parse_from([
+            "freefall",
+            "--session-config",
+            path.to_str().unwrap(),
+            "--hyprland-bindings",
+        ]);
+        forced_on.load_session_config()?;
+        assert!(forced_on.share_hyprland_bindings());
+
+        std::fs::write(&path, r#"{"hyprland_bindings":true}"#)?;
+        let mut forced_off = Options::parse_from([
+            "freefall",
+            "--session-config",
+            path.to_str().unwrap(),
+            "--no-hyprland-bindings",
+        ]);
+        forced_off.load_session_config()?;
+        assert!(!forced_off.share_hyprland_bindings());
+
         opts.context = Some("Override".into());
         opts.load_session_config()?;
         assert_eq!(opts.context.as_deref(), Some("Override"));
-        std::fs::write(&path, r#"{"live_input":true}"#)?;
+        std::fs::write(&path, r#"{"unknown_field":true}"#)?;
         assert!(parse().load_session_config().is_err());
         Ok(())
     }

@@ -225,7 +225,6 @@ pub async fn open_preview_renderer(opts: &Options) -> Result<(Renderer, Screen, 
         {
             let mut win_opts = opts.clone();
             win_opts.mode = Mode::Windows;
-            win_opts.live_input = false;
             win_opts.no_overlay = false;
             if let Ok(backend) = Backend::open(&win_opts).await
                 && let Some(renderer) = backend.renderer
@@ -238,7 +237,6 @@ pub async fn open_preview_renderer(opts: &Options) -> Result<(Renderer, Screen, 
             let mut linux_opts = opts.clone();
             linux_opts.mode = Mode::Linux;
             linux_opts.demo = true;
-            linux_opts.live_input = false;
             linux_opts.no_overlay = false;
             if let Ok(backend) = Backend::open(&linux_opts).await
                 && let Some(renderer) = backend.renderer

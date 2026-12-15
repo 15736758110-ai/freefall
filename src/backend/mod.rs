@@ -37,7 +37,6 @@ enum Input {
     Linux(Box<Linux>),
     Windows(Box<Windows>),
     Android(Android),
-    Disabled,
 }
 
 pub struct Backend {
@@ -110,7 +109,7 @@ impl Backend {
                 #[cfg(target_os = "linux")]
                 let (monitor, portal_input) =
                     if compositor.uses_portal() && !opts.print_context && !opts.demo {
-                        let opened = portal::open(opts.live_input).await?;
+                        let opened = portal::open().await?;
                         let monitor = Monitor::from_portal(compositor, &opened);
                         (monitor, opened.input)
                     } else {
@@ -128,15 +127,11 @@ impl Backend {
                 };
                 let capture = Capture::Linux(monitor.clone());
                 let screen = monitor.screen;
-                let input = if opts.live_input {
-                    #[cfg(target_os = "linux")]
-                    let linux = Linux::with_portal(monitor, portal_input);
-                    #[cfg(not(target_os = "linux"))]
-                    let linux = Linux::new(monitor);
-                    Input::Linux(Box::new(linux))
-                } else {
-                    Input::Disabled
-                };
+                #[cfg(target_os = "linux")]
+                let linux = Linux::with_portal(monitor, portal_input);
+                #[cfg(not(target_os = "linux"))]
+                let linux = Linux::new(monitor);
+                let input = Input::Linux(Box::new(linux));
                 (screen, capture, renderer, input)
             }
             Mode::Windows => {
@@ -158,22 +153,14 @@ impl Backend {
                 };
                 let capture = Capture::Windows(monitor.clone());
                 let screen = monitor.screen;
-                let input = if opts.live_input {
-                    Input::Windows(Box::new(Windows::new(monitor)))
-                } else {
-                    Input::Disabled
-                };
+                let input = Input::Windows(Box::new(Windows::new(monitor)));
                 (screen, capture, renderer, input)
             }
             Mode::Android => {
                 let dimensions = Arc::new(RwLock::new((0, 0)));
                 let screen = android::SCREEN;
                 let capture = Capture::Android(screen, dimensions.clone());
-                let input = if opts.live_input {
-                    Input::Android(Android::new(dimensions))
-                } else {
-                    Input::Disabled
-                };
+                let input = Input::Android(Android::new(dimensions));
                 (screen, capture, None, input)
             }
         };
@@ -254,7 +241,6 @@ impl Backend {
                     .apply(cmd)
                     .await?
             }
-            Input::Disabled => println!("[DRY-RUN] {kind}"),
             Input::Linux(linux) => {
                 if kind == "computer.text"
                     && let Some(text) = cmd["text"].as_str()
@@ -336,16 +322,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disabled_input_accepts_ink_but_cannot_advance_the_fake_desktop() -> Result<()> {
+    async fn confirm_command_fails_and_ink_draws_on_sandbox() -> Result<()> {
         let opts = Options::parse_from(["freefall"]);
         let mut desktop = Backend::open(&opts).await?;
-        desktop.input = Input::Disabled;
-        desktop
-            .execute(&json!({"type":"computer.click","x":310,"y":360}))
-            .await?;
-        desktop
-            .execute(&json!({"type":"computer.text","text":"never type"}))
-            .await?;
         desktop
             .execute(
                 &json!({"type":"computer.ink","tool":"text1","text":"Here","points":["100,100"]}),
@@ -365,12 +344,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn adb_is_dry_by_default_with_no_drawing() -> Result<()> {
+    async fn adb_enables_android_input_with_no_drawing() -> Result<()> {
         let opts = Options::parse_from(["freefall", "--mode", "android"]);
         let mut device = Backend::open(&opts).await?;
-        assert!(matches!(device.input, Input::Disabled));
+        assert!(matches!(device.input, Input::Android(_)));
         assert!(!device.screen.ink);
-        device.execute(&json!({"type":"computer.click"})).await?;
         assert!(
             device
                 .execute(&json!({"type":"computer.ink"}))
@@ -381,8 +359,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn linux_x11_gnome_kde_and_generic_wayland_default_to_dry_run_without_touching_host()
-    -> Result<()> {
+    async fn linux_backends_construct_lazily_without_touching_host() -> Result<()> {
         for compositor in [
             capture::Compositor::X11,
             capture::Compositor::GnomeWayland,
@@ -390,20 +367,14 @@ mod tests {
             capture::Compositor::GenericWayland,
         ] {
             let monitor = Monitor::default_for(compositor);
-            let mut backend = Backend {
+            let backend = Backend {
                 screen: monitor.screen,
-                capture: Capture::Linux(monitor),
+                capture: Capture::Linux(monitor.clone()),
                 renderer: None,
-                input: Input::Disabled,
+                input: Input::Linux(Box::new(Linux::new(monitor))),
                 actions: Actions::default(),
                 step: 1,
             };
-            backend
-                .execute(&json!({"type":"computer.click","x":100,"y":100}))
-                .await?;
-            backend
-                .execute(&json!({"type":"computer.text","text":"dry run"}))
-                .await?;
             assert!(backend.modifiers().is_empty());
         }
         Ok(())

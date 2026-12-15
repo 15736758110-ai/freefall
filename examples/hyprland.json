@@ -12,7 +12,7 @@
     },
     "workspace 10": {
       "description": "Switch directly to Hyprland workspace 10.",
-      "argv": ["hyprctl", "dispatch", "hl.dsp.focus({workspace=10})"]
+      "argv": ["hyprctl", "dispatch", "workspace", "10"]
     }
   }
 }

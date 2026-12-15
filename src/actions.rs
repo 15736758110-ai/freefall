@@ -266,24 +266,21 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn action_menu_shares_only_names_and_descriptions_with_live_linux_overlays() -> Result<()> {
+    fn action_menu_shares_only_names_and_descriptions_with_desktop_overlays() -> Result<()> {
         let mut opts = Options::parse_from(["freefall"]);
         opts.actions = serde_json::from_value(json!({
             "blue": {"description":"Visit the blue room", "argv":["private-program", "private-argument"]}
         }))?;
         opts.actions.validate()?;
-        for (mode, live, ink, enabled) in [
-            (Mode::Linux, true, true, true),
-            (Mode::Linux, false, true, false),
-            (Mode::Linux, true, false, false),
-            (Mode::Windows, true, true, true),
-            (Mode::Windows, false, true, false),
-            (Mode::Windows, true, false, false),
-            (Mode::Sandbox, true, true, false),
-            (Mode::Android, true, true, false),
+        for (mode, ink, enabled) in [
+            (Mode::Linux, true, true),
+            (Mode::Linux, false, false),
+            (Mode::Windows, true, true),
+            (Mode::Windows, false, false),
+            (Mode::Sandbox, true, false),
+            (Mode::Android, true, false),
         ] {
             opts.mode = mode;
-            opts.live_input = live;
             let mut screen = SCREEN;
             screen.ink = ink;
             let offer = screen.session(&opts);

@@ -77,7 +77,7 @@ esac
 #[test]
 fn android_capture_and_swipe() -> Result<()> {
     isolated("android_capture_and_swipe", async {
-        let opts = Options::parse_from(["freefall", "--mode", "android", "--live-input"]);
+        let opts = Options::parse_from(["freefall", "--mode", "android"]);
         let mut device = Backend::open(&opts).await?;
         let tap = json!({"type":"computer.click","x":100,"y":200});
         assert!(device.execute(&tap).await.is_err());
@@ -136,9 +136,9 @@ fn android_capture_and_swipe() -> Result<()> {
 }
 
 #[test]
-fn preview_reads_shortcuts_only_with_live_input_and_opt_in() -> Result<()> {
+fn preview_reads_shortcuts_by_default_and_respects_opt_out() -> Result<()> {
     isolated(
-        "preview_reads_shortcuts_only_with_live_input_and_opt_in",
+        "preview_reads_shortcuts_by_default_and_respects_opt_out",
         async {
             let print_context = |args: &[&str]| -> Result<String> {
                 let output = Command::new(env!("CARGO_BIN_EXE_freefall"))
@@ -160,11 +160,9 @@ fn preview_reads_shortcuts_only_with_live_input_and_opt_in() -> Result<()> {
                 assert!(!std::path::Path::new("trace").exists());
                 Ok(String::from_utf8(output.stdout)?)
             };
-            for flags in [&["--live-input"][..], &["--hyprland-bindings"]] {
-                assert!(!print_context(flags)?.contains("Toggle scratchpad"));
-            }
+            assert!(!print_context(&["--no-hyprland-bindings"])?.contains("Toggle scratchpad"));
             assert!(!fs::read_to_string("calls")?.contains("binds"));
-            let preview = print_context(&["--live-input", "--hyprland-bindings"])?;
+            let preview = print_context(&[])?;
             assert!(preview.contains("cmd+option+t = Toggle scratchpad"));
             assert!(!preview.contains("private"));
             assert!(fs::read_to_string("calls")?.ends_with("hyprctl -j binds\n"));
@@ -195,9 +193,6 @@ async fn local_actions() -> Result<()> {
     ]);
     opts.load_session_config()?;
     let action = json!({"type":"computer.text","text":"@ff blue"});
-    let mut dry = Backend::open(&opts).await?;
-    dry.execute(&action).await?;
-    opts.live_input = true;
     let mut desktop = Backend::open(&opts).await?;
     assert!(desktop.execute(&action).await.is_err());
     assert!(!fs::read_to_string("calls")?.contains("dispatch"));
@@ -283,13 +278,7 @@ done
 "#,
         )?;
         fs::set_permissions("freefall-wayland", fs::Permissions::from_mode(0o700))?;
-        let opts = Options::parse_from([
-            "freefall",
-            "--mode",
-            "linux",
-            "--no-overlay",
-            "--live-input",
-        ]);
+        let opts = Options::parse_from(["freefall", "--mode", "linux", "--no-overlay"]);
         let mut desktop = Backend::open(&opts).await?;
         for cmd in [
             json!({"type":"computer.hold","key":"cmd"}),
@@ -329,13 +318,7 @@ fn hyprland_input_and_cancellation() -> Result<()> {
 }
 
 async fn hyprland() -> Result<()> {
-    let opts = Options::parse_from([
-        "freefall",
-        "--mode",
-        "linux",
-        "--no-overlay",
-        "--live-input",
-    ]);
+    let opts = Options::parse_from(["freefall", "--mode", "linux", "--no-overlay"]);
     let mut desktop = Backend::open(&opts).await?;
     for (x, y) in [(550, 330), (25, 40), (50, 90)] {
         desktop

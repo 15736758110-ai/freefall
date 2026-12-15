@@ -10,9 +10,8 @@ use crate::{
 const MAX_BYTES: usize = 16 * 1024;
 
 pub(crate) async fn discover(opts: &Options) -> Result<String> {
-    if !opts.hyprland_bindings
+    if !opts.share_hyprland_bindings()
         || opts.mode != Mode::Linux
-        || !opts.live_input
         || capture::current_compositor() != capture::Compositor::Hyprland
     {
         return Ok(String::new());

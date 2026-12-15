@@ -25,15 +25,15 @@ An abbreviated offer for a voice-only question looks like this.
         "client_action_freshness": true
       }
     },
-    "context": "You are viewing a Linux desktop. Answer questions with visible text1 ink."
+    "context": "You are controlling a Linux desktop. Answer questions with visible text1 ink."
   },
   "transport": {"type": "webrtc", "dcid": 0, "sdp": "<gathered offer>"}
 }
 ```
 
-The platform selects the command vocabulary. The context describes the actual display dimensions, Linux shortcuts, available ink tools and whether input is allowed. A question spoken through the microphone needs no `session.input`. An initial text prompt adds a user message with an `input_text` content item. The successful response contains `transport.sdp`. Wait for `session.created` before submitting further instructions.
+The platform selects the command vocabulary. The context describes the actual display dimensions, desktop shortcuts, and available ink tools. A question spoken through the microphone needs no `session.input`. An initial text prompt adds a user message with an `input_text` content item. The successful response contains `transport.sdp`. Wait for `session.created` before submitting further instructions.
 
-`--context` extends `session.context` independently of the initial user message. With `--hyprland-bindings` and live Linux input, the client adds described Super shortcuts from the running Hyprland instance to that same field. In a live test, a request to toggle a scratchpad elicited `hold cmd`, `hold option`, `press t`, `release` for the advertised Super+Alt+T binding.
+`--context` extends `session.context` independently of the initial user message. On Hyprland, the client automatically adds described Super shortcuts from the running Hyprland instance to that same field (disable with `--no-hyprland-bindings` or `"hyprland_bindings": false` in `session.json`). In a live test, a request to toggle a scratchpad elicited `hold cmd`, `hold option`, `press t`, `release` for the advertised Super+Alt+T binding.
 
 The 16 KiB budget applies only to the shortcut list and is set by Freefall. In one live session, Skydive used randomly assigned shortcuts from the beginning, middle and end of 16,454 bytes of additional context. The service's maximum context size and the priority of these instructions are unknown.
 
@@ -91,6 +91,6 @@ freefall logs failure details locally. The service rejected unsupported result f
 
 ## Local actions
 
-With live Linux input, an overlay and [configured actions](../examples/hyprland.json), the client lists the available `@ff` phrases and descriptions in `session.context`. The wire protocol stays the same. For example, Skydive can send `{"type":"computer.text","text":"@ff roll"}`. Freefall looks up the exact name locally and runs the configured argument vector directly. Unknown names and extra arguments fail without typing into the focused app. The usual frame freshness, ready-state and command ID checks apply.
+With a desktop overlay and [configured actions](../examples/hyprland.json), the client lists the available `@ff` phrases and descriptions in `session.context`. The wire protocol stays the same. For example, Skydive can send `{"type":"computer.text","text":"@ff roll"}`. Freefall looks up the exact name locally and runs the configured argument vector directly. Unknown names and extra arguments fail without typing into the focused app. The usual frame freshness, ready-state and command ID checks apply.
 
 The acknowledgment carries the usual success or failure status. Freefall renders a short result in a replaceable overlay label. Skydive sees it in subsequent video frames. In a live test the model read a freshly generated six-digit ticket from the label and wrote the correct number with `text1`. No additional user message or tool extension was needed.
