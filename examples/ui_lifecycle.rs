@@ -11,6 +11,7 @@ use clap::Parser;
 use freefall::options::chrome;
 use futures_util::{SinkExt, StreamExt};
 use hound::{WavReader, WavWriter};
+#[cfg(unix)]
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
 use tokio::{
@@ -428,8 +429,13 @@ async fn stop(proc: &mut Child) -> Result<()> {
     if proc.try_wait()?.is_some() {
         return Ok(());
     }
+    #[cfg(unix)]
     if let Some(pid) = proc.id().and_then(|id| Pid::from_raw(id as i32)) {
         let _ = kill_process(pid, Signal::TERM);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = proc.kill().await;
     }
     if timeout(Duration::from_secs(6), proc.wait()).await.is_err() {
         let _ = proc.kill().await;

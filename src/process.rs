@@ -12,18 +12,53 @@ use crate::options::executable;
 
 pub fn sibling(name: &str) -> Result<PathBuf> {
     let exe = env::current_exe()?;
-    let path = exe.with_file_name(name);
+    let file_name = format!("{name}{}", env::consts::EXE_SUFFIX);
+    let path = exe.with_file_name(&file_name);
     if path.is_file() {
         return Ok(path);
     }
     executable(name)
-        .with_context(|| format!("Missing {name}. Use the Nix package or run just build-native"))
+        .with_context(|| format!("Missing {file_name}. Build with cargo build --release --bins"))
 }
 
 pub fn command(program: impl AsRef<OsStr>) -> Command {
     let mut cmd = Command::new(program);
     cmd.stdin(Stdio::null()).kill_on_drop(true);
     cmd
+}
+
+pub fn isolate_process_group(cmd: &mut Command) -> &mut Command {
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        // CREATE_NEW_PROCESS_GROUP so Ctrl+C in the parent console does not
+        // tear down workers before graceful cleanup runs.
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+    cmd
+}
+
+pub async fn terminate_gracefully(child: &mut Child, grace: Duration) {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal, kill_process};
+        if let Some(pid) = child.id().and_then(|id| Pid::from_raw(id as i32)) {
+            let _ = kill_process(pid, Signal::TERM);
+            if timeout(grace, child.wait()).await.is_err() {
+                let _ = child.kill().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = grace;
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+    }
 }
 
 pub async fn output(cmd: &mut Command, limit: Duration) -> Result<Vec<u8>> {
@@ -53,12 +88,10 @@ pub struct Worker {
 
 impl Worker {
     pub fn start(name: &str) -> Result<Self> {
-        let mut child = command(sibling(name)?)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .with_context(|| format!("Starting {name}"))?;
+        let mut cmd = command(sibling(name)?);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+        isolate_process_group(&mut cmd);
+        let mut child = cmd.spawn().with_context(|| format!("Starting {name}"))?;
         let writer = child.stdin.take();
         let reader = BufReader::new(child.stdout.take().context("Missing worker output")?).lines();
         Ok(Self {
@@ -72,6 +105,7 @@ impl Worker {
         self.writer.as_mut().context("Worker stdin closed")
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub async fn expect(&mut self, expected: &str) -> Result<()> {
         let line = timeout(Duration::from_secs(2), self.reader.next_line())
             .await
@@ -83,6 +117,7 @@ impl Worker {
         Ok(())
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub async fn input(&mut self, event: serde_json::Value) -> Result<()> {
         timeout(
             Duration::from_secs(2),

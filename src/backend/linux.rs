@@ -48,7 +48,7 @@ pub(crate) fn select_input_backend(
                 InputBackend::Unavailable
             }
         }
-        Compositor::None => InputBackend::Unavailable,
+        Compositor::Windows | Compositor::None => InputBackend::Unavailable,
     }
 }
 

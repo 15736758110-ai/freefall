@@ -46,11 +46,25 @@ fn run(mut opts: Options) -> Result<()> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    enable_windows_dpi_awareness();
     match run(Options::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("freefall: {e:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(windows)]
+fn enable_windows_dpi_awareness() {
+    use windows_sys::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
+    // Ensure xcap, enigo (GetSystemMetrics), and the Win32 layered overlay all
+    // share physical pixel coordinates on scaled displays.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 }

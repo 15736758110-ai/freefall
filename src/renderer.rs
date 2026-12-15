@@ -1,16 +1,17 @@
-//! Keep Cairo objects on one rendering thread. Each command is acknowledged
-//! after it has been applied to the sandbox or committed to the compositor.
+//! Keep rendering and platform overlay handles on one dedicated thread.
+//! Each command is acknowledged after it has been applied to the sandbox or committed.
 use std::{thread, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
+#[cfg(any(target_os = "linux", windows))]
+use tokio::runtime::Handle;
 use tokio::{
-    runtime::Handle,
     sync::{mpsc, oneshot},
     time::timeout,
 };
 
-use crate::{ink::Tone, overlay, protocol::Screen, sandbox::Sandbox};
+use crate::{ink::Tone, protocol::Screen, sandbox::Sandbox};
 
 pub(crate) enum Request {
     Apply(Value, oneshot::Sender<Result<u8>>),
@@ -51,28 +52,76 @@ impl Renderer {
         Ok(Self(send))
     }
 
+    #[cfg(target_os = "linux")]
     pub async fn wayland(screen: Screen, output: Option<String>) -> Result<Self> {
         let (send, requests) = mpsc::channel(8);
         let (started, ready) = oneshot::channel();
         let runtime = Handle::current();
-        thread::Builder::new().name("overlay".into()).spawn(
-            move || match overlay::Overlay::open(screen, output.as_deref()) {
-                Ok(overlay) => {
-                    if started.send(Ok(())).is_ok()
-                        && let Err(e) = runtime.block_on(overlay.run(requests))
-                    {
-                        eprintln!("[OVERLAY] {e:#}");
+        thread::Builder::new()
+            .name("overlay".into())
+            .spawn(
+                move || match crate::overlay::Overlay::open(screen, output.as_deref()) {
+                    Ok(overlay) => {
+                        if started.send(Ok(())).is_ok()
+                            && let Err(e) = runtime.block_on(overlay.run(requests))
+                        {
+                            eprintln!("[OVERLAY] {e:#}");
+                        }
                     }
-                }
-                Err(e) => {
-                    let _ = started.send(Err(e));
-                }
-            },
-        )?;
+                    Err(e) => {
+                        let _ = started.send(Err(e));
+                    }
+                },
+            )?;
         timeout(Duration::from_secs(4), ready)
             .await
             .context("Overlay startup timed out")???;
         Ok(Self(send))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub async fn wayland(_screen: Screen, _output: Option<String>) -> Result<Self> {
+        bail!("Wayland overlay is only supported on Linux")
+    }
+
+    #[cfg(windows)]
+    pub async fn windows(
+        screen: Screen,
+        offset: (i32, i32),
+        dimensions: (u32, u32),
+    ) -> Result<Self> {
+        let (send, requests) = mpsc::channel(8);
+        let (started, ready) = oneshot::channel();
+        let runtime = Handle::current();
+        thread::Builder::new()
+            .name("overlay".into())
+            .spawn(
+                move || match crate::overlay::WinOverlay::open(screen, offset, dimensions) {
+                    Ok(overlay) => {
+                        if started.send(Ok(())).is_ok()
+                            && let Err(e) = overlay.run(&runtime, requests)
+                        {
+                            eprintln!("[OVERLAY] {e:#}");
+                        }
+                    }
+                    Err(e) => {
+                        let _ = started.send(Err(e));
+                    }
+                },
+            )?;
+        timeout(Duration::from_secs(4), ready)
+            .await
+            .context("Windows overlay startup timed out")???;
+        Ok(Self(send))
+    }
+
+    #[cfg(not(windows))]
+    pub async fn windows(
+        _screen: Screen,
+        _offset: (i32, i32),
+        _dimensions: (u32, u32),
+    ) -> Result<Self> {
+        bail!("Windows overlay is only supported on Windows")
     }
 
     async fn request<T>(

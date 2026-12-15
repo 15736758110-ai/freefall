@@ -31,6 +31,7 @@ pub enum Compositor {
     Sway,
     GenericWayland,
     X11,
+    Windows,
     None,
 }
 
@@ -132,7 +133,10 @@ pub struct Monitor {
     pub offset: (i32, i32),
     pub dimensions: Dimensions,
     pub screen: Screen,
+    #[cfg(not(windows))]
     xcap: Option<xcap::Monitor>,
+    #[cfg(windows)]
+    xcap_target: Option<(u32, i32, i32)>,
     wayland_capture: Arc<AtomicU8>,
 }
 
@@ -148,7 +152,10 @@ impl Monitor {
                 height: 720,
                 ink: false,
             },
+            #[cfg(not(windows))]
             xcap: None,
+            #[cfg(windows)]
+            xcap_target: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
         }
     }
@@ -175,8 +182,16 @@ impl Monitor {
                     _ => Ok(Self::default_for(Compositor::GenericWayland)),
                 }
             }
-            Compositor::Sway | Compositor::None => Ok(Self::default_for(compositor)),
+            Compositor::Sway | Compositor::Windows | Compositor::None => {
+                Ok(Self::default_for(compositor))
+            }
         }
+    }
+
+    pub async fn detect_windows() -> Result<Self> {
+        tokio::task::spawn_blocking(|| Self::detect_xcap_sync(Compositor::Windows))
+            .await
+            .context("Windows monitor detection task failed")?
     }
 
     fn detect_xcap_sync(compositor: Compositor) -> Result<Self> {
@@ -205,22 +220,31 @@ impl Monitor {
             scale_factor,
             compositor == Compositor::X11,
         )?;
-        let label = if compositor == Compositor::X11 {
-            "X11"
-        } else {
-            "Wayland"
+        let (tag, label) = match compositor {
+            Compositor::Windows => ("WINDOWS", "Windows"),
+            Compositor::X11 => ("LINUX", "X11"),
+            _ => ("LINUX", "Wayland"),
         };
         println!(
-            "[LINUX] {label} monitor {name}: {w}x{h} at {offset:?} -> {}x{}",
+            "[{tag}] {label} monitor {name}: {w}x{h} at {offset:?} -> {}x{}",
             screen.width, screen.height
         );
+        #[cfg(windows)]
+        let xcap_target = Some((
+            target.id().unwrap_or(0),
+            offset.0.saturating_add((w / 2) as i32),
+            offset.1.saturating_add((h / 2) as i32),
+        ));
         Ok(Self {
             compositor,
             output: None,
             offset,
             dimensions: Arc::new(RwLock::new((w, h))),
             screen,
+            #[cfg(not(windows))]
             xcap: Some(target),
+            #[cfg(windows)]
+            xcap_target,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
         })
     }
@@ -259,9 +283,23 @@ impl Monitor {
             offset,
             dimensions: Arc::new(RwLock::new((w, h))),
             screen,
+            #[cfg(not(windows))]
             xcap: None,
+            #[cfg(windows)]
+            xcap_target: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_GRIM)),
         })
+    }
+
+    fn has_xcap(&self) -> bool {
+        #[cfg(not(windows))]
+        {
+            self.xcap.is_some()
+        }
+        #[cfg(windows)]
+        {
+            self.xcap_target.is_some()
+        }
     }
 
     pub fn position(&self, cursor: Cursor) -> (i32, i32) {
@@ -279,6 +317,7 @@ pub enum Capture {
     Unavailable(Arc<std::sync::atomic::AtomicUsize>),
     Sandbox(Renderer),
     Linux(Monitor),
+    Windows(Monitor),
     Android(Screen, Dimensions),
 }
 
@@ -296,9 +335,10 @@ impl Capture {
                     bail!("Wayland display required (or X11 DISPLAY) for Linux capture");
                 }
                 Compositor::Sway | Compositor::Hyprland => return capture_grim(monitor).await,
-                Compositor::X11 => return capture_xcap(monitor).await,
+                Compositor::X11 | Compositor::Windows => return capture_xcap(monitor).await,
                 Compositor::GenericWayland => return capture_generic_wayland(monitor).await,
             },
+            Self::Windows(monitor) => return capture_xcap(monitor).await,
             Self::Android(screen, dimensions) => {
                 let bytes = output(
                     command("adb").args(["exec-out", "screencap", "-p"]),
@@ -331,19 +371,47 @@ async fn capture_grim(monitor: &Monitor) -> Result<Vec<u8>> {
 }
 
 async fn capture_xcap(monitor: &Monitor) -> Result<Vec<u8>> {
-    let xcap_monitor = monitor
-        .xcap
-        .clone()
-        .context("No xcap monitor available for screen capture")?;
     let screen = monitor.screen;
     let dimensions = monitor.dimensions.clone();
-    tokio::task::spawn_blocking(move || {
-        let image = xcap_monitor
-            .capture_image()
-            .context("xcap monitor capture failed")?;
-        encode_rgba(image, screen, Some(dimensions))
-    })
-    .await?
+    #[cfg(not(windows))]
+    {
+        let xcap_monitor = monitor
+            .xcap
+            .clone()
+            .context("No xcap monitor available for screen capture")?;
+        tokio::task::spawn_blocking(move || {
+            let image = xcap_monitor
+                .capture_image()
+                .context("xcap monitor capture failed")?;
+            encode_rgba(image, screen, Some(dimensions))
+        })
+        .await?
+    }
+    #[cfg(windows)]
+    {
+        let (id, cx, cy) = monitor
+            .xcap_target
+            .context("No xcap monitor available for screen capture")?;
+        tokio::task::spawn_blocking(move || {
+            let xcap_monitor = xcap::Monitor::from_point(cx, cy)
+                .ok()
+                .or_else(|| {
+                    xcap::Monitor::all().ok().and_then(|list| {
+                        list.iter()
+                            .find(|m| m.id().ok() == Some(id))
+                            .or_else(|| list.iter().find(|m| m.is_primary().unwrap_or(false)))
+                            .or_else(|| list.first())
+                            .cloned()
+                    })
+                })
+                .context("Windows monitor no longer available for capture")?;
+            let image = xcap_monitor
+                .capture_image()
+                .context("xcap monitor capture failed")?;
+            encode_rgba(image, screen, Some(dimensions))
+        })
+        .await?
+    }
 }
 
 async fn capture_generic_wayland(monitor: &Monitor) -> Result<Vec<u8>> {
@@ -364,7 +432,7 @@ async fn capture_generic_wayland(monitor: &Monitor) -> Result<Vec<u8>> {
                         return Ok(frame);
                     }
                     Err(grim_err) => {
-                        if monitor.xcap.is_some() {
+                        if monitor.has_xcap() {
                             match capture_xcap(monitor).await {
                                 Ok(frame) => {
                                     monitor
@@ -383,7 +451,7 @@ async fn capture_generic_wayland(monitor: &Monitor) -> Result<Vec<u8>> {
                     }
                 }
             }
-            if monitor.xcap.is_some() {
+            if monitor.has_xcap() {
                 let frame = capture_xcap(monitor).await?;
                 monitor
                     .wayland_capture

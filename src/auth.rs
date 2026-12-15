@@ -16,7 +16,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::options::executable;
+use crate::{options::executable, process::isolate_process_group};
 
 pub const ENV_ACCESS_TOKEN: &str = "FREEFALL_ACCESS_TOKEN";
 pub const ENV_ACCOUNT_ID: &str = "FREEFALL_ACCOUNT_ID";
@@ -156,6 +156,7 @@ impl ResolveEnv {
                 .map(PathBuf::from),
             home: env::var_os("HOME")
                 .filter(|v| !v.is_empty())
+                .or_else(|| env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
                 .map(PathBuf::from),
             codex_bin: executable("codex"),
             app_server_timeout: APP_SERVER_TIMEOUT,
@@ -412,13 +413,14 @@ async fn resolve_via_app_server(
     primary_path: Option<&Path>,
     limit: Duration,
 ) -> Result<Credentials> {
-    let mut child = Command::new(codex)
-        .args(["app-server", "--stdio"])
+    let mut cmd = Command::new(codex);
+    cmd.args(["app-server", "--stdio"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .process_group(0)
+        .kill_on_drop(true);
+    isolate_process_group(&mut cmd);
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("Starting {}", codex.display()))?;
     let mut stdin = child
@@ -481,6 +483,7 @@ pub async fn login() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     fn write_fixture(path: &Path, content: &str) -> Result<()> {
@@ -491,6 +494,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     fn write_executable_script(dir: &Path, name: &str, script: &str) -> Result<PathBuf> {
         let path = dir.join(name);
         fs::write(&path, script)?;
@@ -642,6 +646,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn fallback_to_codex_app_server_parses_json_rpc_and_ignores_notifications() -> Result<()>
     {
@@ -680,6 +685,7 @@ done
         Ok(())
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn fallback_to_codex_app_server_can_discover_auth_json_via_codex_home() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -724,6 +730,7 @@ done
         Ok(())
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn fallback_to_codex_app_server_times_out_and_tears_down_child() -> Result<()> {
         let dir = tempfile::tempdir()?;

@@ -20,7 +20,7 @@ use crate::{
     backend::Backend,
     demo,
     ink::Tone,
-    options::{BarTheme, Mode, Options, executable},
+    options::{BarTheme, Mode, Options},
     protocol::{Screen, Trace},
     renderer::Renderer,
     session::{ConnectionState, ControlCommand, SessionEvent},
@@ -397,7 +397,8 @@ fn spawn_driver(
                     session_opts.no_overlay = !overlay;
                     session_opts.set_prompt(prompt);
 
-                    if session_opts.mic && executable("pacat").is_none() {
+                    #[cfg(not(windows))]
+                    if session_opts.mic && crate::options::executable("pacat").is_none() {
                         emit(
                             &events,
                             &repaint,
@@ -524,11 +525,11 @@ fn spawn_driver(
                     }
                     if preview.is_none() {
                         match demo::open_preview_renderer(&base_opts).await {
-                            Ok((renderer, screen, is_wayland)) => {
-                                let label = if is_wayland {
-                                    "Wayland overlay ready"
+                            Ok((renderer, screen, is_desktop_overlay)) => {
+                                let label = if is_desktop_overlay {
+                                    "Desktop overlay ready"
                                 } else {
-                                    "Sandbox overlay ready (no Wayland layer-shell)"
+                                    "Sandbox overlay ready (no desktop overlay available)"
                                 };
                                 emit(&events, &repaint, SessionEvent::Log(label.into()));
                                 preview = Some(PreviewOverlay { renderer, screen });
@@ -634,6 +635,7 @@ impl BarApp {
     fn mode_badge(&self) -> &'static str {
         match self.state.base_opts.mode {
             Mode::Linux => "Linux",
+            Mode::Windows => "Windows",
             Mode::Sandbox => "Sandbox",
             Mode::Android => "Android",
         }
@@ -1281,7 +1283,7 @@ impl eframe::App for BarApp {
                         !session_running && overlay_supported,
                         false,
                     )
-                    .on_hover_text("Click-through Wayland ink overlay");
+                    .on_hover_text("Click-through desktop ink overlay");
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let clear = action_button(

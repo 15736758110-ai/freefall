@@ -1,4 +1,5 @@
 use std::env;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -22,7 +23,14 @@ struct SessionConfig {
 pub enum Mode {
     Sandbox,
     Linux,
+    Windows,
     Android,
+}
+
+impl Mode {
+    pub fn is_desktop(self) -> bool {
+        matches!(self, Self::Linux | Self::Windows)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
@@ -43,7 +51,7 @@ pub enum BarTheme {
 #[command(
     name = "freefall",
     version,
-    about = "A Linux and Android WebRTC client for Skydive"
+    about = "A Linux, Windows, and Android WebRTC client for Skydive"
 )]
 pub struct Options {
     /// Check local tools, display session, and account access without starting a session.
@@ -67,7 +75,7 @@ pub struct Options {
     /// Send instructions on stdin. /clear erases ink. /quit or EOF disconnects.
     #[arg(long)]
     pub interactive: bool,
-    /// Send the default PulseAudio microphone (Rust).
+    /// Send the default system microphone (Rust: PulseAudio/PipeWire on Linux, WASAPI on Windows).
     #[arg(long, conflicts_with = "audio_input")]
     pub mic: bool,
     /// Send a 48 kHz mono PCM16 WAV once (Rust).
@@ -76,13 +84,13 @@ pub struct Options {
     /// Record incoming WebRTC audio to a new WAV (Rust).
     #[arg(long, value_name = "WAV")]
     pub audio_output: Option<PathBuf>,
-    /// Play incoming WebRTC audio through PulseAudio (Rust).
+    /// Play incoming WebRTC audio through the default speaker (Rust).
     #[arg(long)]
     pub play_audio: bool,
-    /// Read ink labels locally with eSpeak NG.
+    /// Read ink labels locally (eSpeak NG on Linux, Windows Speech API on Windows).
     #[arg(long)]
     pub speak_labels: bool,
-    /// Capture target. Linux and Android input require --live-input.
+    /// Capture target. Desktop and Android input require --live-input.
     #[arg(long, value_enum, default_value = "sandbox")]
     pub mode: Mode,
     /// Initial instruction. Without options freefall runs a two-click sandbox task.
@@ -125,7 +133,7 @@ pub struct Options {
     /// Allow real keyboard, pointer and launcher input, plus configured Linux actions.
     #[arg(long)]
     pub live_input: bool,
-    /// Disable the transparent Wayland annotation layer.
+    /// Disable the transparent click-through annotation layer.
     #[arg(long)]
     pub no_overlay: bool,
     /// Append private session events to a JSONL file.
@@ -135,18 +143,14 @@ pub struct Options {
 
 impl Options {
     pub(crate) fn has_local_actions(&self) -> bool {
-        self.mode == Mode::Linux && !self.actions.is_empty()
+        self.mode.is_desktop() && !self.actions.is_empty()
     }
 
     pub fn load_session_config(&mut self) -> Result<()> {
         if self.login || self.probe || self.demo {
             return Ok(());
         }
-        let default = env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-            .map(|dir| dir.join("freefall/session.json"));
+        let default = default_config_dir().map(|dir| dir.join("freefall").join("session.json"));
         let Some(path) = self.session_config.as_ref().or(default.as_ref()) else {
             return Ok(());
         };
@@ -211,11 +215,18 @@ impl Options {
             ensure!(!path.exists(), "Choose a new file for --audio-output");
         }
         if self.speak_labels {
+            #[cfg(not(windows))]
             ensure!(
                 executable("espeak-ng").is_some(),
                 "Local readback requires espeak-ng"
             );
+            #[cfg(windows)]
+            ensure!(
+                executable("powershell").is_some() || executable("pwsh").is_some(),
+                "Local readback requires PowerShell on Windows"
+            );
         }
+        #[cfg(not(windows))]
         if self.mic || self.play_audio || self.speak_labels {
             ensure!(
                 executable("pacat").is_some(),
@@ -267,6 +278,28 @@ impl Options {
     }
 }
 
+fn default_config_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                env::var_os("USERPROFILE")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".config"))
+            })
+    }
+    #[cfg(not(windows))]
+    {
+        env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    }
+}
+
+#[cfg(unix)]
 pub fn executable(name: &str) -> Option<PathBuf> {
     env::split_paths(&env::var_os("PATH")?)
         .map(|dir| dir.join(name))
@@ -276,12 +309,72 @@ pub fn executable(name: &str) -> Option<PathBuf> {
         })
 }
 
+#[cfg(windows)]
+pub fn executable(name: &str) -> Option<PathBuf> {
+    let has_ext = Path::new(name).extension().is_some();
+    let pathext = env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
+    let exts: Vec<&str> = pathext
+        .split(';')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .collect();
+    for dir in env::split_paths(&env::var_os("PATH")?) {
+        if has_ext {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            continue;
+        }
+        for ext in &exts {
+            let candidate = dir.join(format!("{name}{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        let plain = dir.join(name);
+        if plain.is_file() {
+            return Some(plain);
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
 pub fn chrome() -> Option<PathBuf> {
     ["google-chrome", "google-chrome-stable", "chromium"]
         .into_iter()
         .find_map(executable)
 }
 
+#[cfg(windows)]
+pub fn chrome() -> Option<PathBuf> {
+    for name in ["chrome", "chromium", "msedge"] {
+        if let Some(found) = executable(name) {
+            return Some(found);
+        }
+    }
+    for (env_var, suffix) in [
+        ("PROGRAMFILES", r"Google\Chrome\Application\chrome.exe"),
+        ("PROGRAMFILES(X86)", r"Google\Chrome\Application\chrome.exe"),
+        ("LOCALAPPDATA", r"Google\Chrome\Application\chrome.exe"),
+        ("PROGRAMFILES", r"Microsoft\Edge\Application\msedge.exe"),
+        (
+            "PROGRAMFILES(X86)",
+            r"Microsoft\Edge\Application\msedge.exe",
+        ),
+    ] {
+        if let Some(base) = env::var_os(env_var) {
+            let path = PathBuf::from(base).join(suffix);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn ydotool_socket() -> Option<PathBuf> {
     let path = Path::new("/run/ydotoold/socket");
     env::var_os("YDOTOOL_SOCKET")
@@ -388,6 +481,12 @@ mod tests {
 
         let linux_demo = Options::parse_from(["freefall", "--mode", "linux", "--demo"]);
         assert!(linux_demo.validate().is_ok());
+
+        let windows_demo = Options::parse_from(["freefall", "--mode", "windows", "--demo"]);
+        assert!(windows_demo.validate().is_ok());
+
+        let windows_bar = Options::parse_from(["freefall", "--mode", "windows", "--bar"]);
+        assert!(windows_bar.validate().is_ok());
 
         let mut bar = Options::parse_from(["freefall", "--bar"]);
         assert!(bar.bar);

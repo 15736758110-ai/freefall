@@ -2,12 +2,16 @@
 use std::{collections::BTreeMap, env, process::Stdio, time::Duration};
 
 use anyhow::{Context, Result, ensure};
+#[cfg(unix)]
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::{io::AsyncReadExt, process::Child, time::timeout};
 
-use crate::{process::command, renderer::Renderer};
+use crate::{
+    process::{command, isolate_process_group},
+    renderer::Renderer,
+};
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(crate) struct Actions(BTreeMap<String, Action>);
@@ -91,13 +95,83 @@ impl Actions {
 }
 
 // A disconnect drops the command future, including while a helper owns stdout.
-struct Running(Child);
+struct Running {
+    child: Child,
+    #[cfg(windows)]
+    job: Option<usize>,
+}
+
+impl Running {
+    fn new(child: Child) -> Self {
+        #[cfg(windows)]
+        let job = child.id().and_then(attach_kill_on_close_job);
+        Self {
+            child,
+            #[cfg(windows)]
+            job,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn attach_kill_on_close_job(pid: u32) -> Option<usize> {
+    use std::mem::size_of;
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::{
+            JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+                SetInformationJobObject,
+            },
+            Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE},
+        },
+    };
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const _,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        let process = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+        if process.is_null() {
+            CloseHandle(job);
+            return None;
+        }
+        let assigned = AssignProcessToJobObject(job, process);
+        CloseHandle(process);
+        if assigned == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        Some(job as usize)
+    }
+}
 
 impl Drop for Running {
     fn drop(&mut self) {
-        if let Some(pid) = self.0.id().and_then(|id| Pid::from_raw(id as i32)) {
+        #[cfg(unix)]
+        if let Some(pid) = self.child.id().and_then(|id| Pid::from_raw(id as i32)) {
             let _ = kill_process_group(pid, Signal::KILL);
         }
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(job as _);
+            }
+        }
+        let _ = self.child.start_kill();
     }
 }
 
@@ -106,11 +180,12 @@ impl Action {
         let (program, args) = self.argv.split_first().context("Missing action program")?;
         let mut cmd = command(program);
         cmd.args(args)
-            .process_group(0)
             .env_clear()
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        for key in [
+        isolate_process_group(&mut cmd);
+        #[cfg(not(windows))]
+        let allowed_env: &[&str] = &[
             "PATH",
             "HOME",
             "LANG",
@@ -124,13 +199,31 @@ impl Action {
             "SWAYSOCK",
             "HYPRLAND_INSTANCE_SIGNATURE",
             "DBUS_SESSION_BUS_ADDRESS",
-        ] {
+        ];
+        #[cfg(windows)]
+        let allowed_env: &[&str] = &[
+            "PATH",
+            "PATHEXT",
+            "SYSTEMROOT",
+            "WINDIR",
+            "SYSTEMDRIVE",
+            "COMSPEC",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "TEMP",
+            "TMP",
+            "PROGRAMFILES",
+            "PROGRAMFILES(X86)",
+            "PROGRAMDATA",
+        ];
+        for key in allowed_env {
             if let Some(value) = env::var_os(key) {
                 cmd.env(key, value);
             }
         }
-        let mut child = Running(cmd.spawn().context("Could not start local action")?);
-        let mut stdout = child.0.stdout.take().context("Missing action output")?;
+        let mut child = Running::new(cmd.spawn().context("Could not start local action")?);
+        let mut stdout = child.child.stdout.take().context("Missing action output")?;
         timeout(Duration::from_secs(3), async {
             const LIMIT: usize = 512;
             let mut data = Vec::new();
@@ -143,7 +236,7 @@ impl Action {
                 data.truncate(LIMIT);
                 tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
             }
-            let status = child.0.wait().await?;
+            let status = child.child.wait().await?;
             ensure!(status.success(), "Local action failed ({status})");
             let raw = String::from_utf8_lossy(&data);
             let mut text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -169,6 +262,7 @@ mod tests {
         sandbox::SCREEN,
     };
     use clap::Parser;
+    #[cfg(unix)]
     use std::fs;
 
     #[test]
@@ -182,6 +276,9 @@ mod tests {
             (Mode::Linux, true, true, true),
             (Mode::Linux, false, true, false),
             (Mode::Linux, true, false, false),
+            (Mode::Windows, true, true, true),
+            (Mode::Windows, false, true, false),
+            (Mode::Windows, true, false, false),
             (Mode::Sandbox, true, true, false),
             (Mode::Android, true, true, false),
         ] {
@@ -211,6 +308,7 @@ mod tests {
         assert_eq!(Actions::default().request("@ff task"), None);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn large_output_is_drained_and_bounded() -> Result<()> {
         let action = Action {
@@ -222,6 +320,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn cancelling_an_action_also_stops_its_helpers() -> Result<()> {
         let dir = tempfile::tempdir()?;

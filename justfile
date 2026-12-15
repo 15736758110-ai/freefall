@@ -22,6 +22,14 @@ test:
 
 check: fmt-check lint test
 
+# Cross-check all targets for Windows (x86_64-pc-windows-gnu) from Linux
+check-windows:
+    nix develop .#windows --command cargo clippy --target x86_64-pc-windows-gnu --locked --all-targets -- -D warnings
+
+# Cross-build release Windows binaries (freefall.exe and freefall-rtc.exe) from Linux
+build-windows:
+    nix develop .#windows --command cargo build --release --target x86_64-pc-windows-gnu --locked --bin freefall --bin freefall-rtc
+
 # Build the client and both media and input workers
 build-native:
     cargo build --release --locked --bins

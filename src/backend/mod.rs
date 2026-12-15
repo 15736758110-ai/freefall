@@ -4,6 +4,7 @@ pub(crate) mod bindings;
 mod capture;
 mod keys;
 mod linux;
+mod windows;
 
 use std::{
     sync::{Arc, RwLock},
@@ -26,10 +27,12 @@ use android::Android;
 pub use capture::Capture;
 use capture::Monitor;
 use linux::Linux;
+use windows::Windows;
 
 enum Input {
     Sandbox,
     Linux(Box<Linux>),
+    Windows(Box<Windows>),
     Android(Android),
     Disabled,
 }
@@ -80,6 +83,32 @@ impl Backend {
                 };
                 (screen, capture, renderer, input)
             }
+            Mode::Windows => {
+                let monitor = Monitor::detect_windows().await?;
+                let renderer = if !opts.no_overlay {
+                    let dims = *monitor.dimensions.read().unwrap();
+                    match Renderer::windows(monitor.screen, monitor.offset, dims).await {
+                        Ok(renderer) => {
+                            println!("[OVERLAY] Windows layered overlay ready");
+                            Some(renderer)
+                        }
+                        Err(e) => {
+                            eprintln!("[OVERLAY] Unavailable: {e:#}");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let capture = Capture::Windows(monitor.clone());
+                let screen = monitor.screen;
+                let input = if opts.live_input {
+                    Input::Windows(Box::new(Windows::new(monitor)))
+                } else {
+                    Input::Disabled
+                };
+                (screen, capture, renderer, input)
+            }
             Mode::Android => {
                 let dimensions = Arc::new(RwLock::new((0, 0)));
                 let screen = android::SCREEN;
@@ -104,10 +133,10 @@ impl Backend {
     }
 
     pub fn modifiers(&self) -> &[String] {
-        if let Input::Linux(linux) = &self.input {
-            &linux.modifiers
-        } else {
-            &[]
+        match &self.input {
+            Input::Linux(linux) => &linux.modifiers,
+            Input::Windows(windows) => &windows.modifiers,
+            _ => &[],
         }
     }
 
@@ -184,6 +213,20 @@ impl Backend {
                     linux.execute(kind, cmd).await?;
                 }
             }
+            Input::Windows(windows) => {
+                if kind == "computer.text"
+                    && let Some(text) = cmd["text"].as_str()
+                    && let Some(name) = self.actions.request(text)
+                {
+                    let renderer = self
+                        .renderer
+                        .as_ref()
+                        .context("Local actions require an overlay")?;
+                    self.actions.run(name, renderer).await?;
+                } else {
+                    windows.execute(kind, cmd).await?;
+                }
+            }
             Input::Android(android) => android.execute(kind, cmd).await?,
         }
         Ok(())
@@ -197,8 +240,10 @@ impl Backend {
 
     pub async fn reset(&mut self) {
         self.discard_pending_gesture();
-        if let Input::Linux(linux) = &mut self.input {
-            linux.reset().await;
+        match &mut self.input {
+            Input::Linux(linux) => linux.reset().await,
+            Input::Windows(windows) => windows.reset().await,
+            _ => {}
         }
         self.step = 1;
         if let Some(renderer) = &self.renderer

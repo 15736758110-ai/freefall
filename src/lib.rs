@@ -17,6 +17,7 @@ mod renderer;
 mod sandbox;
 pub mod session;
 
+#[cfg(unix)]
 async fn interrupt() -> anyhow::Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -25,5 +26,11 @@ async fn interrupt() -> anyhow::Result<()> {
         _ = interrupt.recv() => {}
         _ = terminate.recv() => {}
     }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn interrupt() -> anyhow::Result<()> {
+    tokio::signal::ctrl_c().await?;
     Ok(())
 }

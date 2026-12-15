@@ -1,3 +1,4 @@
+#![cfg(unix)]
 //! Exercise real subprocess dispatch without changing the test runner's environment.
 use std::{env, fs, os::unix::fs::PermissionsExt, process::Command, time::Duration};
 

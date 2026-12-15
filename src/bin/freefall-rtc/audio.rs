@@ -1,8 +1,10 @@
 //! Opus transport. Silence is the default. Capture, playback and recording are opt-in.
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
+#[cfg(not(windows))]
 use std::process::Stdio;
 use std::sync::{
     Arc,
@@ -10,13 +12,17 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail, ensure};
+#[cfg(not(windows))]
+use anyhow::bail;
+use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
 use opus::{Application, Channels, Decoder, Encoder};
 use serde::Deserialize;
 use serde_json::{Value, json};
+#[cfg(not(windows))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(not(windows))]
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -71,6 +77,7 @@ fn peak(pcm: &[i16]) -> u64 {
         .unwrap_or_default()
 }
 
+#[cfg(not(windows))]
 fn pulse(record: bool) -> Result<Child> {
     let mut command = Command::new("pacat");
     command
@@ -95,6 +102,353 @@ fn pulse(record: bool) -> Result<Child> {
             .stdout(Stdio::null());
     }
     command.spawn().context("starting pacat")
+}
+
+#[cfg(windows)]
+mod wasapi {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex as StdMutex, mpsc as std_mpsc};
+    use std::thread;
+
+    use anyhow::{Context, Result, anyhow};
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    use cpal::{FromSample, Sample, SampleFormat, StreamConfig};
+    use tokio::sync::mpsc;
+
+    use super::{FRAME, SPEC};
+
+    struct LinearResampler {
+        step: f64,
+        pos: f64,
+        prev: f32,
+        initialized: bool,
+    }
+
+    impl LinearResampler {
+        fn new(in_rate: u32, out_rate: u32) -> Self {
+            Self {
+                step: f64::from(in_rate) / f64::from(out_rate),
+                pos: 0.0,
+                prev: 0.0,
+                initialized: false,
+            }
+        }
+
+        fn push(&mut self, input: &[i16], out: &mut Vec<i16>) {
+            if input.is_empty() {
+                return;
+            }
+            if (self.step - 1.0).abs() < 1e-6 {
+                out.extend_from_slice(input);
+                return;
+            }
+            let first = f32::from(input[0]);
+            if !self.initialized {
+                self.prev = first;
+                self.initialized = true;
+            }
+            let n = input.len() as f64;
+            while self.pos < n {
+                let idx = self.pos.floor() as isize;
+                let frac = (self.pos - idx as f64) as f32;
+                let s0 = if idx <= 0 {
+                    self.prev
+                } else {
+                    f32::from(input[(idx - 1) as usize])
+                };
+                let s1 = f32::from(input[idx.clamp(0, input.len() as isize - 1) as usize]);
+                let sample = (s0 + (s1 - s0) * frac).round().clamp(-32768.0, 32767.0) as i16;
+                out.push(sample);
+                self.pos += self.step;
+            }
+            self.pos -= n;
+            self.prev = f32::from(*input.last().unwrap());
+        }
+    }
+
+    fn mix_to_mono_i16<T>(data: &[T], channels: usize, out: &mut Vec<i16>)
+    where
+        T: Sample,
+        i16: FromSample<T>,
+    {
+        out.clear();
+        let ch = channels.max(1);
+        for frame in data.chunks(ch) {
+            let sum: i32 = frame.iter().map(|&s| i32::from(i16::from_sample(s))).sum();
+            out.push((sum / frame.len() as i32).clamp(-32768, 32767) as i16);
+        }
+    }
+
+    pub struct Mic {
+        rx: mpsc::Receiver<Vec<i16>>,
+        _stop: std_mpsc::Sender<()>,
+    }
+
+    impl Mic {
+        pub fn open() -> Result<Self> {
+            let (frame_tx, frame_rx) = mpsc::channel::<Vec<i16>>(16);
+            let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<()>>(1);
+            let (stop_tx, stop_rx) = std_mpsc::channel::<()>();
+
+            thread::Builder::new()
+                .name("wasapi-mic".into())
+                .spawn(move || {
+                    let init = || -> Result<cpal::Stream> {
+                        let host = cpal::default_host();
+                        let device = host
+                            .default_input_device()
+                            .context("No default Windows microphone found")?;
+                        let supported = device
+                            .default_input_config()
+                            .context("Reading default Windows microphone config")?;
+                        let channels = usize::from(supported.channels());
+                        let in_rate = supported.sample_rate();
+                        let sample_format = supported.sample_format();
+                        let config: StreamConfig = supported.into();
+
+                        struct MicState {
+                            resampler: LinearResampler,
+                            resampled: Vec<i16>,
+                            pending: Vec<i16>,
+                        }
+                        let state = Arc::new(StdMutex::new(MicState {
+                            resampler: LinearResampler::new(in_rate, SPEC.sample_rate),
+                            resampled: Vec::new(),
+                            pending: Vec::new(),
+                        }));
+                        let tx = frame_tx.clone();
+                        let err_fn = |err| {
+                            crate::log(format!("[AUDIO] WASAPI mic error: {err}"));
+                        };
+
+                        let push_mono = move |mono: &[i16], state: &StdMutex<MicState>| {
+                            let Ok(mut guard) = state.lock() else {
+                                return;
+                            };
+                            let MicState {
+                                resampler,
+                                resampled,
+                                pending,
+                            } = &mut *guard;
+                            resampled.clear();
+                            resampler.push(mono, resampled);
+                            pending.extend_from_slice(resampled);
+                            while pending.len() >= FRAME {
+                                let frame: Vec<i16> = pending.drain(..FRAME).collect();
+                                let _ = tx.try_send(frame);
+                            }
+                        };
+
+                        let stream = match sample_format {
+                            SampleFormat::F32 => {
+                                let state = state.clone();
+                                device.build_input_stream(
+                                    config,
+                                    move |data: &[f32], _| {
+                                        let mut mono =
+                                            Vec::with_capacity(data.len() / channels.max(1));
+                                        mix_to_mono_i16(data, channels, &mut mono);
+                                        push_mono(&mono, &state);
+                                    },
+                                    err_fn,
+                                    None,
+                                )
+                            }
+                            SampleFormat::I16 => {
+                                let state = state.clone();
+                                device.build_input_stream(
+                                    config,
+                                    move |data: &[i16], _| {
+                                        let mut mono =
+                                            Vec::with_capacity(data.len() / channels.max(1));
+                                        mix_to_mono_i16(data, channels, &mut mono);
+                                        push_mono(&mono, &state);
+                                    },
+                                    err_fn,
+                                    None,
+                                )
+                            }
+                            SampleFormat::U16 => {
+                                let state = state.clone();
+                                device.build_input_stream(
+                                    config,
+                                    move |data: &[u16], _| {
+                                        let mut mono =
+                                            Vec::with_capacity(data.len() / channels.max(1));
+                                        mix_to_mono_i16(data, channels, &mut mono);
+                                        push_mono(&mono, &state);
+                                    },
+                                    err_fn,
+                                    None,
+                                )
+                            }
+                            other => {
+                                return Err(anyhow!(
+                                    "Unsupported WASAPI input sample format: {other:?}"
+                                ));
+                            }
+                        }
+                        .context("Opening Windows microphone stream")?;
+                        stream
+                            .play()
+                            .context("Starting Windows microphone stream")?;
+                        Ok(stream)
+                    };
+
+                    match init() {
+                        Ok(_stream) => {
+                            let _ = ready_tx.send(Ok(()));
+                            let _ = stop_rx.recv();
+                        }
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                        }
+                    }
+                })
+                .context("Spawning WASAPI microphone thread")?;
+
+            ready_rx
+                .recv()
+                .context("WASAPI microphone thread exited unexpectedly")??;
+            Ok(Self {
+                rx: frame_rx,
+                _stop: stop_tx,
+            })
+        }
+
+        pub async fn read_frame(&mut self, pcm: &mut [i16; FRAME]) -> Result<()> {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(4), self.rx.recv())
+                .await
+                .context("WASAPI microphone timed out")?
+                .context("WASAPI microphone stream closed")?;
+            pcm.copy_from_slice(&frame[..FRAME]);
+            Ok(())
+        }
+    }
+
+    pub struct Speaker {
+        queue: Arc<StdMutex<VecDeque<i16>>>,
+        resampler: LinearResampler,
+        channels: usize,
+        _stop: std_mpsc::Sender<()>,
+    }
+
+    impl Speaker {
+        pub fn open() -> Result<Self> {
+            let queue = Arc::new(StdMutex::new(VecDeque::<i16>::new()));
+            let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(u32, usize)>>(1);
+            let (stop_tx, stop_rx) = std_mpsc::channel::<()>();
+            let queue_cb = queue.clone();
+
+            thread::Builder::new()
+                .name("wasapi-speaker".into())
+                .spawn(move || {
+                    let init = || -> Result<(cpal::Stream, u32, usize)> {
+                        let host = cpal::default_host();
+                        let device = host
+                            .default_output_device()
+                            .context("No default Windows audio output device found")?;
+                        let supported = device
+                            .default_output_config()
+                            .context("Reading default Windows speaker config")?;
+                        let channels = usize::from(supported.channels());
+                        let out_rate = supported.sample_rate();
+                        let sample_format = supported.sample_format();
+                        let config: StreamConfig = supported.into();
+                        let err_fn = |err| {
+                            crate::log(format!("[AUDIO] WASAPI speaker error: {err}"));
+                        };
+
+                        fn fill_output<T>(out: &mut [T], queue: &StdMutex<VecDeque<i16>>)
+                        where
+                            T: Sample + FromSample<i16>,
+                        {
+                            let mut guard = queue.lock().ok();
+                            for slot in out.iter_mut() {
+                                let sample =
+                                    guard.as_mut().and_then(|q| q.pop_front()).unwrap_or(0);
+                                *slot = T::from_sample(sample);
+                            }
+                        }
+
+                        let stream = match sample_format {
+                            SampleFormat::F32 => {
+                                let q = queue_cb.clone();
+                                device.build_output_stream(
+                                    config,
+                                    move |data: &mut [f32], _| fill_output(data, &q),
+                                    err_fn,
+                                    None,
+                                )
+                            }
+                            SampleFormat::I16 => {
+                                let q = queue_cb.clone();
+                                device.build_output_stream(
+                                    config,
+                                    move |data: &mut [i16], _| fill_output(data, &q),
+                                    err_fn,
+                                    None,
+                                )
+                            }
+                            SampleFormat::U16 => {
+                                let q = queue_cb.clone();
+                                device.build_output_stream(
+                                    config,
+                                    move |data: &mut [u16], _| fill_output(data, &q),
+                                    err_fn,
+                                    None,
+                                )
+                            }
+                            other => {
+                                return Err(anyhow!(
+                                    "Unsupported WASAPI output sample format: {other:?}"
+                                ));
+                            }
+                        }
+                        .context("Opening Windows speaker stream")?;
+                        stream.play().context("Starting Windows speaker stream")?;
+                        Ok((stream, out_rate, channels))
+                    };
+
+                    match init() {
+                        Ok((_stream, out_rate, channels)) => {
+                            let _ = ready_tx.send(Ok((out_rate, channels)));
+                            let _ = stop_rx.recv();
+                        }
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                        }
+                    }
+                })
+                .context("Spawning WASAPI speaker thread")?;
+
+            let (out_rate, channels) = ready_rx
+                .recv()
+                .context("WASAPI speaker thread exited unexpectedly")??;
+            Ok(Self {
+                queue,
+                resampler: LinearResampler::new(SPEC.sample_rate, out_rate),
+                channels: channels.max(1),
+                _stop: stop_tx,
+            })
+        }
+
+        pub fn write(&mut self, pcm: &[i16]) {
+            let mut resampled = Vec::with_capacity(pcm.len() + 16);
+            self.resampler.push(pcm, &mut resampled);
+            if let Ok(mut queue) = self.queue.lock() {
+                let max_samples = 48_000 * self.channels / 2;
+                for sample in resampled {
+                    for _ in 0..self.channels {
+                        if queue.len() >= max_samples {
+                            queue.pop_front();
+                        }
+                        queue.push_back(sample);
+                    }
+                }
+            }
+        }
+    }
 }
 
 enum Source {
@@ -126,8 +480,15 @@ impl Source {
         track: Arc<TrackLocalStaticSample>,
         stats: Arc<Stats>,
     ) -> Result<()> {
+        #[cfg(not(windows))]
         let mut mic = if matches!(self, Self::Mic) {
             Some(pulse(true)?)
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let mut mic = if matches!(self, Self::Mic) {
+            Some(wasapi::Mic::open()?)
         } else {
             None
         };
@@ -139,14 +500,25 @@ impl Source {
             clock.tick().await;
             match &mut self {
                 Self::Mic => {
-                    let mut raw = [0u8; FRAME * 2];
-                    let stdout = mic
-                        .as_mut()
-                        .and_then(|p| p.stdout.as_mut())
-                        .context("mic pipe closed")?;
-                    time::timeout(Duration::from_secs(4), stdout.read_exact(&mut raw)).await??;
-                    for (sample, pair) in pcm.iter_mut().zip(raw.as_chunks::<2>().0) {
-                        *sample = i16::from_le_bytes(*pair);
+                    #[cfg(not(windows))]
+                    {
+                        let mut raw = [0u8; FRAME * 2];
+                        let stdout = mic
+                            .as_mut()
+                            .and_then(|p| p.stdout.as_mut())
+                            .context("mic pipe closed")?;
+                        time::timeout(Duration::from_secs(4), stdout.read_exact(&mut raw))
+                            .await??;
+                        for (sample, pair) in pcm.iter_mut().zip(raw.as_chunks::<2>().0) {
+                            *sample = i16::from_le_bytes(*pair);
+                        }
+                    }
+                    #[cfg(windows)]
+                    {
+                        mic.as_mut()
+                            .context("WASAPI mic unavailable")?
+                            .read_frame(&mut pcm)
+                            .await?;
                     }
                 }
                 Self::Wav(file) => {
@@ -182,19 +554,21 @@ impl Source {
 
 struct Sink {
     play: bool,
+    #[cfg(not(windows))]
     speaker: Option<Child>,
+    #[cfg(windows)]
+    speaker: Option<wasapi::Speaker>,
     file: Option<WavWriter<BufWriter<File>>>,
 }
 
 impl Sink {
     fn open(options: &Options) -> Result<Self> {
         let file = if let Some(path) = &options.output {
-            let output = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)
-                .context("create a new audio output file")?;
+            let mut open = OpenOptions::new();
+            open.write(true).create_new(true);
+            #[cfg(unix)]
+            open.mode(0o600);
+            let output = open.open(path).context("create a new audio output file")?;
             Some(WavWriter::new(BufWriter::new(output), SPEC)?)
         } else {
             None
@@ -213,16 +587,28 @@ impl Sink {
             }
         }
         if self.play {
-            if self.speaker.is_none() {
-                self.speaker = Some(pulse(false)?);
+            #[cfg(not(windows))]
+            {
+                if self.speaker.is_none() {
+                    self.speaker = Some(pulse(false)?);
+                }
+                let output = self
+                    .speaker
+                    .as_mut()
+                    .and_then(|c| c.stdin.as_mut())
+                    .context("speaker pipe closed")?;
+                let bytes: Vec<_> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
+                time::timeout(Duration::from_secs(1), output.write_all(&bytes)).await??;
             }
-            let output = self
-                .speaker
-                .as_mut()
-                .and_then(|c| c.stdin.as_mut())
-                .context("speaker pipe closed")?;
-            let bytes: Vec<_> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
-            time::timeout(Duration::from_secs(1), output.write_all(&bytes)).await??;
+            #[cfg(windows)]
+            {
+                if self.speaker.is_none() {
+                    self.speaker = Some(wasapi::Speaker::open()?);
+                }
+                if let Some(speaker) = &mut self.speaker {
+                    speaker.write(pcm);
+                }
+            }
         }
         Ok(())
     }
@@ -231,6 +617,7 @@ impl Sink {
         if let Some(file) = self.file.take() {
             file.finalize()?;
         }
+        #[cfg(not(windows))]
         if let Some(mut speaker) = self.speaker.take() {
             drop(speaker.stdin.take());
             if let Ok(result) = time::timeout(Duration::from_millis(750), speaker.wait()).await
@@ -238,6 +625,10 @@ impl Sink {
             {
                 bail!("audio playback failed");
             }
+        }
+        #[cfg(windows)]
+        {
+            self.speaker.take();
         }
         Ok(())
     }

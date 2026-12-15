@@ -1,6 +1,5 @@
 //! Optional local speech for labels only. App text is never read aloud.
 use std::{
-    io::Cursor,
     process::Stdio,
     time::{Duration, Instant},
 };
@@ -29,9 +28,10 @@ async fn pipe(program: &str, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+#[cfg(not(windows))]
 async fn speak(text: &str) -> Result<()> {
     let wav = pipe("espeak-ng", &["--stdin", "--stdout"], text.as_bytes()).await?;
-    let reader = hound::WavReader::new(Cursor::new(&wav))?;
+    let reader = hound::WavReader::new(std::io::Cursor::new(&wav))?;
     let spec = reader.spec();
     ensure!(
         spec.channels == 1 && spec.bits_per_sample == 16,
@@ -50,6 +50,29 @@ async fn speak(text: &str) -> Result<()> {
             "--client-name=freefall-readback",
         ],
         &wav[offset..],
+    )
+    .await?;
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn speak(text: &str) -> Result<()> {
+    // Use Windows' built-in SAPI speech synthesizer via PowerShell, passing
+    // the label text over stdin so shell escaping is never needed.
+    let shell = crate::options::executable("powershell")
+        .or_else(|| crate::options::executable("pwsh"))
+        .ok_or_else(|| anyhow::anyhow!("PowerShell required for local speech on Windows"))?;
+    let script = concat!(
+        "Add-Type -AssemblyName System.Speech; ",
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; ",
+        "$t = [Console]::In.ReadToEnd(); ",
+        "if ($t) { $s.Speak($t) }"
+    );
+    let shell_str = shell.to_string_lossy();
+    pipe(
+        &shell_str,
+        &["-NoProfile", "-NonInteractive", "-Command", script],
+        text.as_bytes(),
     )
     .await?;
     Ok(())

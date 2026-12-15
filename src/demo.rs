@@ -1,6 +1,8 @@
 //! Zero-account click-through Wayland ink overlay showcase (`--demo`).
 //! Never reads `auth.json`, never contacts OpenAI, and never injects input.
-use std::{env, time::Duration};
+#[cfg(not(windows))]
+use std::env;
+use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -215,18 +217,33 @@ pub fn script(screen: Screen) -> Vec<DemoStep> {
     ]
 }
 
-/// Open a safe, input-free Wayland click-through overlay when available,
+/// Open a safe, input-free desktop click-through overlay when available,
 /// falling back to the offline sandbox renderer otherwise.
 pub async fn open_preview_renderer(opts: &Options) -> Result<(Renderer, Screen, bool)> {
-    if !opts.no_overlay && opts.mode != Mode::Android && env::var_os("WAYLAND_DISPLAY").is_some() {
-        let mut linux_opts = opts.clone();
-        linux_opts.mode = Mode::Linux;
-        linux_opts.live_input = false;
-        linux_opts.no_overlay = false;
-        if let Ok(backend) = Backend::open(&linux_opts).await
-            && let Some(renderer) = backend.renderer
+    if !opts.no_overlay && opts.mode != Mode::Android {
+        #[cfg(windows)]
         {
-            return Ok((renderer, backend.screen, true));
+            let mut win_opts = opts.clone();
+            win_opts.mode = Mode::Windows;
+            win_opts.live_input = false;
+            win_opts.no_overlay = false;
+            if let Ok(backend) = Backend::open(&win_opts).await
+                && let Some(renderer) = backend.renderer
+            {
+                return Ok((renderer, backend.screen, true));
+            }
+        }
+        #[cfg(not(windows))]
+        if env::var_os("WAYLAND_DISPLAY").is_some() {
+            let mut linux_opts = opts.clone();
+            linux_opts.mode = Mode::Linux;
+            linux_opts.live_input = false;
+            linux_opts.no_overlay = false;
+            if let Ok(backend) = Backend::open(&linux_opts).await
+                && let Some(renderer) = backend.renderer
+            {
+                return Ok((renderer, backend.screen, true));
+            }
         }
     }
     let renderer = Renderer::sandbox(false)?;
@@ -234,10 +251,10 @@ pub async fn open_preview_renderer(opts: &Options) -> Result<(Renderer, Screen, 
 }
 
 pub async fn run(opts: &Options) -> Result<()> {
-    let (renderer, screen, wayland) = open_preview_renderer(opts).await?;
-    let target = if wayland {
+    let (renderer, screen, desktop_overlay) = open_preview_renderer(opts).await?;
+    let target = if desktop_overlay {
         format!(
-            "Wayland click-through overlay ({}x{})",
+            "Desktop click-through overlay ({}x{})",
             screen.width, screen.height
         )
     } else {
@@ -256,7 +273,7 @@ pub async fn run(opts: &Options) -> Result<()> {
             for cmd in &step.commands {
                 renderer.apply(cmd).await?;
             }
-            if !wayland {
+            if !desktop_overlay {
                 let frame = renderer.frame().await?;
                 println!("[DEMO] Rendered sandbox frame ({} bytes JPEG)", frame.len());
             }
@@ -281,18 +298,18 @@ pub async fn run(opts: &Options) -> Result<()> {
 mod tests {
     use super::*;
     use crate::{ink::Ink, sandbox::Sandbox};
-    use cairo::{Context, Format, ImageSurface};
+    use tiny_skia::Pixmap;
 
     fn ink_pixels(ink: &Ink, width: i32, height: i32) -> Result<Vec<u32>> {
-        let surface = ImageSurface::create(Format::ARgb32, width, height)?;
-        ink.paint(&Context::new(&surface)?, width, height)?;
-        Ok(surface
-            .take_data()?
+        let mut pixmap = Pixmap::new(width as u32, height as u32)
+            .ok_or_else(|| anyhow::anyhow!("Failed to allocate test pixmap"))?;
+        ink.paint(&mut pixmap, width, height)?;
+        Ok(pixmap
+            .data()
             .as_chunks::<4>()
             .0
             .iter()
-            .copied()
-            .map(u32::from_ne_bytes)
+            .map(|&[r, g, b, a]| u32::from_be_bytes([a, r, g, b]))
             .collect())
     }
 

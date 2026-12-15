@@ -2,23 +2,66 @@
 use std::{
     collections::HashMap,
     f64::consts::{FRAC_PI_2, PI},
+    sync::{Mutex, OnceLock},
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
-use cairo::{Context, Format, ImageSurface, LineCap, LineJoin, Operator};
-use pangocairo::{
-    functions::{create_layout, show_layout},
-    pango::{FontDescription, Layout, SCALE, WrapMode},
+use cosmic_text::{
+    Attrs, Buffer, Color as TextColor, Family, FontSystem, Metrics, Shaping, SwashCache, Weight,
+    Wrap,
 };
 use serde_json::Value;
+use tiny_skia::{
+    BlendMode, Color as SkiaColor, FillRule, FilterQuality, LineCap, LineJoin, Paint, Path,
+    PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, Transform,
+};
 
 type Point = (f64, f64);
 
+struct TextEngine {
+    font_system: FontSystem,
+    swash_cache: SwashCache,
+}
+
+fn text_engine() -> &'static Mutex<TextEngine> {
+    static ENGINE: OnceLock<Mutex<TextEngine>> = OnceLock::new();
+    ENGINE.get_or_init(|| {
+        let mut font_system = FontSystem::new();
+        let has_sans = font_system
+            .db()
+            .query(&cosmic_text::fontdb::Query {
+                families: &[Family::SansSerif],
+                ..Default::default()
+            })
+            .is_some();
+        if let Some(ubuntu) = eframe::egui::FontDefinitions::default()
+            .font_data
+            .get("Ubuntu-Light")
+        {
+            font_system
+                .db_mut()
+                .load_font_data(ubuntu.font.as_ref().as_ref().to_vec());
+            if !has_sans {
+                font_system.db_mut().set_sans_serif_family("Ubuntu");
+            }
+        }
+        Mutex::new(TextEngine {
+            font_system,
+            swash_cache: SwashCache::new(),
+        })
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Color(f64, f64, f64, f64);
+pub(crate) struct Color(
+    pub(crate) f64,
+    pub(crate) f64,
+    pub(crate) f64,
+    pub(crate) f64,
+);
 
 impl Color {
-    fn parse(name: &str) -> Self {
+    pub(crate) fn parse(name: &str) -> Self {
         let key = name.trim().to_ascii_lowercase();
         match key.as_str() {
             "red" => Self(1.0, 0.25, 0.25, 0.92),
@@ -51,8 +94,119 @@ impl Color {
         }
     }
 
-    fn set(self, cr: &Context) {
-        cr.set_source_rgba(self.0, self.1, self.2, self.3);
+    pub(crate) fn to_skia(self) -> SkiaColor {
+        SkiaColor::from_rgba(self.0 as f32, self.1 as f32, self.2 as f32, self.3 as f32)
+            .unwrap_or(SkiaColor::TRANSPARENT)
+    }
+
+    fn to_text_color(self) -> TextColor {
+        let byte = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        TextColor::rgba(byte(self.0), byte(self.1), byte(self.2), byte(self.3))
+    }
+
+    pub(crate) fn paint(self) -> Paint<'static> {
+        let mut paint = Paint::default();
+        paint.set_color(self.to_skia());
+        paint.anti_alias = true;
+        paint
+    }
+}
+
+pub(crate) fn pixmap_to_bgra(pixmap: &Pixmap) -> Vec<u8> {
+    let src = pixmap.data();
+    let mut dst = Vec::with_capacity(src.len());
+    for &[r, g, b, a] in src.as_chunks::<4>().0 {
+        dst.extend_from_slice(&[b, g, r, a]);
+    }
+    dst
+}
+
+fn blend_pixel(pixmap: &mut Pixmap, x: i32, y: i32, r: u8, g: u8, b: u8, a: u8) {
+    if a == 0 || x < 0 || y < 0 {
+        return;
+    }
+    let (ux, uy) = (x as u32, y as u32);
+    if ux >= pixmap.width() || uy >= pixmap.height() {
+        return;
+    }
+    let idx = ((uy * pixmap.width() + ux) * 4) as usize;
+    let dst = &mut pixmap.data_mut()[idx..idx + 4];
+    let sa = u32::from(a);
+    let inv = 255 - sa;
+    let sr = (u32::from(r) * sa + 127) / 255;
+    let sg = (u32::from(g) * sa + 127) / 255;
+    let sb = (u32::from(b) * sa + 127) / 255;
+    dst[0] = (sr + (u32::from(dst[0]) * inv + 127) / 255).min(255) as u8;
+    dst[1] = (sg + (u32::from(dst[1]) * inv + 127) / 255).min(255) as u8;
+    dst[2] = (sb + (u32::from(dst[2]) * inv + 127) / 255).min(255) as u8;
+    dst[3] = (sa + (u32::from(dst[3]) * inv + 127) / 255).min(255) as u8;
+}
+
+pub(crate) struct TextBlock {
+    buffer: Buffer,
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) line_count: usize,
+}
+
+impl TextBlock {
+    pub(crate) fn new(text: &str, size: f64, max_width: i32) -> Result<Self> {
+        ensure!(
+            !text.contains('\0') && text.len() <= 64 * 1024,
+            "Invalid display text"
+        );
+        let font_size = (size as f32).max(1.0);
+        let line_height = (font_size * 1.25).ceil().max(font_size + 1.0);
+        let mut engine = text_engine().lock().unwrap();
+        let mut buffer = Buffer::new(
+            &mut engine.font_system,
+            Metrics::new(font_size, line_height),
+        );
+        let mut borrowed = buffer.borrow_with(&mut engine.font_system);
+        borrowed.set_wrap(Wrap::WordOrGlyph);
+        borrowed.set_size(Some(max_width.max(1) as f32), None);
+        let attrs = Attrs::new().family(Family::SansSerif).weight(Weight::BOLD);
+        borrowed.set_text(text, &attrs, Shaping::Advanced, None);
+        borrowed.shape_until_scroll(false);
+
+        let mut max_w = 0.0f32;
+        let mut total_h = 0.0f32;
+        let mut line_count = 0usize;
+        for run in buffer.layout_runs() {
+            max_w = max_w.max(run.line_w);
+            total_h = total_h.max(run.line_top + run.line_height);
+            line_count += 1;
+        }
+        Ok(Self {
+            buffer,
+            width: max_w.ceil().max(1.0) as i32,
+            height: total_h.ceil().max(1.0) as i32,
+            line_count: line_count.max(1),
+        })
+    }
+
+    pub(crate) fn draw(&mut self, pixmap: &mut Pixmap, ox: i32, oy: i32, color: Color) {
+        let mut engine = text_engine().lock().unwrap();
+        let TextEngine {
+            font_system,
+            swash_cache,
+        } = &mut *engine;
+        self.buffer.draw(
+            font_system,
+            swash_cache,
+            color.to_text_color(),
+            |x, y, w, h, c| {
+                let (r, g, b, a) = c.as_rgba_tuple();
+                if a == 0 {
+                    return;
+                }
+                for dy in 0..h as i32 {
+                    for dx in 0..w as i32 {
+                        blend_pixel(pixmap, ox + x + dx, oy + y + dy, r, g, b, a);
+                    }
+                }
+            },
+        );
     }
 }
 
@@ -113,39 +267,79 @@ fn points(values: &Value, mut last: Option<Point>) -> Result<Vec<Point>> {
         .collect()
 }
 
-pub(crate) fn layout(cr: &Context, text: &str, size: f64, width: i32) -> Result<Layout> {
-    ensure!(
-        !text.contains('\0') && text.len() <= 64 * 1024,
-        "Invalid display text"
-    );
-    let layout = create_layout(cr);
-    let mut font = FontDescription::from_string("Sans Bold");
-    font.set_absolute_size(size * f64::from(SCALE));
-    layout.set_font_description(Some(&font));
-    layout.set_wrap(WrapMode::WordChar);
-    layout.set_width(width.max(1) * SCALE);
-    layout.set_text(text);
-    Ok(layout)
+fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    let r = r.max(0.0).min(w / 2.0).min(h / 2.0);
+    let k = 0.552_284_8 * r;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    pb.finish()
 }
 
-fn rounded_rect(cr: &Context, w: f64, h: f64, r: f64) {
-    cr.new_sub_path();
-    cr.arc(w - r, r, r, -FRAC_PI_2, 0.0);
-    cr.arc(w - r, h - r, r, 0.0, FRAC_PI_2);
-    cr.arc(r, h - r, r, FRAC_PI_2, PI);
-    cr.arc(r, r, r, PI, 1.5 * PI);
-    cr.close_path();
-}
-
-fn stroke(cr: &Context, path: &[Point]) -> Result<()> {
-    cr.set_line_join(LineJoin::Round);
-    cr.set_line_cap(LineCap::Round);
-    cr.move_to(path[0].0, path[0].1);
-    for &(x, y) in &path[usize::from(path.len() > 1)..] {
-        cr.line_to(x, y);
+fn arc_path(cx: f64, cy: f64, r: f64, start: f64, end: f64) -> Option<Path> {
+    let sweep = end - start;
+    if sweep.abs() >= 2.0 * PI - 1e-4 {
+        return PathBuilder::from_circle(cx as f32, cy as f32, r as f32);
     }
-    cr.stroke()?;
-    Ok(())
+    let segments = ((sweep.abs() / FRAC_PI_2).ceil() as usize).max(1);
+    let step = sweep / segments as f64;
+    let alpha = (4.0 / 3.0) * (step / 4.0).tan();
+    let mut pb = PathBuilder::new();
+    let mut a = start;
+    pb.move_to((cx + r * a.cos()) as f32, (cy + r * a.sin()) as f32);
+    for _ in 0..segments {
+        let next = a + step;
+        let (sa, ca) = a.sin_cos();
+        let (sn, cn) = next.sin_cos();
+        let x1 = cx + r * (ca - alpha * sa);
+        let y1 = cy + r * (sa + alpha * ca);
+        let x2 = cx + r * (cn + alpha * sn);
+        let y2 = cy + r * (sn - alpha * cn);
+        let x3 = cx + r * cn;
+        let y3 = cy + r * sn;
+        pb.cubic_to(
+            x1 as f32, y1 as f32, x2 as f32, y2 as f32, x3 as f32, y3 as f32,
+        );
+        a = next;
+    }
+    pb.finish()
+}
+
+fn stroke_path(
+    pixmap: &mut Pixmap,
+    path: &[Point],
+    width: f32,
+    paint: &Paint<'_>,
+    transform: Transform,
+) {
+    let mut pb = PathBuilder::new();
+    let (x0, y0) = path[0];
+    pb.move_to(x0 as f32, y0 as f32);
+    if path.len() == 1 {
+        // Zero-length segment with round cap draws a dot, matching Cairo's line_to(x0, y0).
+        pb.line_to(x0 as f32 + 0.01, y0 as f32);
+    } else {
+        for &(x, y) in &path[1..] {
+            pb.line_to(x as f32, y as f32);
+        }
+    }
+    if let Some(built) = pb.finish() {
+        let stroke = Stroke {
+            width,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        };
+        pixmap.stroke_path(&built, paint, &stroke, transform, None);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -158,7 +352,7 @@ pub enum Tone {
 pub struct Ink {
     width: i32,
     height: i32,
-    surface: Option<ImageSurface>,
+    surface: Option<Pixmap>,
     positions: HashMap<String, Point>,
     shapes: Vec<Value>,
     status: Option<(String, Tone)>,
@@ -233,8 +427,9 @@ impl Ink {
             "text1" if cmd["points"].is_array() => self.draw_ink(cmd, short)?,
             _ => {
                 // Validate before storing a shape that must be replayable on every redraw.
-                let scratch = ImageSurface::create(Format::ARgb32, 1, 1)?;
-                self.draw_shape(&Context::new(&scratch)?, cmd)?;
+                let mut scratch =
+                    Pixmap::new(1, 1).context("Failed to allocate scratch surface")?;
+                self.draw_shape(&mut scratch, Transform::identity(), cmd)?;
                 if !cmd["drawing_id"].is_null() {
                     self.shapes.retain(|s| s["drawing_id"] != cmd["drawing_id"]);
                 }
@@ -265,117 +460,83 @@ impl Ink {
         let path = points(&cmd["points"], self.positions.get(tool).copied())?;
         let color = Color::parse(cmd["color"].as_str().unwrap_or("primary"));
         if self.surface.is_none() {
-            self.surface = Some(ImageSurface::create(
-                Format::ARgb32,
+            self.surface = Some(
+                Pixmap::new(self.width as u32, self.height as u32)
+                    .context("Failed to allocate ink surface")?,
+            );
+        }
+        let surface = self.surface.as_mut().unwrap();
+        if tool == "text1" {
+            let text = cmd["text"].as_str().context("Missing ink text")?;
+            draw_label(
+                surface,
+                Transform::identity(),
                 self.width,
                 self.height,
-            )?);
-        }
-        let cr = Context::new(self.surface.as_ref().unwrap())?;
-        if tool == "text1" {
-            self.label(
-                &cr,
                 path[0],
-                cmd["text"].as_str().context("Missing ink text")?,
+                text,
                 size,
                 color,
             )?;
         } else {
+            let mut paint = color.paint();
             if tool == "eraser" {
-                cr.set_operator(Operator::Clear);
+                paint.blend_mode = BlendMode::Clear;
             }
-            color.set(&cr);
-            cr.set_line_width(size);
-            stroke(&cr, &path)?;
+            stroke_path(surface, &path, size as f32, &paint, Transform::identity());
         }
         self.positions
             .insert(tool.to_owned(), *path.last().unwrap());
         Ok(())
     }
 
-    fn label(
-        &self,
-        cr: &Context,
-        (px, py): Point,
-        text: &str,
-        size: f64,
-        color: Color,
-    ) -> Result<()> {
-        ensure!(!text.trim().is_empty(), "Empty ink text");
-        let (w, h) = (f64::from(self.width), f64::from(self.height));
-        let size = size.min(h / 2.0).min(w / 2.0);
-        let pad = (size * 0.23).round().max(3.0);
-        let layout = layout(cr, text, size, self.width - 2 * pad as i32)?;
-        let (width, height) = layout.pixel_size();
-        let (width, height) = (f64::from(width) + 2.0 * pad, f64::from(height.max(1)));
-        // Keep a single label below an adjacent box. Move multiline answers up to fit.
-        let room = if layout.line_count() == 1 {
-            h.min((h - py).max(20.0))
-        } else {
-            h
-        };
-        let scale = 1.0f64.min(room / height).min(w / width);
-        let x = (px.round() - pad * scale).min(w - width * scale).max(0.0);
-        let y = py.round().min(h - height * scale).max(0.0);
-        cr.save()?;
-        cr.translate(x, y);
-        cr.scale(scale, scale);
-        rounded_rect(cr, width, height, pad.min(height / 2.0));
-        let luma =
-            0.2126 * color.0.powf(2.2) + 0.7152 * color.1.powf(2.2) + 0.0722 * color.2.powf(2.2);
-        if luma < 0.18 {
-            cr.set_source_rgba(0.97, 0.98, 1.0, 0.95);
-        } else {
-            cr.set_source_rgba(0.035, 0.055, 0.085, 0.97);
-        }
-        cr.fill()?;
-        color.set(cr);
-        cr.move_to(pad, 0.0);
-        show_layout(cr, &layout);
-        cr.restore()?;
-        Ok(())
-    }
-
-    pub fn paint(&self, cr: &Context, width: i32, height: i32) -> Result<()> {
-        cr.save()?;
-        cr.scale(
-            f64::from(width) / f64::from(self.width),
-            f64::from(height) / f64::from(self.height),
-        );
+    pub fn paint(&self, pixmap: &mut Pixmap, width: i32, height: i32) -> Result<()> {
+        let sx = f32::from(width as u16) / self.width as f32;
+        let sy = f32::from(height as u16) / self.height as f32;
+        let scale = Transform::from_scale(sx, sy);
         for cmd in &self.shapes {
-            self.draw_shape(cr, cmd)?;
+            self.draw_shape(pixmap, scale, cmd)?;
         }
         if let Some(ink) = &self.surface {
-            cr.set_source_surface(ink, 0.0, 0.0)?;
-            cr.paint()?;
-        }
-        cr.restore()?;
-        if let Some((text, tone)) = &self.status {
-            let layout = layout(cr, text, 20.0, width - 64)?;
-            let (w, h) = layout.pixel_size();
-            let (w, h) = (f64::from(w + 44), f64::from(h + 24));
-            cr.save()?;
-            cr.translate((f64::from(width) - w) / 2.0, 22.0);
-            rounded_rect(cr, w, h, (h / 2.0).min(24.0));
-            cr.set_source_rgba(0.08, 0.11, 0.16, 0.90);
-            cr.fill_preserve()?;
-            let border = match tone {
-                Tone::Warning => "orange",
-                Tone::Error => "red",
-                Tone::Info => "cyan",
+            let paint = PixmapPaint {
+                opacity: 1.0,
+                blend_mode: BlendMode::SourceOver,
+                quality: FilterQuality::Bilinear,
             };
-            Color::parse(border).set(cr);
-            cr.set_line_width(2.5);
-            cr.stroke()?;
-            cr.set_source_rgb(0.96, 0.98, 1.0);
-            cr.move_to(22.0, 12.0);
-            show_layout(cr, &layout);
-            cr.restore()?;
+            pixmap.draw_pixmap(0, 0, ink.as_ref(), &paint, scale, None);
+        }
+        if let Some((text, tone)) = &self.status {
+            let mut block = TextBlock::new(text, 20.0, width - 64)?;
+            let w = (block.width + 44) as f32;
+            let h = (block.height + 24) as f32;
+            let x = (width as f32 - w) / 2.0;
+            let y = 22.0f32;
+            if let Some(pill) = rounded_rect_path(x, y, w, h, (h / 2.0).min(24.0)) {
+                let fill = Color(0.08, 0.11, 0.16, 0.90).paint();
+                pixmap.fill_path(&pill, &fill, FillRule::Winding, Transform::identity(), None);
+                let border = match tone {
+                    Tone::Warning => "orange",
+                    Tone::Error => "red",
+                    Tone::Info => "cyan",
+                };
+                let stroke_paint = Color::parse(border).paint();
+                let stroke = Stroke {
+                    width: 2.5,
+                    ..Default::default()
+                };
+                pixmap.stroke_path(&pill, &stroke_paint, &stroke, Transform::identity(), None);
+            }
+            block.draw(
+                pixmap,
+                (x + 22.0).round() as i32,
+                (y + 12.0).round() as i32,
+                Color(0.96, 0.98, 1.0, 1.0),
+            );
         }
         Ok(())
     }
 
-    fn draw_shape(&self, cr: &Context, cmd: &Value) -> Result<()> {
+    fn draw_shape(&self, pixmap: &mut Pixmap, transform: Transform, cmd: &Value) -> Result<()> {
         let short = cmd["type"]
             .as_str()
             .unwrap_or_default()
@@ -406,30 +567,52 @@ impl Ink {
                     .then(|| cmd["width"].as_f64())
                     .flatten()
             })
-            .unwrap_or(4.0);
+            .unwrap_or(4.0)
+            .clamp(2.0, 512.0) as f32;
         let label = ["label", "title", "text", "label_text"]
             .iter()
             .find_map(|k| cmd[*k].as_str());
-        cr.save()?;
-        color.set(cr);
-        cr.set_line_width(line.clamp(2.0, 512.0));
+        let stroke_paint = color.paint();
+        let stroke = Stroke {
+            width: line,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        };
         match short {
             "box" | "rect" | "fill" | "platter" => {
                 let (x, y, w, h) = rectangle(cmd)?;
-                cr.rectangle(x, y, w, h);
-                if matches!(short, "fill" | "platter") {
-                    cr.set_source_rgba(
-                        color.0,
-                        color.1,
-                        color.2,
-                        if short == "fill" { 0.25 } else { 0.72 },
-                    );
-                    cr.fill_preserve()?;
-                    color.set(cr);
+                let (rx, ry, rw, rh) = (
+                    x.min(x + w) as f32,
+                    y.min(y + h) as f32,
+                    w.abs() as f32,
+                    h.abs() as f32,
+                );
+                if let Some(rect) = Rect::from_xywh(rx, ry, rw, rh) {
+                    let path = PathBuilder::from_rect(rect);
+                    if matches!(short, "fill" | "platter") {
+                        let fill_paint = Color(
+                            color.0,
+                            color.1,
+                            color.2,
+                            if short == "fill" { 0.25 } else { 0.72 },
+                        )
+                        .paint();
+                        pixmap.fill_path(&path, &fill_paint, FillRule::Winding, transform, None);
+                    }
+                    pixmap.stroke_path(&path, &stroke_paint, &stroke, transform, None);
                 }
-                cr.stroke()?;
                 if let Some(text) = label {
-                    self.label(cr, (x, y - 38.0), text, 20.0, color)?;
+                    draw_label(
+                        pixmap,
+                        transform,
+                        self.width,
+                        self.height,
+                        (x, y - 38.0),
+                        text,
+                        20.0,
+                        color,
+                    )?;
                 }
             }
             "circle" | "arc" => {
@@ -448,8 +631,9 @@ impl Ink {
                     start.abs() <= 4.0 * PI && end.abs() <= 4.0 * PI,
                     "Invalid arc angles"
                 );
-                cr.arc(x, y, r, start, end);
-                cr.stroke()?;
+                if let Some(path) = arc_path(x, y, r, start, end) {
+                    pixmap.stroke_path(&path, &stroke_paint, &stroke, transform, None);
+                }
             }
             "line" => {
                 let endpoint = |name: &str, x: &str, y: &str| -> Result<Point> {
@@ -459,19 +643,25 @@ impl Ink {
                         Ok((coordinate(&cmd[x], None)?, coordinate(&cmd[y], None)?))
                     }
                 };
-                stroke(
-                    cr,
+                stroke_path(
+                    pixmap,
                     &[endpoint("from", "x1", "y1")?, endpoint("to", "x2", "y2")?],
-                )?;
+                    line,
+                    &stroke_paint,
+                    transform,
+                );
             }
             "polyline" | "angle" => {
                 let path = points(cmd.get("points").unwrap_or(&cmd["ink"]["points"]), None)?;
-                stroke(cr, &path)?;
+                stroke_path(pixmap, &path, line, &stroke_paint, transform);
             }
             "label" | "text" | "text1" => {
                 let anchor = cmd.get("at").or_else(|| cmd.get("origin")).unwrap_or(cmd);
-                self.label(
-                    cr,
+                draw_label(
+                    pixmap,
+                    transform,
+                    self.width,
+                    self.height,
                     point(anchor, None)?,
                     label.context("Missing label")?,
                     cmd["size"].as_f64().unwrap_or(22.0).max(1.0),
@@ -480,9 +670,73 @@ impl Ink {
             }
             _ => bail!("Unsupported shape: {short}"),
         }
-        cr.restore()?;
         Ok(())
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_label(
+    pixmap: &mut Pixmap,
+    transform: Transform,
+    canvas_w: i32,
+    canvas_h: i32,
+    (px, py): Point,
+    text: &str,
+    size: f64,
+    color: Color,
+) -> Result<()> {
+    ensure!(!text.trim().is_empty(), "Empty ink text");
+    let (w, h) = (f64::from(canvas_w), f64::from(canvas_h));
+    let size = size.min(h / 2.0).min(w / 2.0);
+    let pad = (size * 0.23).round().max(3.0);
+    let mut block = TextBlock::new(text, size, canvas_w - 2 * pad as i32)?;
+    let (width, height) = (
+        f64::from(block.width) + 2.0 * pad,
+        f64::from(block.height.max(1)),
+    );
+    // Keep a single label below an adjacent box. Move multiline answers up to fit.
+    let room = if block.line_count == 1 {
+        h.min((h - py).max(20.0))
+    } else {
+        h
+    };
+    let scale = 1.0f64.min(room / height).min(w / width);
+    let x = (px.round() - pad * scale).min(w - width * scale).max(0.0);
+    let y = py.round().min(h - height * scale).max(0.0);
+
+    let bw = width.ceil().max(1.0) as u32;
+    let bh = height.ceil().max(1.0) as u32;
+    let Some(mut chip) = Pixmap::new(bw, bh) else {
+        return Ok(());
+    };
+    if let Some(bg) = rounded_rect_path(
+        0.0,
+        0.0,
+        width as f32,
+        height as f32,
+        pad.min(height / 2.0) as f32,
+    ) {
+        let luma =
+            0.2126 * color.0.powf(2.2) + 0.7152 * color.1.powf(2.2) + 0.0722 * color.2.powf(2.2);
+        let fill = if luma < 0.18 {
+            Color(0.97, 0.98, 1.0, 0.95).paint()
+        } else {
+            Color(0.035, 0.055, 0.085, 0.97).paint()
+        };
+        chip.fill_path(&bg, &fill, FillRule::Winding, Transform::identity(), None);
+    }
+    block.draw(&mut chip, pad.round() as i32, 0, color);
+
+    let paint = PixmapPaint {
+        opacity: 1.0,
+        blend_mode: BlendMode::SourceOver,
+        quality: FilterQuality::Bilinear,
+    };
+    let placed = transform
+        .pre_translate(x as f32, y as f32)
+        .pre_scale(scale as f32, scale as f32);
+    pixmap.draw_pixmap(0, 0, chip.as_ref(), &paint, placed, None);
+    Ok(())
 }
 
 fn rectangle(cmd: &Value) -> Result<(f64, f64, f64, f64)> {
@@ -529,15 +783,15 @@ mod tests {
     }
 
     fn pixels(ink: &Ink) -> Result<Vec<u32>> {
-        let image = ImageSurface::create(Format::ARgb32, ink.width, ink.height)?;
-        ink.paint(&Context::new(&image)?, ink.width, ink.height)?;
-        Ok(image
-            .take_data()?
+        let mut pixmap = Pixmap::new(ink.width as u32, ink.height as u32)
+            .context("Failed to allocate test pixmap")?;
+        ink.paint(&mut pixmap, ink.width, ink.height)?;
+        Ok(pixmap
+            .data()
             .as_chunks::<4>()
             .0
             .iter()
-            .copied()
-            .map(u32::from_ne_bytes)
+            .map(|&[r, g, b, a]| u32::from_be_bytes([a, r, g, b]))
             .collect())
     }
 

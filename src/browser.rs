@@ -22,7 +22,6 @@ use futures_util::{
     SinkExt, StreamExt,
     stream::{SplitSink, SplitStream},
 };
-use rustix::process::{Pid, Signal, kill_process};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
@@ -37,7 +36,7 @@ use crate::{
     backend::Backend,
     ink::Tone,
     options::{Mode, Options, chrome},
-    process::command,
+    process::{command, isolate_process_group, terminate_gracefully},
     protocol::{self, Screen, Trace},
     renderer::Renderer,
     session::{self, Packet},
@@ -48,6 +47,7 @@ fn page(opts: &Options, screen: Screen) -> String {
     let mut target = match opts.mode {
         Mode::Sandbox => "Sandbox",
         Mode::Linux => "Linux desktop",
+        Mode::Windows => "Windows desktop",
         Mode::Android => "Android",
     }
     .to_owned();
@@ -72,11 +72,7 @@ fn page(opts: &Options, screen: Screen) -> String {
         .replace("@INK@", if screen.ink { "" } else { "disabled" })
         .replace(
             "@PREVIEW@",
-            if opts.mode == Mode::Linux {
-                "hidden"
-            } else {
-                ""
-            },
+            if opts.mode.is_desktop() { "hidden" } else { "" },
         )
         .replace(
             "@STATUS@",
@@ -372,8 +368,8 @@ async fn headless(app: &App, url: &str, mut finished: mpsc::Receiver<Result<()>>
     let profile = tempfile::Builder::new()
         .prefix("freefall-chrome-")
         .tempdir()?;
-    let mut child = command(chrome)
-        .arg("--headless=new")
+    let mut cmd = command(chrome);
+    cmd.arg("--headless=new")
         .arg(format!("--user-data-dir={}", profile.path().display()))
         .args([
             "--no-first-run",
@@ -383,9 +379,9 @@ async fn headless(app: &App, url: &str, mut finished: mpsc::Receiver<Result<()>>
             "--autoplay-policy=no-user-gesture-required",
         ])
         .arg(url)
-        .env_remove("CODEX_HOME")
-        .process_group(0)
-        .spawn()?;
+        .env_remove("CODEX_HOME");
+    isolate_process_group(&mut cmd);
+    let mut child = cmd.spawn()?;
     let result = tokio::select! {
         outcome = finished.recv()=>outcome.context("Browser stopped")?,
         status = child.wait()=>Err(anyhow::anyhow!("Chrome exited with {}",status?)),
@@ -393,12 +389,7 @@ async fn headless(app: &App, url: &str, mut finished: mpsc::Receiver<Result<()>>
         _ = sleep(app.opts.limit().unwrap()+Duration::from_secs(3))=>Err(anyhow::anyhow!("Browser session timed out")),
     };
     app.stop.cancel();
-    if let Some(pid) = child.id().and_then(|id| Pid::from_raw(id as i32)) {
-        let _ = kill_process(pid, Signal::TERM);
-        if timeout(Duration::from_secs(3), child.wait()).await.is_err() {
-            let _ = child.kill().await;
-        }
-    }
+    terminate_gracefully(&mut child, Duration::from_secs(3)).await;
     result
 }
 

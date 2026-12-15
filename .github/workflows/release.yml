@@ -51,8 +51,6 @@ jobs:
             pkg-config \
             libclang-dev \
             libopus-dev \
-            libcairo2-dev \
-            libpango1.0-dev \
             libpipewire-0.3-dev \
             libwayland-dev \
             libxkbcommon-dev \

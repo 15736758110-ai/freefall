@@ -2,6 +2,7 @@
 use std::env;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -13,7 +14,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::auth::{self, Credentials};
-use crate::options::{Mode, Options, chrome, executable, ydotool_socket};
+#[cfg(not(windows))]
+use crate::options::ydotool_socket;
+use crate::options::{Mode, Options, chrome, executable};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Screen {
@@ -43,6 +46,10 @@ impl Screen {
             Mode::Linux if opts.live_input => {
                 "Linux desktop. Use Ctrl for app shortcuts such as copy, paste and new tab. The cmd key is the Super key and triggers window manager shortcuts only, for example switching workspaces. To open an installed application, use hotkey spotlight to open the app launcher, type the application name with text, then press enter. Check the screen for the resulting window"
             }
+            Mode::Windows if opts.live_input => {
+                "Windows desktop. Use Ctrl for app shortcuts such as copy, paste, select all and new tab, and Alt+F4 to close windows. The cmd key is the Windows key and opens Start or triggers Windows shortcuts such as Win+D. To open an installed application, use hotkey spotlight to open Start search, type the application name with text, then press enter. Check the screen for the resulting window"
+            }
+            Mode::Windows => "Windows desktop",
             _ => "Linux desktop",
         };
         let view_only = opts.mode != Mode::Sandbox && !opts.live_input;
@@ -94,6 +101,7 @@ impl Screen {
     }
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn detect_display_mode(
     xdg_session_type: Option<&str>,
     wayland_display: Option<&str>,
@@ -174,19 +182,6 @@ async fn probe_endpoint(http: &Client, creds: &Credentials, path: &str) -> Strin
 pub async fn probe() -> Result<()> {
     println!("=== freefall Probe (local diagnostics and account checks, no WebRTC session) ===");
 
-    let xdg_session_type = env::var("XDG_SESSION_TYPE").ok().filter(|v| !v.is_empty());
-    let wayland_display = env::var("WAYLAND_DISPLAY").ok().filter(|v| !v.is_empty());
-    let display = env::var("DISPLAY").ok().filter(|v| !v.is_empty());
-    let hyprland = env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty());
-    let sway = env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty());
-    let display_mode = detect_display_mode(
-        xdg_session_type.as_deref(),
-        wayland_display.as_deref(),
-        display.as_deref(),
-        hyprland,
-        sway,
-    );
-
     println!("[System & Display]");
     println!(
         "  {:28}: {}/{}",
@@ -194,55 +189,91 @@ pub async fn probe() -> Result<()> {
         env::consts::OS,
         env::consts::ARCH
     );
-    println!("  {:28}: {display_mode}", "display_mode");
-    println!(
-        "  {:28}: {}",
-        "XDG_SESSION_TYPE",
-        xdg_session_type.as_deref().unwrap_or("unset")
-    );
-    println!(
-        "  {:28}: {}",
-        "WAYLAND_DISPLAY",
-        wayland_display
-            .as_deref()
-            .map_or_else(|| "unset".to_owned(), |v| format!("set ({v})"))
-    );
-    println!(
-        "  {:28}: {}",
-        "DISPLAY",
-        display
-            .as_deref()
-            .map_or_else(|| "unset".to_owned(), |v| format!("set ({v})"))
-    );
-    println!(
-        "  {:28}: {}",
-        "HYPRLAND_INSTANCE_SIGNATURE",
-        if hyprland { "set" } else { "unset" }
-    );
-    println!(
-        "  {:28}: {}",
-        "SWAYSOCK",
-        if sway { "set" } else { "unset" }
-    );
 
-    if wayland_display.is_some() {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::overlay::layer_shell_version());
-        });
-        let layer = match tokio::time::timeout(Duration::from_secs(2), rx).await {
-            Ok(Ok(Ok(v))) => format!("supported (v{v})"),
-            Ok(Ok(Err(e))) => format!("unavailable ({e:#})"),
-            Ok(Err(_)) => "probe failed".into(),
-            Err(_) => "compositor timed out".into(),
+    #[cfg(not(windows))]
+    {
+        let xdg_session_type = env::var("XDG_SESSION_TYPE").ok().filter(|v| !v.is_empty());
+        let wayland_display = env::var("WAYLAND_DISPLAY").ok().filter(|v| !v.is_empty());
+        let display = env::var("DISPLAY").ok().filter(|v| !v.is_empty());
+        let hyprland = env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty());
+        let sway = env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty());
+        let display_mode = detect_display_mode(
+            xdg_session_type.as_deref(),
+            wayland_display.as_deref(),
+            display.as_deref(),
+            hyprland,
+            sway,
+        );
+        println!("  {:28}: {display_mode}", "display_mode");
+        println!(
+            "  {:28}: {}",
+            "XDG_SESSION_TYPE",
+            xdg_session_type.as_deref().unwrap_or("unset")
+        );
+        println!(
+            "  {:28}: {}",
+            "WAYLAND_DISPLAY",
+            wayland_display
+                .as_deref()
+                .map_or_else(|| "unset".to_owned(), |v| format!("set ({v})"))
+        );
+        println!(
+            "  {:28}: {}",
+            "DISPLAY",
+            display
+                .as_deref()
+                .map_or_else(|| "unset".to_owned(), |v| format!("set ({v})"))
+        );
+        println!(
+            "  {:28}: {}",
+            "HYPRLAND_INSTANCE_SIGNATURE",
+            if hyprland { "set" } else { "unset" }
+        );
+        println!(
+            "  {:28}: {}",
+            "SWAYSOCK",
+            if sway { "set" } else { "unset" }
+        );
+
+        if wayland_display.is_some() {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::overlay::layer_shell_version());
+            });
+            let layer = match tokio::time::timeout(Duration::from_secs(2), rx).await {
+                Ok(Ok(Ok(v))) => format!("supported (v{v})"),
+                Ok(Ok(Err(e))) => format!("unavailable ({e:#})"),
+                Ok(Err(_)) => "probe failed".into(),
+                Err(_) => "compositor timed out".into(),
+            };
+            println!("  {:28}: {layer}", "wlr-layer-shell");
+        } else {
+            println!("  {:28}: skipped (no Wayland display)", "wlr-layer-shell");
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let monitor_count =
+            tokio::task::spawn_blocking(|| xcap::Monitor::all().map(|list| list.len()))
+                .await
+                .ok()
+                .and_then(Result::ok);
+        let display_mode = match monitor_count {
+            Some(count) if count > 0 => format!("Windows desktop ({count} monitor(s))"),
+            _ => "Windows desktop (no monitors reported)".to_owned(),
         };
-        println!("  {:28}: {layer}", "wlr-layer-shell");
-    } else {
-        println!("  {:28}: skipped (no Wayland display)", "wlr-layer-shell");
+        println!("  {:28}: {display_mode}", "display_mode");
+        println!("  {:28}: Win32 layered window", "overlay");
+        println!("  {:28}: WASAPI (cpal)", "audio_backend");
     }
 
     println!("[Helpers]");
-    for name in ["freefall-rtc", "freefall-wayland"] {
+    #[cfg(target_os = "linux")]
+    let helpers: &[&str] = &["freefall-rtc", "freefall-wayland"];
+    #[cfg(not(target_os = "linux"))]
+    let helpers: &[&str] = &["freefall-rtc"];
+    for name in helpers {
         match crate::process::sibling(name) {
             Ok(path) => println!("  {name:16}: {}", path.display()),
             Err(e) => println!("  {name:16}: {e}"),
@@ -250,7 +281,8 @@ pub async fn probe() -> Result<()> {
     }
 
     println!("[Tools]");
-    for tool in [
+    #[cfg(not(windows))]
+    let tools: &[&str] = &[
         "grim",
         "hyprctl",
         "ydotool",
@@ -263,8 +295,11 @@ pub async fn probe() -> Result<()> {
         "espeak-ng",
         "codex",
         "chrome",
-    ] {
-        let path = if tool == "chrome" {
+    ];
+    #[cfg(windows)]
+    let tools: &[&str] = &["adb", "powershell", "codex", "chrome"];
+    for tool in tools {
+        let path = if *tool == "chrome" {
             chrome()
         } else {
             executable(tool)
@@ -274,6 +309,7 @@ pub async fn probe() -> Result<()> {
             path.as_deref().unwrap_or(Path::new("(missing)")).display()
         );
     }
+    #[cfg(not(windows))]
     println!(
         "  {:16}: {}",
         "YDOTOOL_SOCKET",
@@ -333,10 +369,11 @@ impl Trace {
         let Some(path) = path else {
             return Ok(Self::default());
         };
-        let file = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
+        let mut open = OpenOptions::new();
+        open.append(true).create(true);
+        #[cfg(unix)]
+        open.mode(0o600);
+        let file = open
             .open(path)
             .with_context(|| format!("Opening trace {}", path.display()))?;
         Ok(Self(Some(Arc::new(Mutex::new(file)))))
@@ -436,6 +473,7 @@ pub fn acknowledgment(results: Vec<Value>, modifiers: &[String]) -> Value {
 mod tests {
     use super::*;
     use clap::Parser;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -516,6 +554,33 @@ mod tests {
                 .get("drawing")
                 .is_none()
         );
+
+        screen.ink = true;
+        let windows_dry = Options::parse_from(["freefall", "--mode", "windows"]);
+        let win_ctx = screen.session(&windows_dry)["context"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(win_ctx.contains("Windows desktop") && win_ctx.contains("view-only"));
+        assert!(!win_ctx.contains("hotkey spotlight"));
+
+        let windows_live = Options::parse_from([
+            "freefall",
+            "--mode",
+            "windows",
+            "--live-input",
+            "--prompt",
+            "Open Notepad",
+        ]);
+        let win_live_ctx = screen.session(&windows_live)["context"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            win_live_ctx.contains("Windows desktop")
+                && win_live_ctx.contains("hotkey spotlight")
+                && win_live_ctx.contains("Start search")
+        );
     }
 
     #[test]
@@ -525,6 +590,7 @@ mod tests {
         for direction in ["start", "end"] {
             Trace::open(Some(&path))?.record(direction, &json!({}));
         }
+        #[cfg(unix)]
         assert_eq!(path.metadata()?.permissions().mode() & 0o777, 0o600);
         let data = std::fs::read_to_string(path)?;
         let events = data

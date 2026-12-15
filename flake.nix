@@ -39,7 +39,7 @@
           ln -sfn ${sctp} .deps/webrtc-sctp
         '';
         runtimeTools = with pkgs; [grim wtype fuzzel pulseaudio espeak-ng];
-        buildDeps = with pkgs; [libopus cairo pango pipewire libxcb libglvnd libgbm libdrm];
+        buildDeps = with pkgs; [libopus pipewire libxcb libglvnd libgbm libdrm];
         uiLibs = with pkgs; [
           libGL
           libxkbcommon
@@ -109,6 +109,35 @@
             };
           }
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            windows = let
+              winToolchain = fenix.packages.${system}.combine [
+                toolchain
+                fenix.packages.${system}.targets.x86_64-pc-windows-gnu.stable.rust-std
+              ];
+              mingw = pkgs.pkgsCross.mingw-msvcrt-x86_64;
+            in
+              pkgs.mkShell {
+                packages = [
+                  pkgs.just
+                  pkgs.alejandra
+                  winToolchain
+                  pkgs.nasm
+                  pkgs.cmake
+                  pkgs.pkg-config
+                  mingw.stdenv.cc
+                ];
+                CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = "${mingw.stdenv.cc}/bin/x86_64-w64-mingw32-gcc";
+                CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS = "-L native=${mingw.windows.pthreads}/lib";
+                CC_x86_64_pc_windows_gnu = "${mingw.stdenv.cc}/bin/x86_64-w64-mingw32-gcc";
+                CXX_x86_64_pc_windows_gnu = "${mingw.stdenv.cc}/bin/x86_64-w64-mingw32-g++";
+                AR_x86_64_pc_windows_gnu = "${mingw.stdenv.cc.bintools.bintools_bin}/bin/x86_64-w64-mingw32-ar";
+                CMAKE_POLICY_VERSION_MINIMUM = "3.5";
+                shellHook = ''
+                  if test -f reserve-stream-zero.patch; then
+                    ${prepareSctp}
+                  fi
+                '';
+              };
             headless = pkgs.mkShell {
               packages =
                 devPackages

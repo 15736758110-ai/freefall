@@ -41,7 +41,7 @@ Live tests used a synthetic voice routed into a private microphone. The service 
 
 ## Build without Nix
 
-freefall builds with a standard stable Rust toolchain (1.85+ for Rust edition 2024), `curl`, `tar`, `patch`, and the native headers for OpenH264, Opus, Cairo, Pango and Wayland.
+freefall builds with a standard stable Rust toolchain (1.85+ for Rust edition 2024), `curl`, `tar`, `patch`, and the native headers for OpenH264, Opus and Linux Wayland/X11. Ink and sandbox rendering are pure Rust (`tiny-skia` + `cosmic-text`) and do not require Cairo or Pango.
 
 Install system build packages for your distribution:
 
@@ -49,24 +49,36 @@ Install system build packages for your distribution:
   ```sh
   sudo apt-get update && sudo apt-get install -y \
     build-essential nasm pkg-config libclang-dev \
-    libopus-dev libcairo2-dev libpango1.0-dev libpipewire-0.3-dev \
+    libopus-dev libpipewire-0.3-dev \
     libwayland-dev libxkbcommon-dev libxcb1-dev libegl-dev libgbm-dev libdrm-dev \
     libgl-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev
   ```
 - **Arch Linux**:
   ```sh
   sudo pacman -S --needed base-devel nasm pkgconf clang \
-    opus cairo pango libpipewire wayland libxkbcommon libxcb libglvnd mesa libdrm \
+    opus libpipewire wayland libxkbcommon libxcb libglvnd mesa libdrm \
     libx11 libxcursor libxi libxrandr
   ```
 - **Fedora**:
   ```sh
   sudo dnf install -y \
     gcc gcc-c++ nasm pkgconf-pkg-config clang-devel \
-    opus-devel cairo-devel pango-devel pipewire-devel \
+    opus-devel pipewire-devel \
     wayland-devel libxkbcommon-devel libxcb-devel libglvnd-devel mesa-libgbm-devel libdrm-devel \
     libX11-devel libXcursor-devel libXi-devel libXrandr-devel
   ```
+
+### Build on Windows
+
+Install Rust (`x86_64-pc-windows-msvc`), Visual Studio C++ Build Tools, CMake, NASM, and Git for Windows, then prepare the patched `webrtc-sctp` crate and build `freefall.exe` and `freefall-rtc.exe`:
+
+```powershell
+pwsh -File scripts\prepare-deps.ps1
+$env:CMAKE_POLICY_VERSION_MINIMUM = "3.5"
+cargo build --release --locked --bin freefall --bin freefall-rtc
+```
+
+Keep `freefall-rtc.exe` next to `freefall.exe`. Test the click-through Win32 layered overlay without an account using `target\release\freefall.exe --mode windows --demo`, launch the floating control bar with `--mode windows --bar`, or connect with WASAPI audio (`--mode windows --mic --play-audio --interactive`). Add `--live-input` to enable Windows pointer/keyboard input (`enigo`).
 
 Prepare the patched `webrtc-sctp` crate in `.deps/webrtc-sctp` (applying [`reserve-stream-zero.patch`](reserve-stream-zero.patch)) and compile all three Rust binaries:
 

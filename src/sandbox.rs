@@ -1,13 +1,12 @@
 //! The sandbox never reads a physical display or injects input.
 use anyhow::{Context as _, Result, bail};
-use cairo::{Context, Format, ImageSurface};
 use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
-use pangocairo::functions::show_layout;
 use serde_json::Value;
+use tiny_skia::{FillRule, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
 use crate::{
     cursor::Cursor,
-    ink::{Ink, is_drawing, layout},
+    ink::{Color, Ink, TextBlock, is_drawing},
     protocol::Screen,
 };
 
@@ -75,30 +74,41 @@ impl Sandbox {
 
     pub fn frame(&mut self) -> Result<Vec<u8>> {
         let (width, height) = (SCREEN.width as i32, SCREEN.height as i32);
-        let image = ImageSurface::create(Format::Rgb24, width, height)?;
-        let cr = Context::new(&image)?;
+        let mut pixmap =
+            Pixmap::new(SCREEN.width, SCREEN.height).context("Failed to allocate sandbox frame")?;
         self.frame += 1;
-        let text = |x: f64, y: f64, size: f64, s: &str| -> Result<()> {
-            let line = layout(&cr, s, size, width - x as i32 - 15)?;
-            cr.move_to(x, y);
-            cr.set_source_rgb(0.96, 0.97, 1.0);
-            show_layout(&cr, &line);
+
+        pixmap.fill(Color(0.094, 0.11, 0.149, 1.0).to_skia());
+        if let Some(rect) = Rect::from_xywh(0.0, 0.0, 1280.0, 44.0) {
+            let paint = Color(0.059, 0.071, 0.098, 1.0).paint();
+            pixmap.fill_rect(rect, &paint, Transform::identity(), None);
+        }
+
+        let text = |pixmap: &mut Pixmap, x: f64, y: f64, size: f64, s: &str| -> Result<()> {
+            let mut block = TextBlock::new(s, size, width - x as i32 - 15)?;
+            block.draw(
+                pixmap,
+                x.round() as i32,
+                y.round() as i32,
+                Color(0.96, 0.97, 1.0, 1.0),
+            );
             Ok(())
         };
-        let button = |x: f64, y: f64, w: f64, h: f64, (r, g, b): (f64, f64, f64)| -> Result<()> {
-            cr.rectangle(x, y, w, h);
-            cr.set_source_rgb(r, g, b);
-            cr.fill_preserve()?;
-            cr.set_source_rgb(1.0, 1.0, 1.0);
-            cr.set_line_width(4.0);
-            cr.stroke()?;
-            Ok(())
-        };
-        cr.set_source_rgb(0.094, 0.11, 0.149);
-        cr.paint()?;
-        cr.rectangle(0.0, 0.0, 1280.0, 44.0);
-        cr.set_source_rgb(0.059, 0.071, 0.098);
-        cr.fill()?;
+        let button =
+            |pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, (r, g, b): (f64, f64, f64)| {
+                if let Some(rect) = Rect::from_xywh(x, y, w, h) {
+                    let path = PathBuilder::from_rect(rect);
+                    let fill = Color(r, g, b, 1.0).paint();
+                    pixmap.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+                    let border = Color(1.0, 1.0, 1.0, 1.0).paint();
+                    let stroke = Stroke {
+                        width: 4.0,
+                        ..Default::default()
+                    };
+                    pixmap.stroke_path(&path, &border, &stroke, Transform::identity(), None);
+                }
+            };
+
         let header = if self.demo {
             format!(
                 "freefall Sandbox  |  Step {}/3  |  frame={}",
@@ -107,43 +117,51 @@ impl Sandbox {
         } else {
             "freefall Sandbox".to_string()
         };
-        text(18.0, 12.0, 16.0, &header)?;
+        text(&mut pixmap, 18.0, 12.0, 16.0, &header)?;
         match self.step {
             _ if !self.demo => {
-                button(160.0, 290.0, 300.0, 140.0, (0.14, 0.69, 0.37))?;
-                text(274.0, 348.0, 20.0, "Green")?;
-                button(800.0, 410.0, 320.0, 140.0, (0.18, 0.47, 0.9))?;
-                text(936.0, 468.0, 20.0, "Blue")?;
+                button(&mut pixmap, 160.0, 290.0, 300.0, 140.0, (0.14, 0.69, 0.37));
+                text(&mut pixmap, 274.0, 348.0, 20.0, "Green")?;
+                button(&mut pixmap, 800.0, 410.0, 320.0, 140.0, (0.18, 0.47, 0.9));
+                text(&mut pixmap, 936.0, 468.0, 20.0, "Blue")?;
                 match self.step {
-                    2 => text(206.0, 450.0, 18.0, "Green selected")?,
-                    3 => text(884.0, 570.0, 18.0, "Blue selected")?,
+                    2 => text(&mut pixmap, 206.0, 450.0, 18.0, "Green selected")?,
+                    3 => text(&mut pixmap, 884.0, 570.0, 18.0, "Blue selected")?,
                     _ => {}
                 }
             }
             1 => {
                 text(
+                    &mut pixmap,
                     140.0,
                     180.0,
                     22.0,
                     "TASK STEP 1: Click the GREEN button on the LEFT.",
                 )?;
-                button(160.0, 290.0, 300.0, 140.0, (0.14, 0.69, 0.37))?;
-                text(215.0, 348.0, 20.0, "STEP 1: CLICK ME")?;
+                button(&mut pixmap, 160.0, 290.0, 300.0, 140.0, (0.14, 0.69, 0.37));
+                text(&mut pixmap, 215.0, 348.0, 20.0, "STEP 1: CLICK ME")?;
             }
             2 => {
-                text(140.0, 120.0, 22.0, "STEP 1 COMPLETE!")?;
+                text(&mut pixmap, 140.0, 120.0, 22.0, "STEP 1 COMPLETE!")?;
                 text(
+                    &mut pixmap,
                     140.0,
                     180.0,
                     22.0,
                     "TASK STEP 2: Now click the BLUE button on the RIGHT.",
                 )?;
-                button(800.0, 410.0, 320.0, 140.0, (0.18, 0.47, 0.9))?;
-                text(878.0, 468.0, 20.0, "STEP 2: FINISH")?;
+                button(&mut pixmap, 800.0, 410.0, 320.0, 140.0, (0.18, 0.47, 0.9));
+                text(&mut pixmap, 878.0, 468.0, 20.0, "STEP 2: FINISH")?;
             }
             _ => {
-                button(280.0, 240.0, 720.0, 220.0, (0.12, 0.35, 0.22))?;
-                text(395.0, 317.0, 21.0, "ALL STEPS COMPLETE! YOU MAY STOP NOW.")?;
+                button(&mut pixmap, 280.0, 240.0, 720.0, 220.0, (0.12, 0.35, 0.22));
+                text(
+                    &mut pixmap,
+                    395.0,
+                    317.0,
+                    21.0,
+                    "ALL STEPS COMPLETE! YOU MAY STOP NOW.",
+                )?;
             }
         }
         if !self.typed.is_empty() {
@@ -153,26 +171,37 @@ impl Sandbox {
                 .filter(|&c| c != '\0')
                 .take(500)
                 .collect();
-            text(110.0, 620.0, 18.0, &format!("Typed: {visible}"))?;
+            text(
+                &mut pixmap,
+                110.0,
+                620.0,
+                18.0,
+                &format!("Typed: {visible}"),
+            )?;
         }
-        self.ink.paint(&cr, width, height)?;
-        cr.translate(self.cursor.x as f64, self.cursor.y as f64);
-        cr.move_to(0.0, 0.0);
-        cr.line_to(16.0, 12.0);
-        cr.line_to(6.0, 14.0);
-        cr.line_to(2.0, 22.0);
-        cr.close_path();
-        cr.set_source_rgb(1.0, 0.27, 0.27);
-        cr.fill_preserve()?;
-        cr.set_source_rgb(1.0, 1.0, 1.0);
-        cr.set_line_width(1.0);
-        cr.stroke()?;
-        drop(cr);
+        self.ink.paint(&mut pixmap, width, height)?;
 
-        let pixels = image.take_data()?;
+        let mut pb = PathBuilder::new();
+        pb.move_to(0.0, 0.0);
+        pb.line_to(16.0, 12.0);
+        pb.line_to(6.0, 14.0);
+        pb.line_to(2.0, 22.0);
+        pb.close();
+        if let Some(cursor_path) = pb.finish() {
+            let transform = Transform::from_translate(self.cursor.x as f32, self.cursor.y as f32);
+            let fill = Color(1.0, 0.27, 0.27, 1.0).paint();
+            pixmap.fill_path(&cursor_path, &fill, FillRule::Winding, transform, None);
+            let outline = Color(1.0, 1.0, 1.0, 1.0).paint();
+            let stroke = Stroke {
+                width: 1.0,
+                ..Default::default()
+            };
+            pixmap.stroke_path(&cursor_path, &outline, &stroke, transform, None);
+        }
+
         let mut rgb = Vec::with_capacity((width * height * 3) as usize);
-        for &pixel in pixels.as_chunks::<4>().0 {
-            rgb.extend_from_slice(&u32::from_ne_bytes(pixel).to_be_bytes()[1..]);
+        for &[r, g, b, _] in pixmap.data().as_chunks::<4>().0 {
+            rgb.extend_from_slice(&[r, g, b]);
         }
         let mut jpeg = vec![];
         JpegEncoder::new_with_quality(&mut jpeg, 85).encode(
