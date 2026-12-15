@@ -127,6 +127,7 @@ def check_box(mask, points):
             xx, yy = round(x + step * (ex - x) / 20), round(y + step * (ey - y) / 20)
             hits += bool(mask.crop((xx - 4, yy - 4, xx + 5, yy + 5)).getbbox())
         require(hits >= 15, f"Missing side from {(x, y)} to {(ex, ey)} ({hits}/19)")
+    return left, top, right, bottom
 
 
 def check_label(mask, label, expected):
@@ -188,6 +189,34 @@ async def offline(output):
                 image.save(output / "typing.png")
                 line = read_line(image)
                 require(line == "Freefall is running", f"Unexpected typed line {line!r}")
+                await perform({"type": "computer.move", "x": {"absolute": 6}, "y": {"absolute": 66}})
+                await perform({"type": "computer.drag", "button": "left"})
+                for x in (50, 100, 150, 215):
+                    await perform({"type": "computer.move", "x": {"absolute": x}, "y": {"absolute": 66}})
+                await perform({"type": "computer.release"})
+                await perform({"type": "computer.text", "text": "Freefall is working"})
+                await asyncio.sleep(0.15)
+                edited = capture()
+                edited.save(output / "drag.png")
+                line = read_line(edited)
+                require(line == "Freefall is working", f"Drag did not select text, saw {line!r}")
+                await perform(
+                    {"type": "computer.text", "text": "".join(f"\nDocument line {n:02}" for n in range(1, 58))}
+                )
+                await perform({"type": "computer.hold", "key": "ctrl"})
+                await perform({"type": "computer.press", "key": "home"})
+                await perform({"type": "computer.release"})
+                await asyncio.sleep(0.3)
+                require(read_line(capture()) == "Freefall is working", "Could not return to top with Ctrl+Home")
+                await perform({"type": "computer.scroll", "dy": -240, "dx": 0})
+                await asyncio.sleep(0.4)
+                scrolled = capture()
+                scrolled.save(output / "scroll.png")
+                require(read_line(scrolled) != "Freefall is working", "Scroll down left editor at top")
+                await perform({"type": "computer.scroll", "dy": 480, "dx": 0})
+                await asyncio.sleep(0.4)
+                require(read_line(capture()) == "Freefall is working", "Scroll up did not return to top")
+                print("Verified drag selection, replacement, Ctrl+Home and both scroll directions", flush=True)
             else:
                 await asyncio.sleep(0.2)
                 await perform({"type": "computer.move", "x": {"absolute": 130}, "y": {"absolute": 550}})
@@ -227,6 +256,39 @@ def trace_events(path):
     return [json.loads(line) for line in path.read_text().splitlines(keepends=True) if line.endswith("\n")]
 
 
+def check_screen(output, events, app, label, edited):
+    from freefall.ink import ink_point
+
+    commands = [
+        u["command"]
+        for item in events
+        if item["dir"] == "in"
+        for u in item["event"].get("updates", [])
+        if u["op"] == "ready"
+    ]
+    strokes = [c for c in commands if c.get("tool", "").startswith("pen")]
+    labels = [c for c in commands if c.get("tool") == "text1" and c.get("text", "").upper() == label]
+    frame = capture()
+    frame.save(output)
+    require(strokes and labels, f"Missing box or label {label}")
+    mask = cyan(frame)
+    left, top, right, bottom = check_box(mask, strokes[-1]["points"])
+    if app == "mousepad":
+        target = (8, 61, 173, 71)
+        line = read_line(frame)
+        expected = "Freefall is working" if edited else "Freefall is running"
+        require(line == expected, f"Unexpected document text {line!r}")
+    else:
+        target = (1204, 71, 1256, 94)
+        result = read_result(frame)
+        require(result == "102", f"Expected calculator result 102, saw {result!r}")
+    x1, y1, x2, y2 = target
+    require(left <= x1 and top <= y1 and right >= x2 and bottom >= y2, f"Box missed the {app} content")
+    _, label_y = ink_point(labels[-1]["points"][0])
+    require(label_y >= bottom, f"Label {label} was not below the box")
+    check_label(mask, labels[-1], label)
+
+
 def live(output, args, app):
     trace = output / "session.jsonl"
     command = [args.binary] if args.binary else [sys.executable, "-m", "freefall"]
@@ -243,16 +305,30 @@ def live(output, args, app):
             str(args.timeout),
         ]
     )
-    if args.voice:
+    if args.conversation:
+        command.append("--interactive")
+    elif args.voice:
         command.extend(["--mic", "--play-audio", "--speak-labels", "--audio-output", output / "remote.wav"])
     else:
         command.extend(["--prompt", PROMPTS[app]])
-    expected = "NATIVE" if app == "mousepad" else "TOTAL"
+    steps = [(app, "NATIVE" if app == "mousepad" else "TOTAL", PROMPTS.get(app))]
+    if args.conversation:
+        steps = [
+            ("mousepad", "NATIVE", PROMPTS["mousepad"]),
+            (
+                "mousepad",
+                "EDITED",
+                "In the same editor select all text with Ctrl+A. Replace it with exactly "
+                '"Freefall is working". Draw a cyan rectangular outline around that line. '
+                "Put a separate large cyan label EDITED below it.",
+            ),
+            ("galculator", "TOTAL", PROMPTS["galculator"]),
+        ]
     verified = False
     error = "No labeled box"
     deadline = time.monotonic() + args.timeout + 15
     with (output / "session.log").open("wb") as log:
-        proc = subprocess.Popen(command, stdout=log, stderr=log)
+        proc = subprocess.Popen(command, stdin=subprocess.PIPE if args.conversation else None, stdout=log, stderr=log)
         speech = None
         try:
             if args.voice:
@@ -262,47 +338,52 @@ def live(output, args, app):
                     "Put a cyan box around the result display. "
                     "Below the box, draw a large cyan label saying Total, in capital letters."
                 )
-            while proc.poll() is None:
-                require(time.monotonic() < deadline, "Client failed to shut down")
-                time.sleep(0.2)
-                if verified or not find_app(app):
-                    continue
-                events = trace_events(trace)
-                commands = [
-                    u["command"]
-                    for item in events
-                    if item["dir"] == "in"
-                    for u in item["event"].get("updates", [])
-                    if u["op"] == "ready"
-                ]
-                strokes = [c for c in commands if c.get("tool", "").startswith("pen")]
-                labels = [c for c in commands if c.get("tool") == "text1" and c.get("text", "").upper() == expected]
-                image = capture()
-                image.save(output / "screen.png")
-                if not strokes or not labels:
-                    continue
-                try:
-                    mask = cyan(image)
-                    check_box(mask, strokes[-1]["points"])
-                    check_label(mask, labels[-1], expected)
-                    if app == "mousepad":
-                        line = read_line(image)
-                        require(line == "Freefall is running", f"Unexpected document text {line!r}")
-                    else:
-                        result = read_result(image)
-                        require(result == "102", f"Expected calculator result 102, saw {result!r}")
-                    verified = True
+            for index, (application, label, prompt) in enumerate(steps):
+                verified = False
+                error = f"Missing {application} window"
+                if proc.stdin:
+                    if index:
+                        proc.stdin.write(b"/clear\n")
+                        proc.stdin.flush()
+                        # Exclude Sway's cyan focus border at the far right of the window.
+                        wait_for(
+                            lambda: not cyan(capture().crop((0, 40, 1276, 714))).getbbox(),
+                            "Ink still visible after /clear",
+                        )
+                    proc.stdin.write((prompt + "\n").encode())
+                    proc.stdin.flush()
+                name = f"{index + 1}-{label.lower()}.png" if args.conversation else "screen.png"
+                while proc.poll() is None:
+                    require(time.monotonic() < deadline, "Client failed to shut down")
+                    time.sleep(0.2)
+                    if not find_app(application):
+                        continue
+                    try:
+                        check_screen(output / name, trace_events(trace), application, label, label == "EDITED")
+                        verified = True
+                        break
+                    except RuntimeError as exc:
+                        error = str(exc)
+                if not verified:
+                    break
+            if proc.poll() is None:
+                if proc.stdin:
+                    proc.stdin.write(b"/quit\n")
+                    proc.stdin.close()
+                else:
                     if args.voice:
                         time.sleep(2)
                     proc.send_signal(signal.SIGINT)
-                except RuntimeError as exc:
-                    error = str(exc)
+                proc.wait(timeout=7)
         finally:
             if speech:
                 stop(speech)
             if proc.poll() is None:
-                proc.terminate()
-                proc.wait(timeout=5)
+                proc.send_signal(signal.SIGINT)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    stop(proc)
     require(proc.returncode == 0, f"Client exited with {proc.returncode}")
     events = trace_events(trace)
     if args.voice:
@@ -310,7 +391,12 @@ def live(output, args, app):
         stats = next(e["event"] for e in events if e["dir"] == "stats" and e["event"]["final"])
         require(stats["tx_peak"] > 1000 and stats["audio_tx"] > 100, "No speech sent")
         print(f"Microphone peak {stats['tx_peak']}, sent {stats['audio_tx']}, received {stats['audio_rx']} packets")
+    if args.conversation:
+        submissions = [e["event"]["event_id"] for e in events if e["event"].get("type") == "input.text.append"]
+        accepted = [e["event"]["client_event_id"] for e in events if e["event"].get("type") == "input.accepted"]
+        require(submissions == accepted and len(submissions) == len(steps), f"Missing text acknowledgment ({error})")
     require(any(e["dir"] == "end" for e in events), "Missing disconnect")
+    require(not cyan(capture().crop((4, 40, 1276, 714))).getbbox(), "Ink remained after disconnect")
     require(not any(e["event"].get("type") == "error" for e in events), "Protocol error")
     ready = [
         u["command_id"] for e in events if e["dir"] == "in" for u in e["event"].get("updates", []) if u["op"] == "ready"
@@ -397,15 +483,24 @@ def launch(output, args, app):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true", help="Use a real, metered Skydive session per case")
+    parser.add_argument(
+        "--conversation", action="store_true", help="Send three typed tasks across two apps in one session"
+    )
     parser.add_argument("--voice", action="store_true", help="Use a virtual mic and record the private readback sink")
     parser.add_argument("--transport", default="rust", choices=["chrome", "rust"])
     parser.add_argument("--case", choices=APPS)
     parser.add_argument("--repeat", type=int, default=1)
-    parser.add_argument("--timeout", type=float, default=15)
+    parser.add_argument("--timeout", type=float)
     parser.add_argument("--binary", type=Path, help="Test an installed Freefall executable")
     parser.add_argument("--artifacts", type=Path, help="Parent directory for private logs and screenshots")
     parser.add_argument("--child", nargs=2, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.timeout is None:
+        args.timeout = 30 if args.conversation or args.voice else 20
+    if args.conversation:
+        if not args.live or args.transport != "rust" or args.voice or args.case:
+            parser.error("--conversation requires --live with Rust and without --voice or --case")
+        args.case = "conversation"
     if args.voice:
         if not args.live or args.transport != "rust" or args.case == "mousepad":
             parser.error("--voice requires --live with the Rust calculator case")

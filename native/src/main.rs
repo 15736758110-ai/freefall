@@ -3,7 +3,7 @@
 
 mod audio;
 
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -33,7 +33,7 @@ use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirecti
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 
 fn send(value: Value) {
-    println!("{value}");
+    let _ = writeln!(io::stdout().lock(), "{value}");
 }
 
 fn log(message: impl AsRef<str>) {

@@ -3,6 +3,7 @@
 import asyncio
 import io
 import wave
+from time import monotonic
 
 
 async def _pipe(args: list[str], data: bytes) -> bytes:
@@ -39,9 +40,19 @@ async def speak(text: str) -> None:
 class Readback:
     def __init__(self):
         self.queue: asyncio.Queue[str] = asyncio.Queue(maxsize=5)
+        self.last_label = ""
+        self.last_seen = 0.0
         self.task = asyncio.create_task(self._run())
 
     def add(self, label: str) -> None:
+        normalized = " ".join(label.split()).casefold()
+        if not normalized:
+            return
+        now = monotonic()
+        redraw = normalized == self.last_label and now - self.last_seen < 4
+        self.last_label, self.last_seen = normalized, now
+        if redraw:
+            return
         if self.queue.full():
             self.queue.get_nowait()
         self.queue.put_nowait(label[:1000])

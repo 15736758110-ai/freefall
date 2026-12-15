@@ -28,6 +28,7 @@ class TestInk(unittest.TestCase):
     def test_negotiate_ink_only_with_a_renderer(self):
         session = build_session(SandboxBackend(), "Draw a box", "low")
         self.assertEqual(session["computer"]["drawing"]["supported"], ["ink", "annotations.clear"])
+        self.assertEqual(session["computer"]["command_extensions"], ["hangup"])
         self.assertNotIn("drawing", build_session(AndroidAdbBackend(), "", "low")["computer"])
 
     def test_live_ink_uses_the_screen_not_the_keyboard(self):

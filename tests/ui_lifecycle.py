@@ -1,10 +1,13 @@
 """Run the actual Freefall page in a disposable Chrome profile. Offline unless --live is given."""
 
+import argparse
 import asyncio
 import json
+import os
 import shutil
-import sys
+import subprocess
 import tempfile
+import wave
 from pathlib import Path
 from unittest.mock import patch
 
@@ -61,7 +64,7 @@ async function live() {
   for (const label of ['FIRST','SECOND']) {
     el('connectBtn').click();
     const s = current;
-    await until(() => s.dc?.readyState === 'open', 'open channel');
+    await until(() => !el('sendBtn').disabled, 'session created');
     el('promptInput').value = 'Use text1 to put ' + label + ' in large cyan ink above the green button.';
     el('sendBtn').click();
     await until(() => el('reply').textContent.toUpperCase().includes(label), 'reply ' + label);
@@ -73,11 +76,56 @@ async function live() {
     await disconnect(s);
   }
 }
+async function voice() {
+  el('micEnabled').checked = true;
+  el('connectBtn').click();
+  const s = current;
+  await until(() => !el('sendBtn').disabled, 'session created');
+  check(s.mic?.enabled, 'No microphone track');
+  el('muteMicBtn').click();
+  check(!s.mic.enabled, 'Mute failed');
+  el('muteMicBtn').click();
+  check(s.mic.enabled, 'Unmute failed');
+  await until(() => el('reply').textContent.toUpperCase().includes('OCEAN'), 'spoken instruction');
+  await stats(s);
+  uiLog('[VOICE] ' + el('audioStats').textContent);
+  el('clearAudioBtn').click();
+  await wait(500);
+  await disconnect(s);
+}
 (TEST_MODE)().then(() => uiLog('[TEST] PASS')).catch(e => uiLog('[TEST] FAIL ' + e.stack));
 """
 
 
-async def run(live):
+def synthetic_mic(tmp):
+    path = Path(tmp) / "spoken.wav"
+    subprocess.run(
+        [
+            "espeak-ng",
+            "-v",
+            "en-us",
+            "-s",
+            "145",
+            "-w",
+            path,
+            "Write the word Ocean in large cyan letters above the green button.",
+        ],
+        check=True,
+    )
+    with wave.open(str(path)) as source:
+        params = source.getparams()
+        samples = source.readframes(source.getnframes())
+    with wave.open(str(path), "wb") as dest:
+        dest.setparams(params)
+        dest.writeframes(bytes(4 * params.framerate) + samples + bytes(4 * params.framerate))
+    return [
+        "--use-fake-device-for-media-stream",
+        "--use-fake-ui-for-media-stream",
+        f"--use-file-for-fake-audio-capture={path}%noloop",
+    ]
+
+
+async def run(live, voice):
     chrome = shutil.which("google-chrome") or shutil.which("chromium")
     if not chrome:
         raise RuntimeError("Chrome or Chromium is required")
@@ -95,7 +143,7 @@ async def run(live):
             ready.set()
 
         def page(*args, **kwargs):
-            driver = DRIVER.replace("TEST_MODE", "live" if live else "offline")
+            driver = DRIVER.replace("TEST_MODE", "voice" if voice else "live" if live else "offline")
             return html(*args, **kwargs).replace("</body>", f"<script>{driver}</script></body>")
 
         offers = 0
@@ -122,6 +170,7 @@ async def run(live):
                 proc = await asyncio.create_subprocess_exec(
                     chrome,
                     "--headless=new",
+                    *(synthetic_mic(tmp) if voice else []),
                     f"--user-data-dir={tmp}/chrome",
                     "--no-first-run",
                     "--password-store=basic",
@@ -129,6 +178,7 @@ async def run(live):
                     "--disable-background-networking",
                     "--autoplay-policy=no-user-gesture-required",
                     url,
+                    env={**os.environ, "PULSE_SERVER": f"unix:{tmp}/disabled"},
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
                 )
@@ -141,10 +191,15 @@ async def run(live):
                     if "[TEST] PASS" not in text or "[JS ERR]" in text or "[JS REJECT]" in text:
                         raise RuntimeError("Browser lifecycle test failed")
                     events = [json.loads(line) for line in text.splitlines()]
-                    expected = 2 if live else 3
+                    expected = 1 if voice else 2 if live else 3
                     if sum(e["dir"] == "end" for e in events) != expected:
                         raise RuntimeError(f"Missing disconnect event in {[e['dir'] for e in events]}")
-                    if live:
+                    if voice:
+                        if any(e["event"].get("type") == "input.text.append" for e in events):
+                            raise RuntimeError("Unexpected text steering in voice test")
+                        if any(e["event"].get("type") == "error" for e in events):
+                            raise RuntimeError("Voice protocol error")
+                    elif live:
                         if sum(e["event"].get("type") == "input.accepted" for e in events) != 2:
                             raise RuntimeError("Text steering not acknowledged")
                     elif offers != 2:
@@ -160,4 +215,10 @@ async def run(live):
 
 
 if __name__ == "__main__":
-    asyncio.run(run(sys.argv[1:] == ["--live"]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--live", action="store_true")
+    parser.add_argument("--voice", action="store_true")
+    options = parser.parse_args()
+    if options.voice and not options.live:
+        parser.error("--voice requires --live")
+    asyncio.run(run(options.live, options.voice))

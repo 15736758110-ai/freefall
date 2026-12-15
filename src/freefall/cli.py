@@ -1,18 +1,5 @@
 #!/usr/bin/env python3
-"""
-Freefall — Continuous WebRTC Video/Voice Computer-Use Client
-for OpenAI Skydive (https://chatgpt.com/realtime/sd).
-
-Architecture:
-  - Python local server (127.0.0.1) handles Codex OAuth (~/.codex/auth.json),
-    proxies the SDP offer/answer to https://chatgpt.com/realtime/sd, and runs a
-    pluggable computer-use backend (sandbox | linux | android).
-  - Chrome's native libwebrtc (headless or interactive UI tab) handles the
-    WebRTC peer connection: H.264 video stream, bidirectional 48 kHz Opus voice,
-    and pre-negotiated SCTP DataChannel (id=0, label="").
-  - Local WebSocket (/ws) bridges frames (Backend -> WebRTC canvas) and
-    Skydive events (computer.commands <-> computer.command.results, input.text.append).
-"""
+"""Freefall signaling, computer backends and session control for Rust and browser WebRTC peers."""
 
 import argparse
 import asyncio
@@ -22,6 +9,7 @@ import os
 import select
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -272,6 +260,8 @@ class SandboxBackend(BaseBackend):
             await asyncio.sleep(min(dur, 2.0))
             return "succeeded", None
 
+        if ctype in ("computer.stop", "computer.hangup", "computer.release", "computer.wait"):
+            return "succeeded", None
         print(f"  [SANDBOX] unhandled/noop command: {cmd}", flush=True)
         return "succeeded", None
 
@@ -522,7 +512,24 @@ class LinuxDesktopBackend(BaseBackend):
             "To open an installed application, use hotkey spotlight to open the app launcher, "
             "type the application name with text, then press enter. Check the screen for the resulting window"
         )
-        self._last_jpeg = self._placeholder()
+        self._cancel_input = threading.Event()
+
+    def _check_input(self) -> None:
+        if self._cancel_input.is_set():
+            raise InterruptedError("Input canceled")
+
+    async def _input_job(self, fn, *args):
+        # asyncio cancellation alone cannot stop a thread that is typing a multi-line command.
+        job = asyncio.create_task(asyncio.to_thread(fn, *args))
+        try:
+            return await asyncio.shield(job)
+        except asyncio.CancelledError:
+            self._cancel_input.set()
+            try:
+                await asyncio.gather(job, return_exceptions=True)
+            finally:
+                self._cancel_input.clear()
+            raise
 
     def close(self) -> None:
         self.reset_input()
@@ -581,33 +588,21 @@ class LinuxDesktopBackend(BaseBackend):
         except Exception as e:
             print(f"[LINUX] Monitor detect fallback: {e}", flush=True)
 
-    def _placeholder(self) -> bytes:
-        img = Image.new("RGB", (self.width, self.height), (20, 20, 24))
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=75)
-        return buf.getvalue()
-
     def render_jpeg(self) -> bytes:
-        try:
-            if self.wayland:
-                cmd = ["grim", "-t", "jpeg", "-q", "75"]
-                if self.output_name:
-                    cmd.extend(["-o", self.output_name])
-                cmd.append("-")
-                raw = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=1.5)
-                img = Image.open(io.BytesIO(raw))
-                if not self.hyprland:
-                    self.screen_w, self.screen_h = img.size
-                if img.size != (self.width, self.height):
-                    img = img.resize((self.width, self.height), Image.Resampling.BILINEAR)
-                    buf = io.BytesIO()
-                    img.save(buf, format="JPEG", quality=80)
-                    raw = buf.getvalue()
-                self._last_jpeg = raw
+        if not self.wayland:
+            raise OSError("Wayland display and grim are required for Linux capture")
+        cmd = ["grim", "-c", "-t", "jpeg", "-q", "75"]
+        if self.output_name:
+            cmd.extend(["-o", self.output_name])
+        raw = subprocess.check_output([*cmd, "-"], stderr=subprocess.DEVNULL, timeout=1.5)
+        with Image.open(io.BytesIO(raw)) as img:
+            if not self.hyprland:
+                self.screen_w, self.screen_h = img.size
+            if img.size == (self.width, self.height):
                 return raw
-        except Exception as e:
-            print(f"  [LINUX CAPTURE WARN] {e}", flush=True)
-        return self._last_jpeg
+            buf = io.BytesIO()
+            img.resize((self.width, self.height), Image.Resampling.BILINEAR).save(buf, format="JPEG", quality=80)
+            return buf.getvalue()
 
     def _scale(self, x: int, y: int) -> tuple[int, int]:
         sx = self.offset_x + int(round(x * self.screen_w / self.width))
@@ -682,6 +677,7 @@ class LinuxDesktopBackend(BaseBackend):
         for idx, line in enumerate(lines):
             parts = line.split("\t")
             for pidx, part in enumerate(parts):
+                self._check_input()
                 if part:
                     if self.sway or (self.wayland and shutil.which("wtype")):
                         # Allow the compositor to attach the virtual keyboard before its first keystroke.
@@ -692,8 +688,10 @@ class LinuxDesktopBackend(BaseBackend):
                         self._run(["xdotool", "type", "--clearmodifiers", "--", part])
                     else:
                         raise OSError("No typing backend available")
+                self._check_input()
                 if pidx < len(parts) - 1:
                     self._press_key_with_mods("tab", [])
+            self._check_input()
             if idx < len(lines) - 1:
                 self._press_key_with_mods("enter", [])
 
@@ -729,6 +727,7 @@ class LinuxDesktopBackend(BaseBackend):
             if lower in ("enter", "return"):
                 self._wait_for_launcher(require_match=True)
             self._dms_launcher = False
+        self._check_input()
         code = EVDEV_KEYCODES.get(lower)
         if self.devices:
             shifted = key_or_char in SHIFTED or (len(key_or_char) == 1 and key_or_char.isupper())
@@ -772,6 +771,7 @@ class LinuxDesktopBackend(BaseBackend):
     def _wait_for_launcher(self, require_match: bool = False) -> None:
         deadline = time.monotonic() + 1.5
         while True:
+            self._check_input()
             try:
                 status = json.loads(self._run(["dms", "ipc", "call", "island", "status"]))
             except (subprocess.CalledProcessError, json.JSONDecodeError):
@@ -803,6 +803,7 @@ class LinuxDesktopBackend(BaseBackend):
             ["wofi", "--show", "drun"],
         ]
         for argv in launchers:
+            self._check_input()
             if not shutil.which(argv[0]):
                 continue
             self.launcher = subprocess.Popen(argv, stdout=subprocess.DEVNULL)
@@ -849,12 +850,12 @@ class LinuxDesktopBackend(BaseBackend):
             y_obj = cmd.get("y", {})
             nx = int(x_obj["absolute"]) if "absolute" in x_obj else self.cursor_x + int(x_obj.get("relative", 0))
             ny = int(y_obj["absolute"]) if "absolute" in y_obj else self.cursor_y + int(y_obj.get("relative", 0))
-            await asyncio.to_thread(self._move_cursor, nx, ny)
+            await self._input_job(self._move_cursor, nx, ny)
         elif ctype == "computer.click":
             self._dms_launcher = False
             if isinstance(cmd.get("x"), dict) and isinstance(cmd.get("y"), dict):
                 if "absolute" in cmd["x"] and "absolute" in cmd["y"]:
-                    await asyncio.to_thread(self._move_cursor, int(cmd["x"]["absolute"]), int(cmd["y"]["absolute"]))
+                    await self._input_job(self._move_cursor, int(cmd["x"]["absolute"]), int(cmd["y"]["absolute"]))
             btn = cmd.get("button", "left")
             count = int(cmd.get("count") or cmd.get("clicks") or 1)
             if not 1 <= count <= 3:
@@ -862,23 +863,24 @@ class LinuxDesktopBackend(BaseBackend):
 
             def do_click() -> None:
                 for _ in range(count):
+                    self._check_input()
                     self._button(btn, True)
                     self._button(btn, False)
 
-            await asyncio.to_thread(self._with_held_modifiers, do_click)
+            await self._input_job(self._with_held_modifiers, do_click)
         elif ctype == "computer.text":
             txt = str(cmd.get("text") or "")
-            await asyncio.to_thread(self._type_text, txt)
+            await self._input_job(self._type_text, txt)
         elif ctype == "computer.drag":
             frm = cmd.get("from") or {}
             to = cmd.get("to") or cmd
             if "x" not in to and "y" not in to:
-                await asyncio.to_thread(self._button, cmd.get("button", "left"), True)
+                await self._input_job(self._button, cmd.get("button", "left"), True)
                 return "succeeded", None
             if "x" in frm and "y" in frm:
                 fx = int(frm["x"]["absolute"]) if isinstance(frm["x"], dict) else int(frm["x"])
                 fy = int(frm["y"]["absolute"]) if isinstance(frm["y"], dict) else int(frm["y"])
-                await asyncio.to_thread(self._move_cursor, fx, fy)
+                await self._input_job(self._move_cursor, fx, fy)
 
             def target(value, start):
                 if isinstance(value, dict):
@@ -888,23 +890,30 @@ class LinuxDesktopBackend(BaseBackend):
             x, y = self.cursor_x, self.cursor_y
             tx, ty = target(to["x"], x), target(to["y"], y)
             button = cmd.get("button", "left")
-            await asyncio.to_thread(self._button, button, True)
+            await self._input_job(self._button, button, True)
             try:
                 for i in range(1, 9):
                     await asyncio.sleep(0.015)
-                    await asyncio.to_thread(self._move_cursor, round(x + (tx - x) * i / 8), round(y + (ty - y) * i / 8))
+                    await self._input_job(self._move_cursor, round(x + (tx - x) * i / 8), round(y + (ty - y) * i / 8))
             finally:
-                await asyncio.to_thread(self._button, button, False)
+                await self._input_job(self._button, button, False)
         elif ctype == "computer.scroll":
             dx = int(round(float(cmd.get("dx") or cmd.get("delta_x") or 0)))
             dy = int(round(float(cmd.get("dy") or cmd.get("delta_y") or cmd.get("y") or 0)))
             if self.wayland:
-                wx = max(-10, min(10, dx // 40 if abs(dx) >= 40 else dx))
-                wy = max(-10, min(10, dy // 40 if abs(dy) >= 40 else dy))
+
+                def ticks(distance: int) -> int:
+                    if not distance:
+                        return 0
+                    count = min(10, max(1, round(abs(distance) / 40)))
+                    return count if distance > 0 else -count
+
+                wx, wy = ticks(dx), ticks(dy)
                 if self.devices:
-                    self.devices.send("scroll", dx=wx, dy=wy)
+                    # Skydive sends negative Y for down. Wayland uses positive axis values for down.
+                    self.devices.send("scroll", dx=-wx, dy=-wy)
                 else:
-                    await asyncio.to_thread(
+                    await self._input_job(
                         self._with_held_modifiers,
                         lambda: self._ydotool("mousemove", "-w", "--", str(wx), str(wy)),
                     )
@@ -914,7 +923,7 @@ class LinuxDesktopBackend(BaseBackend):
             key = cmd.get("key") or cmd.get("button")
             if key:
                 if key in BUTTONS:
-                    await asyncio.to_thread(self._button, key, True)
+                    await self._input_job(self._button, key, True)
                 elif key not in self.held_modifiers:
                     if self.devices:
                         self.devices.send("modifiers", mods=modifier_mask([*self.held_modifiers, key]))
@@ -922,26 +931,26 @@ class LinuxDesktopBackend(BaseBackend):
         elif ctype == "computer.release":
             key = cmd.get("key") or cmd.get("button")
             if key in BUTTONS:
-                await asyncio.to_thread(self._button, key, False)
+                await self._input_job(self._button, key, False)
             elif key and key in self.held_modifiers:
                 self.held_modifiers.remove(key)
             elif not key:
                 for button in self.held_buttons.copy():
-                    await asyncio.to_thread(self._button, button, False)
+                    await self._input_job(self._button, button, False)
                 self.held_modifiers.clear()
             if self.devices:
                 self.devices.send("modifiers", mods=modifier_mask(self.held_modifiers))
         elif ctype == "computer.press":
             target = cmd.get("character") or cmd.get("key") or ""
             if target:
-                await asyncio.to_thread(self._press_key_with_mods, target, list(self.held_modifiers))
+                await self._input_job(self._press_key_with_mods, target, list(self.held_modifiers))
         elif ctype == "computer.hotkey":
             if cmd.get("name"):
-                await asyncio.to_thread(self._trigger_symbolic_hotkey, str(cmd["name"]))
+                await self._input_job(self._trigger_symbolic_hotkey, str(cmd["name"]))
             else:
                 keys = cmd.get("keys") or []
                 if isinstance(keys, list) and keys:
-                    await asyncio.to_thread(self._press_key_with_mods, str(keys[-1]), [str(k) for k in keys[:-1]])
+                    await self._input_job(self._press_key_with_mods, str(keys[-1]), [str(k) for k in keys[:-1]])
         elif ctype == "computer.sleep":
             dur = float(cmd.get("duration") or cmd.get("seconds") or (cmd.get("ms", 100) / 1000.0))
             await asyncio.sleep(min(max(0.0, dur), 2.0))
@@ -949,7 +958,7 @@ class LinuxDesktopBackend(BaseBackend):
             dur = float(cmd.get("ms", 250)) / 1000.0
             await asyncio.sleep(min(max(0.0, dur), 2.0))
         elif ctype == "computer.inspect":
-            out = await asyncio.to_thread(self._inspect_desktop)
+            out = await self._input_job(self._inspect_desktop)
             return "succeeded", out
         elif ctype == "computer.confirm":
             title = str(cmd.get("title") or cmd.get("text") or "Action confirmation requested")
@@ -1047,12 +1056,14 @@ def build_session(backend: BaseBackend, prompt: str, reasoning_effort: str) -> d
     context = (
         f"You are controlling a {backend.platform_hint}. "
         f"Click coordinates are in image pixels (0..{backend.width}, 0..{backend.height}). "
-        "There is no macOS menu bar. When the task is complete, wait for further instructions."
+        "There is no macOS menu bar. When the task is complete, wait for further instructions. "
+        "Use hangup only when asked to end the session."
     )
     session_obj: dict[str, Any] = {
         "type": "skydive",
         "computer": {
             "platform": "macos",
+            "command_extensions": ["hangup"],
             "reasoning_effort": reasoning_effort,
             "timing": {
                 "sleep_mode": "relative",
@@ -1096,6 +1107,28 @@ async def signal_offer(session: dict[str, Any], sdp: str) -> tuple[int, str]:
             return reply.status, await reply.text()
 
 
+def text_event(text: str) -> dict[str, str]:
+    return {
+        "event_id": f"evt_{uuid.uuid4().hex}",
+        "type": "input.text.append",
+        "text": text,
+        "source": "typed",
+        "submission_id": str(uuid.uuid4()),
+    }
+
+
+async def run_until_first(*coroutines) -> None:
+    tasks = [asyncio.create_task(coro) for coro in coroutines]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def run_poc(args: argparse.Namespace) -> None:
 
     if args.mode == "sandbox":
@@ -1124,6 +1157,7 @@ async def run_poc(args: argparse.Namespace) -> None:
 
     t_start = time.monotonic()
     finished = asyncio.Event()
+    session_ready = asyncio.Event()
     steering_sent = False
 
     async def handle_index(_request: web.Request) -> web.Response:
@@ -1181,23 +1215,30 @@ async def run_poc(args: argparse.Namespace) -> None:
             await active.close()
 
     async def exchange(peer: BrowserPeer | NativePeer) -> None:
-        nonlocal steering_sent
+        readback = Readback() if args.speak_labels else None
+        capture_ready = asyncio.Event()
 
         async def push_frames() -> None:
-            try:
-                while not finished.is_set():
+            failures = 0
+            while not finished.is_set():
+                start = time.monotonic()
+                try:
                     jpg = await asyncio.to_thread(backend.render_jpeg)
-                    await peer.send_bytes(jpg)
-                    await asyncio.sleep(1.0 / args.fps)
-            except asyncio.CancelledError:
-                pass
-            except Exception as e:
-                print(f"[FRAME LOOP ERR] {e}", flush=True)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    capture_ready.clear()
+                    failures += 1
+                    print(f"[CAPTURE] {exc}", flush=True)
+                    if failures >= 3:
+                        raise RuntimeError("Screen capture failed three times, disconnecting") from exc
+                    await asyncio.sleep(0.15)
+                    continue
+                failures = 0
+                await peer.send_bytes(jpg)
+                capture_ready.set()
+                await asyncio.sleep(max(0.0, 1.0 / args.fps - (time.monotonic() - start)))
 
-        frame_task = asyncio.create_task(push_frames())
-        readback = Readback() if args.speak_labels else None
-
-        try:
+        async def receive_events() -> None:
+            nonlocal readback, steering_sent
             async for pkt in peer:
                 kind = pkt.get("kind")
                 if kind == "log":
@@ -1224,11 +1265,14 @@ async def run_poc(args: argparse.Namespace) -> None:
                     etype = ev.get("type")
                     dt = time.monotonic() - t_start
                     if etype == "session.created":
+                        session_ready.set()
                         print(f"[{dt:5.2f}s] [SKYDIVE -> CLIENT] session.created: {raw}", flush=True)
                     elif etype != "telemetry.frame":
                         print(f"[{dt:5.2f}s] [SKYDIVE -> CLIENT] {etype}: {raw[:500]}", flush=True)
 
                     if etype == "session.closed":
+                        if isinstance(peer, NativePeer) and str(ev.get("reason", "")).endswith("_error"):
+                            raise RuntimeError(f"Skydive closed the session ({ev['reason']})")
                         break
                     if etype == "computer.label.updated":
                         lbl = str(ev.get("title") or ev.get("text") or ev.get("label") or "")
@@ -1259,9 +1303,12 @@ async def run_poc(args: argparse.Namespace) -> None:
                             if ctype in ("computer.stop", "computer.hangup"):
                                 saw_stop = True
                             try:
-                                status, out_text = await backend.execute_command(cmd)
+                                if not capture_ready.is_set() and ctype not in ("computer.release", "computer.hangup"):
+                                    status, out_text = "failed", "Waiting for a fresh screen capture"
+                                else:
+                                    status, out_text = await backend.execute_command(cmd)
                             except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError) as exc:
-                                status, out_text = "failed", f"{ctype}: {type(exc).__name__}"
+                                status, out_text = "failed", type(exc).__name__
                             if status != "succeeded":
                                 print(f"[COMMAND FAILED] {ctype}: {out_text}", flush=True)
                                 await peer.send_json({"kind": "failed", "message": f"{ctype}: {out_text}"})
@@ -1304,13 +1351,7 @@ async def run_poc(args: argparse.Namespace) -> None:
                             and not steering_sent
                         ):
                             steering_sent = True
-                            steer_evt = {
-                                "event_id": f"evt_{uuid.uuid4().hex}",
-                                "type": "input.text.append",
-                                "text": args.steer_on_step2,
-                                "source": "typed",
-                                "submission_id": str(uuid.uuid4()),
-                            }
+                            steer_evt = text_event(args.steer_on_step2)
                             write_trace("out", steer_evt)
                             print(
                                 f"[{time.monotonic() - t_start:5.2f}s] [CLIENT -> SKYDIVE] "
@@ -1328,10 +1369,24 @@ async def run_poc(args: argparse.Namespace) -> None:
                             )
                             await asyncio.sleep(0.25)
                             break
+
+        async def check_startup() -> None:
+            try:
+                await asyncio.wait_for(session_ready.wait(), 8)
+            except TimeoutError:
+                raise RuntimeError("No session.created message within 8 seconds") from None
+            await finished.wait()
+
+        try:
+            tasks = [push_frames(), receive_events()]
+            if isinstance(peer, NativePeer):
+                tasks.append(check_startup())
+            if args.interactive:
+                tasks.append(terminal(peer))
+            await run_until_first(*tasks)
         except ConnectionResetError:
             print("[SESSION] Local transport closed", flush=True)
         finally:
-            frame_task.cancel()
             write_trace("end", {"transport": args.transport})
             if isinstance(backend, LinuxDesktopBackend):
                 backend.reset_input()
@@ -1345,7 +1400,6 @@ async def run_poc(args: argparse.Namespace) -> None:
                 backend.overlay.send({"op": "status", "text": ""})
             if readback:
                 await readback.stop()
-            await asyncio.gather(frame_task, return_exceptions=True)
 
     async def handle_overlay_test(_request: web.Request) -> web.Response:
         if not backend.supports_ink:
@@ -1388,6 +1442,29 @@ async def run_poc(args: argparse.Namespace) -> None:
             flush=True,
         )
 
+    async def terminal(peer: NativePeer) -> None:
+        await session_ready.wait()
+        print("[READY] Enter an instruction, /clear to erase drawings, or /quit to disconnect.", flush=True)
+        reader = asyncio.StreamReader()
+        pipe, _ = await asyncio.get_running_loop().connect_read_pipe(
+            lambda: asyncio.StreamReaderProtocol(reader), os.fdopen(os.dup(sys.stdin.fileno()), "rb", buffering=0)
+        )
+        try:
+            while line := await reader.readline():
+                text = line.decode().strip()
+                if text == "/quit":
+                    break
+                if text == "/clear":
+                    if backend.supports_ink:
+                        await backend.execute_command({"type": "annotations.clear"})
+                    continue
+                if text:
+                    event = text_event(text)
+                    write_trace("out", event)
+                    await peer.send_json({"kind": "dc_send", "event": event})
+        finally:
+            pipe.close()
+
     async def run_native() -> None:
         audio = {"mic": args.mic, "play": args.play_audio, "input": args.audio_input, "output": args.audio_output}
         async with native_peer(audio, on_stats) as peer:
@@ -1396,6 +1473,8 @@ async def run_poc(args: argparse.Namespace) -> None:
                 raise RuntimeError(f"Skydive offer failed (HTTP {status})")
             await peer.send_json({"kind": "answer", "sdp": json.loads(text)["transport"]["sdp"]})
             await exchange(peer)
+            if not session_ready.is_set():
+                raise RuntimeError("Connection closed before the session started")
 
     def close_backend() -> None:
         if hasattr(backend, "close"):
@@ -1407,6 +1486,8 @@ async def run_poc(args: argparse.Namespace) -> None:
         try:
             await asyncio.wait_for(run_native(), args.timeout)
         except TimeoutError:
+            if not session_ready.is_set():
+                raise RuntimeError("Timed out before the session started") from None
             print(f"[TIMEOUT] Reached {args.timeout}s", flush=True)
         finally:
             close_backend()
@@ -1492,9 +1573,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--transport",
         choices=["chrome", "rust"],
-        default="chrome",
-        help="WebRTC transport (Rust runs without a browser)",
+        help="WebRTC transport (defaults to Rust when available, Chrome for --ui)",
     )
+    p.add_argument("--interactive", action="store_true", help="Send lines from stdin. /quit or EOF disconnects (Rust)")
     source = p.add_mutually_exclusive_group()
     source.add_argument("--mic", action="store_true", help="Send the default PulseAudio microphone with Rust")
     source.add_argument("--audio-input", metavar="WAV", help="Send 48 kHz mono PCM16 WAV once with Rust")
@@ -1539,6 +1620,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional JSONL file path to record all DataChannel events for debugging",
     )
     args = p.parse_args(argv)
+    if args.transport is None:
+        args.transport = "rust" if not args.ui and shutil.which("freefall-rtc") else "chrome"
+    if args.interactive and args.transport != "rust":
+        p.error("--interactive requires --transport rust")
     if args.transport != "rust" and (args.mic or args.audio_input or args.audio_output or args.play_audio):
         p.error("Headless audio flags require --transport rust")
     if args.audio_output and os.path.exists(args.audio_output):
@@ -1551,6 +1636,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         args.prompt is None
         and args.mode == "sandbox"
         and not args.ui
+        and not args.interactive
         and not args.steer_on_step2
         and not args.mic
         and not args.audio_input
@@ -1564,7 +1650,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.prompt is None:
         args.prompt = (
             "Complete the on-screen task steps in order. Wait after ALL STEPS COMPLETE."
-            if args.mode == "sandbox" and not args.ui and not args.mic and not args.audio_input
+            if args.mode == "sandbox" and not args.ui and not args.interactive and not args.mic and not args.audio_input
             else ""
         )
     return args
@@ -1578,6 +1664,8 @@ def main() -> None:
         asyncio.run(run_poc(args))
     except KeyboardInterrupt:
         pass
+    except (OSError, RuntimeError, KeyError) as exc:
+        raise SystemExit(f"Freefall: {exc}") from None
 
 
 if __name__ == "__main__":

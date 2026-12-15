@@ -86,7 +86,7 @@ function drawPlaceholder(text) {
 }
 
 function updateControls() {
-  const ready = current?.dc?.readyState === 'open';
+  const ready = current?.dc?.readyState === 'open' && current.ready;
   el('connectBtn').disabled = !!current;
   el('disconnectBtn').disabled = !current;
   el('micEnabled').disabled = !!current;
@@ -115,7 +115,7 @@ function closeSession(s, reason, tone = '') {
 }
 
 function send(s, event) {
-  if (!s || current !== s || s.dc?.readyState !== 'open') return false;
+  if (!s || !s.ready || current !== s || s.dc?.readyState !== 'open') return false;
   const value = {event_id:'evt_' + crypto.randomUUID(), ...event};
   s.dc.send(JSON.stringify(value));
   s.ws.send(JSON.stringify({kind:'sent', event:value}));
@@ -134,7 +134,12 @@ function receive(s, data) {
   const event = JSON.parse(data);
   s.ws.send(JSON.stringify({kind:'dc_recv', raw:data}));
   if (event.type === 'telemetry.frame') return;
-  if (event.type === 'computer.commands') {
+  if (event.type === 'session.created') {
+    s.ready = true;
+    clearTimeout(s.deadline);
+    status('Connected');
+    updateControls();
+  } else if (event.type === 'computer.commands') {
     for (const update of event.updates) {
       const c = update.command;
       if (update.op !== 'ready' || !c || c.type === 'computer.text') continue;
@@ -258,8 +263,7 @@ async function connect(s) {
   const dc = s.dc = pc.createDataChannel('', {negotiated: true, id: 0, ordered: true});
   dc.onopen = () => {
     if (s !== current) return;
-    clearTimeout(s.deadline);
-    status('Connected');
+    status('Starting session…');
     s.lastEvent = Date.now();
     updateControls();
     uiLog('[DC] OPEN');
