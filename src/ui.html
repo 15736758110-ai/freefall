@@ -68,7 +68,7 @@ function status(text, tone = '') {
 
 function uiLog(line) {
   const log = el('log');
-  log.textContent = (log.textContent + line + '\n').slice(-60000);
+  log.append(document.createTextNode(line + '\n'));
   log.scrollTop = log.scrollHeight;
   console.log(line);
   if (current && current.ws.readyState === WebSocket.OPEN) {

@@ -30,7 +30,6 @@ pub const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(800);
 const BAR_WIDTH: f32 = 560.0;
 const BAR_HEIGHT_INITIAL: f32 = 163.0;
 const LOG_HEIGHT: f32 = 132.0;
-const MAX_LOG_ENTRIES: usize = 80;
 
 /// Detects two Escape presses within a short window (`Esc Esc` emergency stop).
 #[derive(Clone, Debug)]
@@ -156,21 +155,10 @@ impl BarState {
     }
 
     pub fn push_log(&mut self, kind: LogKind, text: impl Into<String>) {
-        let text = text.into();
-        if text.trim().is_empty() {
-            return;
-        }
-        if self
-            .logs
-            .back()
-            .is_some_and(|last| last.kind == kind && last.text == text)
-        {
-            return;
-        }
-        if self.logs.len() >= MAX_LOG_ENTRIES {
-            self.logs.pop_front();
-        }
-        self.logs.push_back(LogEntry { kind, text });
+        self.logs.push_back(LogEntry {
+            kind,
+            text: text.into(),
+        });
     }
 
     /// Build session `Options` reflecting the bar's current toggles and optional prompt.
@@ -1555,7 +1543,7 @@ mod tests {
     }
 
     #[test]
-    fn bar_state_applies_session_events_and_caps_log() {
+    fn bar_state_applies_session_events_and_keeps_full_log() {
         let opts = Options::parse_from(["freefall", "--bar"]);
         let mut state = BarState::new(opts);
 
@@ -1578,6 +1566,11 @@ mod tests {
         for i in 0..120 {
             state.push_log(LogKind::Status, format!("entry-{i}"));
         }
-        assert_eq!(state.logs.len(), MAX_LOG_ENTRIES);
+        state.push_log(LogKind::Status, "entry-119");
+
+        assert_eq!(state.logs.len(), 124);
+        assert_eq!(state.logs.front().unwrap().text, "Click the settings gear.");
+        assert_eq!(state.logs[122].text, "entry-119");
+        assert_eq!(state.logs[123].text, "entry-119");
     }
 }

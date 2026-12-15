@@ -101,7 +101,8 @@ jobs:
 
       - name: Run tests
         shell: pwsh
-        run: cargo test --locked
+        # The renderer's runtime deadlines assume optimized image processing.
+        run: cargo test --release --locked
 
       - name: Build release binaries
         shell: pwsh
@@ -110,3 +111,12 @@ jobs:
       - name: Smoke test freefall.exe
         shell: pwsh
         run: .\target\release\freefall.exe --help | Out-Null
+
+      - name: Upload Windows binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: freefall-windows-x86_64
+          path: |
+            target/release/freefall.exe
+            target/release/freefall-rtc.exe
+          if-no-files-found: error
