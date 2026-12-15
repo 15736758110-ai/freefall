@@ -33,11 +33,97 @@ from PIL import Image, ImageDraw
 
 
 def load_codex_auth() -> tuple[str, str]:
-    path = os.path.expanduser("~/.codex/auth.json")
+    path = os.path.expanduser(os.environ.get("CODEX_HOME", "~/.codex")) + "/auth.json"
     with open(path, "r", encoding="utf-8") as f:
         auth = json.load(f)
     tokens = auth["tokens"]
     return tokens["access_token"], tokens["account_id"]
+
+
+def probe_environment() -> int:
+    """Check Codex auth, Skydive usage/entitlement endpoints, and local Linux tooling (zero WebRTC usage)."""
+    print("=== Skydive Linux Probe (offline-safe, zero WebRTC usage) ===")
+    ydotool_sock = os.environ.get("YDOTOOL_SOCKET") or (
+        "/run/ydotoold/socket" if os.path.exists("/run/ydotoold/socket") else "(none)"
+    )
+    tools = {
+        "WAYLAND_DISPLAY": os.environ.get("WAYLAND_DISPLAY") or "(unset)",
+        "HYPRLAND": "yes" if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") else "no",
+        "grim": shutil.which("grim") or "(missing)",
+        "hyprctl": shutil.which("hyprctl") or "(missing)",
+        "ydotool": f"{shutil.which('ydotool') or '(missing)'} [socket={ydotool_sock}]",
+        "wtype": shutil.which("wtype") or "(missing)",
+        "dms": shutil.which("dms") or "(missing)",
+        "chrome": shutil.which("google-chrome")
+        or shutil.which("google-chrome-stable")
+        or shutil.which("chromium")
+        or "(missing)",
+    }
+    try:
+        import ctypes
+
+        try:
+            ctypes.CDLL("libgtk-layer-shell.so")
+        except OSError:
+            pass
+        import gi
+
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("GtkLayerShell", "0.1")
+        from gi.repository import GtkLayerShell
+
+        tools["gtk-layer-shell"] = f"ok (supported={GtkLayerShell.is_supported()})"
+    except Exception as e:
+        tools["gtk-layer-shell"] = f"unavailable ({e})"
+
+    for k, v in tools.items():
+        print(f"  {k:16s}: {v}")
+
+    try:
+        access_token, account_id = load_codex_auth()
+    except Exception as e:
+        print(f"\n[AUTH ERR] Could not load Codex auth: {e}")
+        return 1
+
+    print(f"\n  Codex account   : {account_id}")
+    base_headers = {
+        "Authorization": f"Bearer {access_token}",
+        "ChatGPT-Account-ID": account_id,
+        "Accept": "application/json",
+        "User-Agent": "Skydive/1.0 (macOS) SkydiveEvents/1",
+        "OAI-Client-Version": "26.1213.1002518",
+    }
+    for label, url, extra in [
+        ("wham/usage", "https://chatgpt.com/backend-api/wham/usage", {}),
+        ("tbo/primary", "https://chatgpt.com/backend-api/tbo/primary", {"X-OpenAI-Product-Sku": "aeon"}),
+    ]:
+        req = urllib.request.Request(url, headers={**base_headers, **extra})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                if label == "wham/usage":
+                    rl = data.get("rate_limit") or {}
+                    pw = rl.get("primary_window") or {}
+                    credits_info = data.get("credits") or {}
+                    print(
+                        f"  {label:16s}: plan={data.get('plan_type')} "
+                        f"used={pw.get('used_percent')}% "
+                        f"limit_reached={rl.get('limit_reached')} "
+                        f"balance={credits_info.get('balance')}"
+                    )
+                else:
+                    sel = data.get("selection") or {}
+                    prof = data.get("profile") or {}
+                    print(
+                        f"  {label:16s}: available={sel.get('available')} "
+                        f"profile={prof.get('display_name')} "
+                        f"aeon_id={sel.get('aeon_id')}"
+                    )
+        except urllib.error.HTTPError as e:
+            print(f"  {label:16s}: HTTP {e.code} {e.read().decode('utf-8', errors='replace')[:200]}")
+        except Exception as e:
+            print(f"  {label:16s}: ERROR {e}")
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -278,10 +364,13 @@ DRAWING_SHORT_TYPES = {
     "fill",
     "line",
     "circle",
+    "arc",
+    "angle",
     "polyline",
     "platter",
     "label",
     "clear",
+    "ink",
     "pen2",
     "pen3",
     "pen4",
@@ -374,7 +463,8 @@ class LinuxDesktopBackend(BaseBackend):
 
         self.platform_hint = (
             f"{self.width}x{self.height} Linux desktop (Hyprland/Wayland, native {self.screen_w}x{self.screen_h}; "
-            "use Ctrl for shortcuts like copy/paste/new-tab, spotlight opens the app launcher, no macOS menu bar)"
+            "use Ctrl for shortcuts like copy/paste/new-tab, use computer.hotkey name=spotlight to open the app "
+            "launcher, no macOS menu bar; on-screen drawing overlays like box/rect/label/line/fill/clear are visible)"
             if self.hyprland
             else f"{self.width}x{self.height} Linux desktop ({'Wayland' if self.wayland else 'X11'})"
         )
@@ -384,9 +474,9 @@ class LinuxDesktopBackend(BaseBackend):
         if self.overlay:
             self.overlay.close()
 
-    def set_status(self, text: str) -> None:
+    def set_status(self, text: str, tone: str = "info") -> None:
         if self.overlay:
-            self.overlay.send({"op": "status", "text": text})
+            self.overlay.send({"op": "status", "text": text, "tone": tone})
 
     def _detect_hyprland_monitor(self) -> None:
         try:
@@ -474,12 +564,46 @@ class LinuxDesktopBackend(BaseBackend):
     def _type_text(self, text: str) -> None:
         if not text:
             return
-        if shutil.which("wtype"):
-            self._run(["wtype", "--", text])
-        elif shutil.which("ydotool"):
-            self._ydotool("type", "--key-delay", "1", "--", text)
-        elif shutil.which("xdotool"):
-            self._run(["xdotool", "type", "--clearmodifiers", "--", text])
+        # Split on newlines/tabs so enter/tab become real key presses instead of raw control chars
+        lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        for idx, line in enumerate(lines):
+            parts = line.split("\t")
+            for pidx, part in enumerate(parts):
+                if part:
+                    if shutil.which("wtype"):
+                        self._run(["wtype", "--", part])
+                    elif shutil.which("ydotool"):
+                        self._ydotool("type", "--key-delay", "1", "--", part)
+                    elif shutil.which("xdotool"):
+                        self._run(["xdotool", "type", "--clearmodifiers", "--", part])
+                if pidx < len(parts) - 1:
+                    self._press_key_with_mods("tab", [])
+            if idx < len(lines) - 1:
+                self._press_key_with_mods("enter", [])
+
+    def _with_held_modifiers(self, fn: Any) -> None:
+        mod_codes = [EVDEV_KEYCODES[m.lower()] for m in self.held_modifiers if m.lower() in EVDEV_KEYCODES]
+        if mod_codes and self.wayland and shutil.which("ydotool"):
+            self._ydotool("key", *[f"{mc}:1" for mc in mod_codes])
+            try:
+                fn()
+            finally:
+                self._ydotool("key", *[f"{mc}:0" for mc in reversed(mod_codes)])
+        else:
+            fn()
+
+    def _inspect_desktop(self) -> str:
+        info = [f"display={self.screen_w}x{self.screen_h}", f"stream={self.width}x{self.height}"]
+        if self.hyprland:
+            try:
+                raw = subprocess.check_output(["hyprctl", "activewindow", "-j"], stderr=subprocess.DEVNULL, timeout=1.5)
+                win = json.loads(raw)
+                if win:
+                    info.append(f"active_class={win.get('class', '')}")
+                    info.append(f"active_title={win.get('title', '')}")
+            except Exception:
+                pass
+        return "; ".join(info)
 
     def _press_key_with_mods(self, key_or_char: str, mods: list[str]) -> None:
         # Use kernel uinput (`ydotool key`) whenever modifiers are held or it's a named key
@@ -551,8 +675,12 @@ class LinuxDesktopBackend(BaseBackend):
             count = int(cmd.get("count") or cmd.get("clicks") or 1)
             if self.wayland:
                 code = {"left": "0xC0", "right": "0xC1", "middle": "0xC2"}.get(btn, "0xC0")
-                for _ in range(max(1, count)):
-                    await asyncio.to_thread(self._ydotool, "click", code)
+
+                def do_click() -> None:
+                    for _ in range(max(1, count)):
+                        self._ydotool("click", code)
+
+                await asyncio.to_thread(self._with_held_modifiers, do_click)
             elif shutil.which("xdotool"):
                 code = {"left": "1", "middle": "2", "right": "3"}.get(btn, "1")
                 await asyncio.to_thread(self._run, ["xdotool", "click", "--repeat", str(max(1, count)), code])
@@ -581,7 +709,10 @@ class LinuxDesktopBackend(BaseBackend):
             if self.wayland:
                 wx = max(-10, min(10, dx // 40 if abs(dx) >= 40 else dx))
                 wy = max(-10, min(10, dy // 40 if abs(dy) >= 40 else dy))
-                await asyncio.to_thread(self._ydotool, "mousemove", "-w", "--", str(wx), str(wy))
+                await asyncio.to_thread(
+                    self._with_held_modifiers,
+                    lambda: self._ydotool("mousemove", "-w", "--", str(wx), str(wy)),
+                )
         elif ctype == "computer.hold":
             key = cmd.get("key") or cmd.get("button")
             if key:
@@ -612,7 +743,18 @@ class LinuxDesktopBackend(BaseBackend):
                     await asyncio.to_thread(self._press_key_with_mods, str(keys[-1]), [str(k) for k in keys[:-1]])
         elif ctype == "computer.sleep":
             dur = float(cmd.get("duration") or cmd.get("seconds") or (cmd.get("ms", 100) / 1000.0))
-            await asyncio.sleep(min(dur, 2.0))
+            await asyncio.sleep(min(max(0.0, dur), 2.0))
+        elif ctype == "computer.wait":
+            dur = float(cmd.get("ms", 250)) / 1000.0
+            await asyncio.sleep(min(max(0.0, dur), 2.0))
+        elif ctype == "computer.inspect":
+            out = await asyncio.to_thread(self._inspect_desktop)
+            return "succeeded", out
+        elif ctype == "computer.confirm":
+            title = str(cmd.get("title") or cmd.get("text") or "Action confirmation requested")
+            self.set_status(f"Confirm: {title}", tone="warn")
+        elif ctype == "computer.confirm.cancel":
+            self.set_status("")
         return "succeeded", None
 
 
@@ -679,7 +821,10 @@ class AndroidAdbBackend(BaseBackend):
 # ---------------------------------------------------------------------------
 
 
-def build_html(width: int, height: int, use_mic: bool) -> str:
+def build_html(width: int, height: int, use_mic: bool, auto_connect: bool = True) -> str:
+    init_status = "Connecting..." if auto_connect else "Disconnected (click Connect to start)"
+    init_btn_text = "Disconnect" if auto_connect else "Connect"
+    init_btn_class = "danger" if auto_connect else ""
     return f"""<!doctype html>
 <html>
 <head>
@@ -688,28 +833,34 @@ def build_html(width: int, height: int, use_mic: bool) -> str:
 <style>
   body {{ background:#111; color:#eee; font-family:monospace; margin:16px; }}
   canvas {{ border:1px solid #444; max-width:100%; height:auto; display:block; }}
-  #topbar {{ display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:10px; }}
+  #topbar {{ display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-bottom:10px; }}
   #statusPill {{
     padding:6px 12px; border-radius:999px; background:#1c2430;
     border:1px solid #39a; color:#8ef; font-weight:bold;
   }}
+  #statusPill.warn {{ background:#332611; border-color:#ea2; color:#fd6; }}
+  #statusPill.error {{ background:#341414; border-color:#e44; color:#f99; }}
   #audioStats {{ font-size:12px; color:#aaa; }}
   #controls {{ margin:12px 0; display:flex; gap:8px; }}
   input {{ flex:1; padding:8px; background:#222; color:#fff; border:1px solid #555; }}
   button {{ padding:8px 14px; background:#2a8; color:#fff; border:none; cursor:pointer; border-radius:4px; }}
   button.danger {{ background:#c33; }}
   button.secondary {{ background:#445; }}
+  button:disabled {{ opacity:0.45; cursor:not-allowed; }}
   pre {{ background:#1a1a1a; padding:10px; max-height:240px; overflow:auto; font-size:12px; }}
 </style>
 </head>
 <body>
 <div id="topbar">
   <strong>Skydive Linux ({width}x{height})</strong>
-  <span id="statusPill">Connecting...</span>
+  <span id="statusPill">{init_status}</span>
   <audio id="remoteAudio" controls autoplay style="height:28px;"></audio>
-  <span id="audioStats">rx audio: 0 pkts</span>
+  <span id="audioStats">idle</span>
   <button id="unmuteBtn" class="secondary" style="display:none;">Enable Audio</button>
-  <button id="connBtn" class="danger">Disconnect</button>
+  <button id="muteMicBtn" class="secondary" disabled>Mute Mic</button>
+  <button id="clearAudioBtn" class="secondary" disabled>Interrupt Audio</button>
+  <button id="clearOverlayBtn" class="secondary" disabled>Clear Overlay</button>
+  <button id="connBtn" class="{init_btn_class}">{init_btn_text}</button>
 </div>
 <canvas id="screen" width="{width}" height="{height}"></canvas>
 <div id="controls">
@@ -718,7 +869,9 @@ def build_html(width: int, height: int, use_mic: bool) -> str:
 </div>
 <pre id="log"></pre>
 <script>
-const W = {width}, H = {height}, USE_MIC = {"true" if use_mic else "false"};
+const W = {width}, H = {height};
+const USE_MIC = {"true" if use_mic else "false"};
+const AUTO_CONNECT = {"true" if auto_connect else "false"};
 const canvas = document.getElementById('screen');
 const ctx = canvas.getContext('2d');
 const logEl = document.getElementById('log');
@@ -726,17 +879,30 @@ const statusPill = document.getElementById('statusPill');
 const audioEl = document.getElementById('remoteAudio');
 const audioStatsEl = document.getElementById('audioStats');
 const unmuteBtn = document.getElementById('unmuteBtn');
+const muteMicBtn = document.getElementById('muteMicBtn');
+const clearAudioBtn = document.getElementById('clearAudioBtn');
+const clearOverlayBtn = document.getElementById('clearOverlayBtn');
 const connBtn = document.getElementById('connBtn');
 
 let ws = null;
 let dc = null;
 let pc = null;
+let micTrack = null;
 let localTracks = [];
 let timers = [];
 let connected = false;
+let lastRxMs = 0;
+
+function setStatus(text, tone) {{
+  statusPill.textContent = text;
+  statusPill.className = tone || '';
+}}
 
 function uiLog(line) {{
   logEl.textContent += line + '\\n';
+  if (logEl.textContent.length > 60000) {{
+    logEl.textContent = logEl.textContent.slice(-40000);
+  }}
   logEl.scrollTop = logEl.scrollHeight;
   console.log(line);
   if (ws && ws.readyState === WebSocket.OPEN) {{
@@ -744,14 +910,22 @@ function uiLog(line) {{
   }}
 }}
 
-function cleanup(reason) {{
+function setActiveControls(active) {{
+  muteMicBtn.disabled = !active || !micTrack;
+  clearAudioBtn.disabled = !active;
+  clearOverlayBtn.disabled = !active;
+}}
+
+function cleanup(reason, tone) {{
   connected = false;
+  lastRxMs = 0;
   for (const t of timers) clearInterval(t);
   timers = [];
   for (const tr of localTracks) {{
     try {{ tr.stop(); }} catch {{}}
   }}
   localTracks = [];
+  micTrack = null;
   if (dc) {{
     try {{ dc.close(); }} catch {{}}
     dc = null;
@@ -765,13 +939,18 @@ function cleanup(reason) {{
     ws = null;
   }}
   audioEl.srcObject = null;
-  statusPill.textContent = reason || 'Disconnected';
-  connBtn.textContent = 'Reconnect';
+  unmuteBtn.style.display = 'none';
+  muteMicBtn.textContent = 'Mute Mic';
+  setActiveControls(false);
+  audioStatsEl.textContent = 'idle';
+  setStatus(reason || 'Disconnected', tone || '');
+  connBtn.textContent = 'Connect';
   connBtn.className = '';
 }}
 
 async function tryPlayAudio() {{
   try {{
+    audioEl.muted = false;
     await audioEl.play();
     unmuteBtn.style.display = 'none';
   }} catch (err) {{
@@ -780,6 +959,29 @@ async function tryPlayAudio() {{
   }}
 }}
 unmuteBtn.onclick = () => tryPlayAudio();
+
+muteMicBtn.onclick = () => {{
+  if (!micTrack) return;
+  micTrack.enabled = !micTrack.enabled;
+  muteMicBtn.textContent = micTrack.enabled ? 'Mute Mic' : 'Unmute Mic';
+  uiLog(micTrack.enabled ? '[AUDIO] Mic unmuted' : '[AUDIO] Mic muted');
+}};
+
+clearAudioBtn.onclick = () => {{
+  if (!dc || dc.readyState !== 'open') return;
+  dc.send(JSON.stringify({{ event_id: 'evt_' + crypto.randomUUID(), type: 'audio_clear' }}));
+  uiLog('[USER] Sent audio_clear');
+}};
+
+clearOverlayBtn.onclick = () => {{
+  if (ws && ws.readyState === WebSocket.OPEN) {{
+    ws.send(JSON.stringify({{ kind: 'clear_overlay' }}));
+  }}
+  if (dc && dc.readyState === 'open') {{
+    dc.send(JSON.stringify({{ event_id: 'evt_' + crypto.randomUUID(), type: 'annotations.clear' }}));
+  }}
+  uiLog('[USER] Cleared overlay');
+}};
 
 async function start() {{
   cleanup('Connecting...');
@@ -790,7 +992,7 @@ async function start() {{
   await new Promise((res, rej) => {{ ws.onopen = res; ws.onerror = rej; }});
   ws.binaryType = 'arraybuffer';
   ws.onclose = () => {{
-    if (pc || dc) cleanup('Server stopped');
+    if (pc || dc) cleanup('Server stopped', 'warn');
   }};
 
   let latestBitmap = null;
@@ -825,6 +1027,7 @@ async function start() {{
       audio: {{ sampleRate: 48000, channelCount: 2, echoCancellation: true, noiseSuppression: true }}
     }});
     audioTrack = mic.getAudioTracks()[0];
+    micTrack = audioTrack;
     localTracks.push(audioTrack);
     uiLog('[AUDIO] Using live microphone: ' + audioTrack.label);
   }} else {{
@@ -850,7 +1053,9 @@ async function start() {{
   dc = pc.createDataChannel('', {{ negotiated: true, id: 0, ordered: true }});
   dc.onopen = () => {{
     connected = true;
-    statusPill.textContent = 'Connected';
+    lastRxMs = Date.now();
+    setStatus('Connected');
+    setActiveControls(true);
     uiLog('[DC] OPEN');
     ws.send(JSON.stringify({{ kind: 'dc_open' }}));
   }};
@@ -859,19 +1064,32 @@ async function start() {{
     if (ws && ws.readyState === WebSocket.OPEN) {{
       ws.send(JSON.stringify({{ kind: 'dc_closed' }}));
     }}
-    statusPill.textContent = 'Closed';
+    if (connected) cleanup('Closed', 'warn');
   }};
   dc.onmessage = (e) => {{
+    lastRxMs = Date.now();
     if (ws && ws.readyState === WebSocket.OPEN) {{
       ws.send(JSON.stringify({{ kind: 'dc_recv', raw: e.data }}));
     }}
     try {{
       const ev = JSON.parse(e.data);
+      if (ev.type === 'telemetry.frame') return;
       if (ev.type === 'computer.label.updated') {{
         const lbl = ev.title || ev.text || ev.label || '';
-        if (lbl) statusPill.textContent = lbl;
+        if (lbl) setStatus(lbl);
+      }} else if (ev.type === 'computer.safety.started') {{
+        setStatus('Safety check...', 'warn');
+      }} else if (ev.type === 'computer.safety.finished') {{
+        const outcome = ev.outcome || 'done';
+        setStatus('Safety: ' + outcome, outcome === 'blocked' ? 'error' : '');
+      }} else if (ev.type === 'error') {{
+        setStatus('Error: ' + (ev.code || ev.message || 'unknown'), 'error');
+      }} else if (ev.type === 'session.closed') {{
+        uiLog('[SKYDIVE] session.closed: ' + e.data);
+        cleanup('Session closed: ' + (ev.reason || 'done'), 'warn');
+        return;
       }}
-      uiLog('[SKYDIVE] ' + ev.type + ': ' + e.data.slice(0, 300));
+      uiLog('[SKYDIVE] ' + ev.type + ': ' + e.data.slice(0, 400));
     }} catch {{
       uiLog('[SKYDIVE] ' + String(e.data).slice(0, 300));
     }}
@@ -887,11 +1105,10 @@ async function start() {{
   pc.onconnectionstatechange = () => {{
     uiLog('[PC] state=' + pc.connectionState);
     if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {{
-      statusPill.textContent = 'PC ' + pc.connectionState;
+      setStatus('PC ' + pc.connectionState, 'error');
     }}
   }};
 
-  // Poll WebRTC inbound/outbound audio stats every 1s so we can see if Skydive sends voice audio
   timers.push(setInterval(async () => {{
     if (!pc) return;
     try {{
@@ -906,7 +1123,9 @@ async function start() {{
         }}
       }});
       const energy = rxEnergy.toFixed(3);
-      audioStatsEl.textContent = `mic tx: ${{txPkts}} pkts | skydive rx: ${{rxPkts}} pkts (energy=${{energy}})`;
+      const ago = lastRxMs ? `${{((Date.now() - lastRxMs) / 1000).toFixed(0)}}s` : '-';
+      audioStatsEl.textContent =
+        `mic tx: ${{txPkts}} pkts | skydive rx: ${{rxPkts}} pkts (energy=${{energy}}) | last ev: ${{ago}}`;
     }} catch {{}}
   }}, 1000));
 
@@ -926,7 +1145,7 @@ async function start() {{
   const text = await resp.text();
   if (!resp.ok) {{
     uiLog('[OFFER ERR] ' + resp.status + ' ' + text);
-    statusPill.textContent = 'Offer Error ' + resp.status;
+    cleanup('Offer Error ' + resp.status, 'error');
     return;
   }}
   const ans = JSON.parse(text);
@@ -956,14 +1175,19 @@ connBtn.onclick = () => {{
     cleanup('Disconnected');
     uiLog('[USER] Disconnected');
   }} else {{
-    start().catch(err => uiLog('[FATAL] ' + (err.stack || err)));
+    start().catch(err => {{
+      uiLog('[FATAL] ' + (err.stack || err));
+      cleanup('Connection failed', 'error');
+    }});
   }}
 }};
 document.getElementById('promptInput').addEventListener('keydown', (e) => {{
   if (e.key === 'Enter') sendPrompt();
 }});
 
-start().catch(err => uiLog('[FATAL] ' + (err.stack || err)));
+if (AUTO_CONNECT) {{
+  start().catch(err => uiLog('[FATAL] ' + (err.stack || err)));
+}}
 </script>
 </body>
 </html>"""
@@ -986,12 +1210,34 @@ async def run_poc(args: argparse.Namespace) -> None:
     else:
         raise ValueError(f"Unknown mode: {args.mode}")
 
+    trace_fp = open(args.trace, "a", encoding="utf-8") if args.trace else None
+
+    def write_trace(direction: str, payload: Any) -> None:
+        if not trace_fp:
+            return
+        try:
+            trace_fp.write(json.dumps({"ts": time.time(), "dir": direction, "event": payload}) + "\n")
+            trace_fp.flush()
+        except Exception:
+            pass
+
     t_start = time.monotonic()
     finished = asyncio.Event()
     steering_sent = False
 
     async def handle_index(_request: web.Request) -> web.Response:
-        return web.Response(text=build_html(backend.width, backend.height, use_mic=args.ui), content_type="text/html")
+        auto_connect = (not args.ui) or args.auto_connect
+        return web.Response(
+            text=build_html(backend.width, backend.height, use_mic=args.ui, auto_connect=auto_connect),
+            content_type="text/html",
+        )
+
+    def _post_offer_sync(req: urllib.request.Request) -> tuple[int, str]:
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                return resp.status, resp.read().decode("utf-8")
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode("utf-8")
 
     async def handle_offer(request: web.Request) -> web.Response:
         body = await request.json()
@@ -1042,13 +1288,8 @@ async def run_poc(args: argparse.Namespace) -> None:
                 "OAI-Client-Version": "26.1213.1002518",
             },
         )
-        try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                return web.Response(
-                    status=resp.status, text=resp.read().decode("utf-8"), content_type="application/json"
-                )
-        except urllib.error.HTTPError as e:
-            return web.Response(status=e.code, text=e.read().decode("utf-8"), content_type="application/json")
+        status, text = await asyncio.to_thread(_post_offer_sync, req)
+        return web.Response(status=status, text=text, content_type="application/json")
 
     async def handle_ws(request: web.Request) -> web.WebSocketResponse:
         nonlocal steering_sent
@@ -1076,20 +1317,38 @@ async def run_poc(args: argparse.Namespace) -> None:
                 kind = pkt.get("kind")
                 if kind == "log":
                     print(pkt["message"], flush=True)
+                elif kind == "clear_overlay":
+                    if hasattr(backend, "overlay") and backend.overlay:
+                        backend.overlay.send({"op": "clear"})
                 elif kind == "dc_closed":
                     if not args.ui:
                         finished.set()
                 elif kind == "dc_recv":
                     raw = pkt["raw"]
                     ev = json.loads(raw)
+                    write_trace("in", ev)
                     etype = ev.get("type")
                     dt = time.monotonic() - t_start
-                    print(f"[{dt:5.2f}s] [SKYDIVE -> CLIENT] {etype}: {raw[:500]}", flush=True)
+                    if etype == "session.created":
+                        print(f"[{dt:5.2f}s] [SKYDIVE -> CLIENT] session.created: {raw}", flush=True)
+                    elif etype != "telemetry.frame":
+                        print(f"[{dt:5.2f}s] [SKYDIVE -> CLIENT] {etype}: {raw[:500]}", flush=True)
 
                     if etype == "computer.label.updated":
                         lbl = str(ev.get("title") or ev.get("text") or ev.get("label") or "")
                         if hasattr(backend, "set_status"):
                             backend.set_status(lbl)
+                    elif etype == "computer.safety.started":
+                        if hasattr(backend, "set_status"):
+                            backend.set_status("Safety check...", tone="warn")
+                    elif etype == "computer.safety.finished":
+                        outcome = str(ev.get("outcome") or "")
+                        if hasattr(backend, "set_status"):
+                            if outcome == "blocked":
+                                expl = str(ev.get("explanation") or "Action blocked")
+                                backend.set_status(f"Blocked: {expl}", tone="error")
+                            else:
+                                backend.set_status("")
                     elif etype == "annotations.clear":
                         if hasattr(backend, "overlay") and backend.overlay:
                             backend.overlay.send({"op": "clear"})
@@ -1124,6 +1383,7 @@ async def run_poc(args: argparse.Namespace) -> None:
                                 "results": results,
                                 "held_modifiers": list(getattr(backend, "held_modifiers", [])),
                             }
+                            write_trace("out", ack)
                             print(
                                 f"[{time.monotonic() - t_start:5.2f}s] [CLIENT -> SKYDIVE] "
                                 f"computer.command.results ({len(results)} cmds)",
@@ -1145,6 +1405,7 @@ async def run_poc(args: argparse.Namespace) -> None:
                                 "source": "typed",
                                 "submission_id": str(uuid.uuid4()),
                             }
+                            write_trace("out", steer_evt)
                             print(
                                 f"[{time.monotonic() - t_start:5.2f}s] [CLIENT -> SKYDIVE] "
                                 f"input.text.append: {args.steer_on_step2!r}",
@@ -1177,45 +1438,49 @@ async def run_poc(args: argparse.Namespace) -> None:
     print(f"[SERVER] Skydive Linux PoC listening on {url} (mode={args.mode})", flush=True)
 
     proc = None
-    if args.ui:
-        print(f"[UI] Open {url} in Chrome to use live voice + text + video!", flush=True)
-        await finished.wait()
-    else:
-        chrome = shutil.which("google-chrome") or shutil.which("google-chrome-stable") or shutil.which("chromium")
-        if not chrome:
-            raise RuntimeError("No Chrome/Chromium binary found in PATH")
-        proc = subprocess.Popen(
-            [
-                chrome,
-                "--headless=new",
-                "--no-sandbox",
-                "--disable-gpu-sandbox",
-                "--autoplay-policy=no-user-gesture-required",
-                "--use-fake-ui-for-media-stream",
-                url,
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        try:
-            await asyncio.wait_for(finished.wait(), timeout=args.timeout)
-        except asyncio.TimeoutError:
-            print(f"[TIMEOUT] Reached {args.timeout}s", flush=True)
-        finally:
-            if proc:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3)
-                except Exception:
-                    proc.kill()
-
-    if hasattr(backend, "close"):
-        backend.close()
-    await runner.cleanup()
+    try:
+        if args.ui:
+            print(f"[UI] Open {url} in Chrome and click Connect to start a live session.", flush=True)
+            await finished.wait()
+        else:
+            chrome = shutil.which("google-chrome") or shutil.which("google-chrome-stable") or shutil.which("chromium")
+            if not chrome:
+                raise RuntimeError("No Chrome/Chromium binary found in PATH")
+            proc = subprocess.Popen(
+                [
+                    chrome,
+                    "--headless=new",
+                    "--no-sandbox",
+                    "--disable-gpu-sandbox",
+                    "--autoplay-policy=no-user-gesture-required",
+                    "--use-fake-ui-for-media-stream",
+                    url,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                await asyncio.wait_for(finished.wait(), timeout=args.timeout)
+            except asyncio.TimeoutError:
+                print(f"[TIMEOUT] Reached {args.timeout}s", flush=True)
+            finally:
+                if proc:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except Exception:
+                        proc.kill()
+    finally:
+        if hasattr(backend, "close"):
+            backend.close()
+        if trace_fp:
+            trace_fp.close()
+        await runner.cleanup()
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Skydive Linux/Android WebRTC PoC")
+    p.add_argument("--probe", action="store_true", help="Check auth, usage quota, and Linux tools (no live session)")
     p.add_argument("--mode", choices=["sandbox", "linux", "android"], default="sandbox")
     p.add_argument(
         "--prompt",
@@ -1234,6 +1499,11 @@ def main() -> None:
         "--ui", action="store_true", help="Keep server open so you can open it in Chrome with real mic/audio"
     )
     p.add_argument(
+        "--auto-connect",
+        action="store_true",
+        help="Auto-connect immediately on page load in --ui mode (default waits for Connect button click)",
+    )
+    p.add_argument(
         "--live-input",
         action="store_true",
         help="Actually inject mouse/keyboard events in linux/android modes (default is dry-run)",
@@ -1243,8 +1513,18 @@ def main() -> None:
         action="store_true",
         help="Disable the transparent Wayland layer-shell annotation overlay",
     )
+    p.add_argument(
+        "--trace",
+        default="",
+        help="Optional JSONL file path to record all DataChannel events for debugging",
+    )
     args = p.parse_args()
-    asyncio.run(run_poc(args))
+    if args.probe:
+        raise SystemExit(probe_environment())
+    try:
+        asyncio.run(run_poc(args))
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == "__main__":
