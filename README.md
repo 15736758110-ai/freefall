@@ -34,7 +34,9 @@ Open the printed loopback URL in Chrome or Chromium. **Test Overlay** and **Clea
 nix run . -- --mode linux --live-input --mic --interactive --timeout 300
 ```
 
-Only add `--live-input` when you want Skydive to take actions on that desktop. It can interact with other windows and signed-in apps. The same flag works with `--ui`. To draw inside a paint app with the annotation layer disabled, add `--no-overlay`.
+Only add `--live-input` when you want Skydive to take actions on that desktop. It can interact with other windows and signed-in apps. Commands can arrive while you are still speaking. In one sandbox test the model clicked a button while hearing a request to label it. **Leave live input off for overlay-only guidance.** Linux and Android enforce that setting locally.
+
+The same flag works with `--ui`. To draw inside a paint app with the annotation layer disabled, add `--no-overlay`.
 
 - **Linux** uses grim for capture and draws directly on a Wayland layer-shell surface. On Hyprland it targets the output focused at startup. Live control uses hyprctl, wtype, ydotool with a running ydotoold, and the DMS launcher or a fallback such as fuzzel. Sway uses a compositor-scoped Rust input helper. The Sway tests use one display.
 - **Sandbox** is the default mode. `nix run .` starts a real service session against a generated two-button task without sharing the desktop. With `--ui`, `--mic` or `--interactive`, the sandbox starts without task instructions and waits for your request. Disconnecting resets its buttons, text and ink.

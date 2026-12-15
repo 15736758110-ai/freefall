@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageOps
@@ -166,7 +166,7 @@ def check_label(mask, label, expected):
     require(bounds, "No visible label")
     actual = ocr(ImageOps.invert(region.crop(bounds)))
     require(actual.upper() == expected.upper(), f"Expected label {expected!r}, OCR saw {actual!r}")
-    print(f"Four cyan edges and label {actual!r} verified on screen", flush=True)
+    print(f"Verified label {actual!r} on screen", flush=True)
 
 
 def read_line(frame):
@@ -178,6 +178,39 @@ def read_line(frame):
 
 def read_result(frame):
     return ocr(frame.crop((1100, 61, 1265, 103)).convert("L"))
+
+
+@asynccontextmanager
+async def replay(*args):
+    driver = await asyncio.create_subprocess_exec(
+        ROOT / "target/release/examples/replay",
+        *args,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+    )
+
+    async def perform(command):
+        driver.stdin.write(json.dumps(command).encode() + b"\n")
+        await driver.stdin.drain()
+        async with asyncio.timeout(15):
+            while line := await driver.stdout.readline():
+                if line.startswith(b"{"):
+                    result = json.loads(line)
+                    require(result["ok"], f"{command}: {result.get('error')}")
+                    return
+                print(line.decode().rstrip(), flush=True)
+        raise RuntimeError(f"Replay exited before replying to {command}")
+
+    try:
+        yield perform
+    finally:
+        driver.stdin.close()
+        try:
+            require(await asyncio.wait_for(driver.wait(), 4) == 0, "Replay failed")
+        except TimeoutError:
+            driver.kill()
+            await driver.wait()
+            raise
 
 
 async def offline(output):
@@ -196,25 +229,7 @@ async def offline(output):
         "points": ["160,250"],
         "text": "Hello World",
     }
-    driver = await asyncio.create_subprocess_exec(
-        ROOT / "target/release/examples/replay",
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-    )
-
-    async def perform(command):
-        driver.stdin.write(json.dumps(command).encode() + b"\n")
-        await driver.stdin.drain()
-        async with asyncio.timeout(15):
-            while line := await driver.stdout.readline():
-                if line.startswith(b"{"):
-                    result = json.loads(line)
-                    require(result["ok"], f"{command}: {result.get('error')}")
-                    return
-                print(line.decode().rstrip(), flush=True)
-        raise RuntimeError(f"Replay exited before replying to {command}")
-
-    try:
+    async with replay("--live-input") as perform:
         for i, app in enumerate(APPS, 1):
             run("swaymsg", "workspace", str(i))
             await perform({"type": "computer.hotkey", "name": "spotlight"})
@@ -290,14 +305,29 @@ async def offline(output):
         await asyncio.sleep(0.15)
         diff = ImageChops.difference(capture(), before)
         require(not diff.crop((130, 240, 500, 460)).getbbox(), "Clear left marks")
-    finally:
-        driver.stdin.close()
-        try:
-            require(await asyncio.wait_for(driver.wait(), 4) == 0, "Replay failed")
-        except TimeoutError:
-            driver.kill()
-            await driver.wait()
-            raise
+
+    # Let GTK repaint after the live replay's virtual pointer disappears.
+    await asyncio.sleep(0.35)
+    baseline = capture()
+    baseline.save(output / "before-overlay-only.png")
+    async with replay() as perform:
+        await perform({"type": "computer.move", "x": {"absolute": 310}, "y": {"absolute": 360}})
+        await perform({"type": "computer.click", "button": "left"})
+        willow = {**label, "points": ["190,315"], "size": 58, "text": "WILLOW"}
+        await perform(willow)
+        await perform({"type": "computer.text", "text": "97"})
+        await perform({"type": "computer.press", "key": "enter"})
+        await asyncio.sleep(0.2)
+        frame = capture()
+        frame.save(output / "overlay-only.png")
+        check_label(cyan(frame), willow, "WILLOW")
+        require(read_result(frame) == "102", "Overlay-only input changed the calculator")
+    await asyncio.sleep(0.15)
+    cleared = capture()
+    cleared.save(output / "after-overlay-only.png")
+    changes = ImageChops.difference(cleared, baseline).getbbox()
+    require(not changes, f"Desktop changed during overlay-only replay at {changes}")
+    print("Verified overlay-only replay blocked clicks and typing and cleared on exit", flush=True)
 
 
 def trace_events(path):

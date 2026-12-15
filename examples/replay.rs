@@ -7,6 +7,12 @@ use freefall::{backend::Backend, options::Options};
 use serde_json::{Value, json};
 use tokio::io::{self, AsyncBufReadExt, BufReader};
 
+#[derive(Parser)]
+struct Replay {
+    #[arg(long)]
+    live_input: bool,
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     ensure!(
@@ -28,7 +34,8 @@ async fn main() -> Result<()> {
         outputs.len() == 1 && outputs[0]["name"] == "HEADLESS-1",
         "Unexpected display"
     );
-    let opts = Options::parse_from(["freefall", "--mode", "linux", "--live-input"]);
+    let mut opts = Options::parse_from(["freefall", "--mode", "linux"]);
+    opts.live_input = Replay::parse().live_input;
     let mut backend = Backend::open(&opts).await?;
     ensure!(backend.screen.ink, "Layer shell required");
     let mut lines = BufReader::new(io::stdin()).lines();
