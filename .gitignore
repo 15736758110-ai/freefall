@@ -13,6 +13,7 @@ result-*
 
 /target/
 /native/target/
+/native/.deps/
 *.jsonl
 .envrc.local
 .envrc.override

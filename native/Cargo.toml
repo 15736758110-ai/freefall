@@ -21,3 +21,7 @@ wayland-client = "0.31"
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 webrtc = "0.17.4"
+
+[patch.crates-io]
+# Prepared by the flake, for Freefall's single pre-negotiated channel.
+webrtc-sctp = { path = ".deps/webrtc-sctp" }

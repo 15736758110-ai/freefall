@@ -26,10 +26,24 @@
           rustc = toolchain;
         };
         manifest = (builtins.fromTOML (builtins.readFile ./native/Cargo.toml)).package;
+        sctp = pkgs.applyPatches {
+          name = "freefall-sctp-0.17.4";
+          src = pkgs.fetchurl {
+            name = "crate-webrtc-sctp-0.17.4.tar.gz";
+            url = "https://static.crates.io/crates/webrtc-sctp/webrtc-sctp-0.17.4.crate";
+            hash = "sha256-Y2Y+1XP2DvJubPnmzPDxNQ2roewOn8E/m1UhWc7sj5o=";
+          };
+          patches = [./native/reserve-stream-zero.patch];
+        };
+        prepareSctp = ''
+          mkdir -p .deps
+          ln -sfn ${sctp} .deps/webrtc-sctp
+        '';
         rtc = rustPlatform.buildRustPackage {
           pname = manifest.name;
           inherit (manifest) version;
           src = ./native;
+          postPatch = prepareSctp;
           cargoLock.lockFile = ./native/Cargo.lock;
           nativeBuildInputs = [pkgs.nasm pkgs.pkg-config];
           buildInputs = [pkgs.libopus];
@@ -63,6 +77,9 @@
           ]
           ++ giDeps;
         shellHook = ''
+          if test -f native/reserve-stream-zero.patch; then
+            (cd native && ${prepareSctp})
+          fi
           export GI_TYPELIB_PATH="${pkgs.lib.makeSearchPath "lib/girepository-1.0" giDeps}:''${GI_TYPELIB_PATH:-}"
           export LD_PRELOAD="${pkgs.gtk-layer-shell}/lib/libgtk-layer-shell.so''${LD_PRELOAD:+:$LD_PRELOAD}"
         '';

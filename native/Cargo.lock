@@ -2664,8 +2664,6 @@ dependencies = [
 [[package]]
 name = "webrtc-sctp"
 version = "0.17.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63663ed573f60ef26e6cf9e6ccf0f1350daba1ec0e9fc13f9b552159ceec8f9a"
 dependencies = [
  "arc-swap",
  "async-trait",

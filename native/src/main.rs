@@ -173,12 +173,23 @@ async fn run(
 
     let mut encoder = encoder()?;
     let mut previous = Instant::now();
+    let mut last_report = previous;
     let mut frames = 0u64;
     sound.start(audio, dc.clone());
     while let Some(packet) = read_message(&mut reader)? {
         if packet.starts_with(&[0xff, 0xd8]) {
-            if dc.ready_state() != RTCDataChannelState::Open {
+            // RTP can start as soon as DTLS is ready, independently of the SCTP handshake.
+            if pc.connection_state() != RTCPeerConnectionState::Connected {
                 continue;
+            }
+            if dc.ready_state() == RTCDataChannelState::Connecting
+                && last_report.elapsed() > Duration::from_secs(1)
+            {
+                last_report = Instant::now();
+                log(format!(
+                    "[RTC] Waiting for data channel, SCTP {}",
+                    pc.sctp().state()
+                ));
             }
             let data = encode_frame(&mut encoder, &packet)?;
             let now = Instant::now();
@@ -263,6 +274,60 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     use openh264::formats::YUVSource;
+
+    #[tokio::test]
+    async fn session_created_can_arrive_before_the_local_channel_opens() -> Result<()> {
+        use webrtc::data::data_channel::{Config as ChannelConfig, DataChannel};
+        use webrtc::sctp::association::{Association, Config};
+        use webrtc::sctp::chunk::chunk_payload_data::PayloadProtocolIdentifier;
+        use webrtc::util::conn::conn_pipe::pipe;
+
+        let config = |net_conn| Config {
+            net_conn,
+            max_receive_buffer_size: 0,
+            max_message_size: 65536,
+            mtu: 0,
+            name: String::new(),
+            local_port: 5000,
+            remote_port: 5000,
+        };
+        time::timeout(Duration::from_secs(3), async {
+            let (a, b) = pipe();
+            let (local, remote) = tokio::try_join!(
+                Association::client(config(Arc::new(a))),
+                Association::server(config(Arc::new(b))),
+            )?;
+            let local = Arc::new(local);
+            let stream = remote
+                .open_stream(0, PayloadProtocolIdentifier::String)
+                .await?;
+            let first = Bytes::from_static(br#"{"type":"session.created"}"#);
+            stream.write(&first).await?;
+            // Leave the local channel unopened until the peer's first message has been acknowledged.
+            while stream.buffered_amount() > 0 {
+                time::sleep(Duration::from_millis(5)).await;
+            }
+            let cfg = ChannelConfig {
+                negotiated: true,
+                ..Default::default()
+            };
+            let dc = DataChannel::dial(&local, 0, cfg).await?;
+            let mut buf = [0u8; 128];
+            let (n, text) = dc.read_message(&mut buf).await?.context("early EOF")?;
+            assert!(text);
+            assert_eq!(&buf[..n], first.as_ref());
+            assert!(
+                local
+                    .open_stream(0, PayloadProtocolIdentifier::Binary)
+                    .await
+                    .is_err()
+            );
+            remote.close().await?;
+            local.close().await?;
+            Ok(())
+        })
+        .await?
+    }
 
     #[test]
     fn framed_messages_survive_back_to_back_video_and_json() -> Result<()> {
