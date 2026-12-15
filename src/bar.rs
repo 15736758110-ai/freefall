@@ -243,6 +243,15 @@ impl BarState {
         Some(BarAction::Disconnect)
     }
 
+    /// Action to dispatch immediately when the bar opens (for `--auto-connect`).
+    pub fn initial_action(&mut self) -> Option<BarAction> {
+        if self.base_opts.auto_connect {
+            self.connect_action()
+        } else {
+            None
+        }
+    }
+
     pub fn connect_action(&mut self) -> Option<BarAction> {
         if self.is_active() {
             return None;
@@ -907,9 +916,14 @@ impl BarApp {
         events: mpsc::UnboundedReceiver<BarEvent>,
         repaint: Arc<Mutex<Option<egui::Context>>>,
     ) -> Self {
+        let palette = Palette::for_theme(opts.bar_theme);
+        let mut state = BarState::new(opts);
+        if let Some(action) = state.initial_action() {
+            let _ = actions.send(action);
+        }
         Self {
-            palette: Palette::for_theme(opts.bar_theme),
-            state: BarState::new(opts),
+            palette,
+            state,
             wordmark,
             actions,
             events,
@@ -1990,5 +2004,34 @@ mod tests {
         assert!(state.wake_word);
         assert!(state.status_line.contains("Starting wake-word"));
         Ok(())
+    }
+
+    #[test]
+    fn bar_auto_connect_dispatches_initial_connect_action() {
+        let mut without = BarState::new(Options::parse_from([
+            "freefall", "--bar", "--mode", "linux",
+        ]));
+        assert_eq!(without.initial_action(), None);
+        assert_eq!(without.connection, ConnectionState::Disconnected);
+
+        let mut with_auto = BarState::new(Options::parse_from([
+            "freefall",
+            "--bar",
+            "--mode",
+            "linux",
+            "--mic",
+            "--auto-connect",
+        ]));
+        assert_eq!(
+            with_auto.initial_action(),
+            Some(BarAction::Connect {
+                prompt: None,
+                mic: true,
+                overlay: true,
+                hyprland_bindings: true,
+            })
+        );
+        assert_eq!(with_auto.connection, ConnectionState::Connecting);
+        assert_eq!(with_auto.initial_action(), None);
     }
 }
