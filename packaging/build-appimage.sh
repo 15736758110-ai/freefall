@@ -46,8 +46,8 @@ install -m 0644 "${REPO_ROOT}/packaging/freefall.desktop" "${APPDIR}/usr/share/a
 install -m 0644 "${REPO_ROOT}/packaging/freefall.png" "${APPDIR}/freefall.png"
 install -m 0644 "${REPO_ROOT}/packaging/freefall.png" "${APPDIR}/.DirIcon"
 install -m 0644 "${REPO_ROOT}/packaging/freefall.svg" "${APPDIR}/usr/share/icons/hicolor/scalable/apps/freefall.svg"
-install -D -m 0644 "${REPO_ROOT}/packaging/io.github.colonelpanic8.freefall.metainfo.xml" \
-  "${APPDIR}/usr/share/metainfo/io.github.colonelpanic8.freefall.metainfo.xml"
+install -D -m 0644 "${REPO_ROOT}/packaging/io.github.colonelpanic8.freefall.appdata.xml" \
+  "${APPDIR}/usr/share/metainfo/io.github.colonelpanic8.freefall.appdata.xml"
 
 cat > "${APPDIR}/AppRun" <<'EOF'
 #!/usr/bin/env sh
@@ -70,6 +70,8 @@ for dir in "${HERE}"/usr/lib/fallback/*; do
 done
 export PATH="${HERE}/usr/bin:${PATH}"
 export LD_LIBRARY_PATH="${LIBS}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+# Launched without arguments (e.g. from a file manager), open the control bar.
+[ "$#" -gt 0 ] || set -- --mode linux --bar
 exec "${HERE}/usr/bin/freefall" "$@"
 EOF
 chmod -R a+rX "${APPDIR}"

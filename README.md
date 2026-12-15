@@ -106,7 +106,7 @@ Download the package for your `x86_64` system from the [latest GitHub Release](h
 - **Single-file AppImage**:
   ```sh
   chmod +x Freefall-*-x86_64.AppImage
-  ./Freefall-*-x86_64.AppImage --mode linux --bar
+  ./Freefall-*-x86_64.AppImage
   ```
 - **Arch Linux (AUR `freefall-bin`)**. The `freefall-*-aur.tar.gz` archive contains a `PKGBUILD` and `.SRCINFO` targeting the release tarball.
 - **Nix Flake**:
