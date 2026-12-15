@@ -15,12 +15,38 @@ use tokio::{
 
 use crate::{
     backend::{Backend, Capture},
+    demo,
     ink::Tone,
     options::{Options, Transport},
-    protocol::{self, Trace},
+    protocol::{self, Screen, Trace},
     readback::Readback,
     renderer::Renderer,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionState {
+    Disconnected,
+    Connecting,
+    Connected,
+    Demo,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ControlCommand {
+    SubmitText(String),
+    TestOverlay,
+    ClearOverlay,
+    Disconnect,
+}
+
+#[derive(Clone, Debug)]
+pub enum SessionEvent {
+    State(ConnectionState),
+    Status { text: String, tone: Tone },
+    Reply(String),
+    Log(String),
+    Cleared,
+}
 
 pub enum Packet {
     Frame(Vec<u8>, watch::Sender<Option<Instant>>),
@@ -40,6 +66,7 @@ pub struct Session<'a> {
     outgoing: mpsc::Sender<Packet>,
     ready: watch::Sender<bool>,
     last_frame: watch::Sender<Option<Instant>>,
+    observer: Option<mpsc::UnboundedSender<SessionEvent>>,
 }
 
 pub fn pair<'a>(opts: &'a Options, trace: &'a Trace) -> (Session<'a>, mpsc::Receiver<Value>, Peer) {
@@ -53,6 +80,7 @@ pub fn pair<'a>(opts: &'a Options, trace: &'a Trace) -> (Session<'a>, mpsc::Rece
         outgoing,
         ready,
         last_frame: watch::channel(None).0,
+        observer: None,
     };
     (
         session,
@@ -83,6 +111,17 @@ pub fn log(trace: &Trace, message: &str) {
 }
 
 impl Session<'_> {
+    pub fn with_observer(mut self, observer: mpsc::UnboundedSender<SessionEvent>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    fn notify(&self, event: SessionEvent) {
+        if let Some(observer) = &self.observer {
+            let _ = observer.send(event);
+        }
+    }
+
     async fn send(&self, message: Value) -> Result<()> {
         self.outgoing
             .send(Packet::Json(message))
@@ -142,7 +181,11 @@ impl Session<'_> {
         while let Some(packet) = input.recv().await {
             match packet["kind"].as_str().unwrap_or_default() {
                 "stats" => stats(self.trace, &packet),
-                "log" => log(self.trace, packet["message"].as_str().unwrap_or_default()),
+                "log" => {
+                    let message = packet["message"].as_str().unwrap_or_default();
+                    log(self.trace, message);
+                    self.notify(SessionEvent::Log(message.to_owned()));
+                }
                 "fatal" => bail!("{}", packet["message"].as_str().unwrap_or("Media error")),
                 "dc_open" => self.trace.record("channel", &json!({"state":"open"})),
                 "dc_closed" => {
@@ -176,9 +219,14 @@ impl Session<'_> {
                     match kind {
                         "session.created" => {
                             self.ready.send_replace(true);
+                            self.notify(SessionEvent::State(ConnectionState::Connected));
+                            self.notify(SessionEvent::Log("Connected to Skydive".into()));
                         }
                         "session.closed" => {
                             let reason = event["reason"].as_str().unwrap_or_default();
+                            if !reason.is_empty() {
+                                self.notify(SessionEvent::Log(format!("Session closed: {reason}")));
+                            }
                             ensure!(
                                 !reason.ends_with("_error"),
                                 "Skydive closed the session ({reason})"
@@ -223,16 +271,38 @@ impl Session<'_> {
                         .find_map(|k| event[*k].as_str())
                         .unwrap_or_default();
                     backend.status(text, Tone::Info).await;
+                    self.notify(SessionEvent::Status {
+                        text: text.to_owned(),
+                        tone: Tone::Info,
+                    });
                 }
-                "computer.safety.started" => backend.status("Safety check…", Tone::Warning).await,
+                "computer.safety.started" => {
+                    backend.status("Safety check…", Tone::Warning).await;
+                    self.notify(SessionEvent::Status {
+                        text: "Safety check…".into(),
+                        tone: Tone::Warning,
+                    });
+                }
                 "computer.safety.finished" if event["outcome"] == "blocked" => {
                     let why = event["explanation"].as_str().unwrap_or("Action blocked");
-                    backend
-                        .status(&format!("Blocked: {why}"), Tone::Error)
-                        .await;
+                    let text = format!("Blocked: {why}");
+                    backend.status(&text, Tone::Error).await;
+                    self.notify(SessionEvent::Status {
+                        text,
+                        tone: Tone::Error,
+                    });
                 }
-                "computer.safety.finished" => backend.status("", Tone::Info).await,
-                "annotations.clear" if backend.screen.ink => backend.execute(&event).await?,
+                "computer.safety.finished" => {
+                    backend.status("", Tone::Info).await;
+                    self.notify(SessionEvent::Status {
+                        text: String::new(),
+                        tone: Tone::Info,
+                    });
+                }
+                "annotations.clear" if backend.screen.ink => {
+                    backend.execute(&event).await?;
+                    self.notify(SessionEvent::Cleared);
+                }
                 "audio_clear" if readback.is_some() => readback = Some(Readback::start()),
                 "computer.commands" => {
                     let mut results = Vec::new();
@@ -269,6 +339,7 @@ impl Session<'_> {
                             eprintln!("[COMMAND FAILED] {message}");
                             self.trace
                                 .record("failure", &json!({"command_id":id,"message":message}));
+                            self.notify(SessionEvent::Log(format!("Command failed: {message}")));
                             if self.opts.transport() == Transport::Chrome {
                                 self.send(json!({"kind":"failed","message":message}))
                                     .await?;
@@ -277,6 +348,9 @@ impl Session<'_> {
                             let text = cmd["text"].as_str().unwrap_or_default();
                             if self.opts.transport() == Transport::Rust {
                                 println!("[SKYDIVE TEXT] {text}");
+                            }
+                            if !text.trim().is_empty() {
+                                self.notify(SessionEvent::Reply(text.to_owned()));
                             }
                             if let Some(reader) = &mut readback {
                                 reader.add(text);
@@ -345,6 +419,52 @@ impl Session<'_> {
         Ok(())
     }
 
+    async fn control(
+        &self,
+        mut commands: mpsc::Receiver<ControlCommand>,
+        renderer: Option<Renderer>,
+        screen: Screen,
+    ) -> Result<()> {
+        let mut ready = self.ready.subscribe();
+        while let Some(command) = commands.recv().await {
+            match command {
+                ControlCommand::Disconnect => break,
+                ControlCommand::ClearOverlay => {
+                    if let Some(renderer) = &renderer {
+                        let _ = renderer.apply(&json!({"type":"annotations.clear"})).await;
+                        let _ = renderer.status("", Tone::Info).await;
+                    }
+                    self.notify(SessionEvent::Cleared);
+                }
+                ControlCommand::TestOverlay => {
+                    if let Some(renderer) = &renderer {
+                        for cmd in demo::sample_overlay_commands(screen) {
+                            if let Err(e) = renderer.apply(&cmd).await {
+                                self.notify(SessionEvent::Log(format!(
+                                    "Test overlay failed: {e:#}"
+                                )));
+                                break;
+                            }
+                        }
+                    } else {
+                        self.notify(SessionEvent::Log("Overlay unavailable".into()));
+                    }
+                }
+                ControlCommand::SubmitText(text) => {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if !*ready.borrow() && ready.wait_for(|r| *r).await.is_err() {
+                        break;
+                    }
+                    self.event(protocol::text_event(trimmed)).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn startup(&self) -> Result<()> {
         let mut ready = self.ready.subscribe();
         timeout(Duration::from_secs(8), ready.wait_for(|r| *r))
@@ -354,15 +474,34 @@ impl Session<'_> {
     }
 
     pub async fn run(self, backend: &mut Backend, input: mpsc::Receiver<Value>) -> Result<()> {
+        self.run_with_control(backend, input, None).await
+    }
+
+    pub async fn run_with_control(
+        self,
+        backend: &mut Backend,
+        input: mpsc::Receiver<Value>,
+        control: Option<mpsc::Receiver<ControlCommand>>,
+    ) -> Result<()> {
         let (send, commands) = mpsc::channel(256);
         let capture = backend.capture.clone();
         let renderer = backend.renderer.clone();
+        let control_renderer = renderer.clone();
+        let screen = backend.screen;
+        let has_control = control.is_some();
+        let control_fut = async {
+            match control {
+                Some(rx) => self.control(rx, control_renderer, screen).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             result = self.receive(input,send) => result,
             result = self.commands(backend,commands) => result,
             result = self.frames(capture) => result,
             result = self.startup(), if self.opts.transport()==Transport::Rust => result,
             result = self.terminal(renderer), if self.opts.interactive => result,
+            result = control_fut, if has_control => result,
         }
     }
 }
@@ -471,6 +610,92 @@ mod tests {
         })
         .await??;
         assert_eq!(backend.step, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn control_channel_dispatches_text_overlay_clear_and_disconnect() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--bar"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(8);
+        let (session, events, mut peer) = pair(&opts, &trace);
+        let session = session.with_observer(obs_tx);
+
+        let driver = async {
+            receive(&peer, json!({"type":"session.created"})).await?;
+            let Packet::Frame(_, sent) = peer.outgoing.recv().await.unwrap() else {
+                panic!("expected initial frame")
+            };
+            sent.send_replace(Some(Instant::now()));
+
+            ctrl_tx
+                .send(ControlCommand::SubmitText("Highlight the sidebar".into()))
+                .await?;
+            let sent_text = loop {
+                match peer.outgoing.recv().await.context("No text event")? {
+                    Packet::Frame(_, sent) => {
+                        sent.send_replace(Some(Instant::now()));
+                    }
+                    Packet::Json(msg) => break msg,
+                }
+            };
+            assert_eq!(sent_text["kind"], "dc_send");
+            assert_eq!(sent_text["event"]["type"], "input.text.append");
+            assert_eq!(sent_text["event"]["text"], "Highlight the sidebar");
+
+            receive(
+                &peer,
+                json!({"type":"computer.commands","updates":[
+                    {"op":"ready","command_id":"r1","command":{
+                        "type":"computer.ink","tool":"text1","color":"cyan",
+                        "points":["100,100"],"text":"Look on the left"
+                    }}
+                ]}),
+            )
+            .await?;
+
+            // Wait for command acknowledgment so we know the reply was processed.
+            loop {
+                match peer.outgoing.recv().await.context("No ack")? {
+                    Packet::Frame(_, sent) => {
+                        sent.send_replace(Some(Instant::now()));
+                    }
+                    Packet::Json(msg) if msg["event"]["type"] == "computer.command.results" => {
+                        break;
+                    }
+                    Packet::Json(_) => {}
+                }
+            }
+
+            ctrl_tx.send(ControlCommand::ClearOverlay).await?;
+            ctrl_tx.send(ControlCommand::Disconnect).await?;
+            Ok::<(), anyhow::Error>(())
+        };
+
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                session.run_with_control(&mut backend, events, Some(ctrl_rx)),
+                driver
+            )
+        })
+        .await??;
+
+        let mut saw_connected = false;
+        let mut saw_reply = false;
+        let mut saw_cleared = false;
+        while let Ok(ev) = obs_rx.try_recv() {
+            match ev {
+                SessionEvent::State(ConnectionState::Connected) => saw_connected = true,
+                SessionEvent::Reply(text) if text == "Look on the left" => saw_reply = true,
+                SessionEvent::Cleared => saw_cleared = true,
+                _ => {}
+            }
+        }
+        assert!(saw_connected);
+        assert!(saw_reply);
+        assert!(saw_cleared);
         Ok(())
     }
 }

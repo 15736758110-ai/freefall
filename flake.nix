@@ -41,6 +41,15 @@
         '';
         runtimeTools = with pkgs; [grim wtype fuzzel pulseaudio espeak-ng];
         buildDeps = with pkgs; [libopus cairo pango];
+        uiLibs = with pkgs; [
+          libGL
+          libxkbcommon
+          wayland
+          libx11
+          libxcursor
+          libxi
+          libxrandr
+        ];
         freefall = rustPlatform.buildRustPackage {
           pname = manifest.name;
           inherit (manifest) version;
@@ -57,10 +66,12 @@
           postPatch = prepareSctp;
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = [pkgs.nasm pkgs.pkg-config pkgs.makeBinaryWrapper];
-          buildInputs = buildDeps;
+          buildInputs = buildDeps ++ uiLibs;
           FONTCONFIG_FILE = pkgs.makeFontsConf {fontDirectories = [pkgs.dejavu_fonts];};
           postFixup = ''
-            wrapProgram "$out/bin/freefall" --prefix PATH : "${pkgs.lib.makeBinPath runtimeTools}"
+            wrapProgram "$out/bin/freefall" \
+              --prefix PATH : "${pkgs.lib.makeBinPath runtimeTools}" \
+              --suffix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath uiLibs}"
           '';
           meta.mainProgram = "freefall";
         };
@@ -76,11 +87,13 @@
             pkgs.pkg-config
           ]
           ++ buildDeps
+          ++ uiLibs
           ++ runtimeTools;
         shellHook = ''
           if test -f reserve-stream-zero.patch; then
             ${prepareSctp}
           fi
+          export LD_LIBRARY_PATH="''${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}${pkgs.lib.makeLibraryPath uiLibs}"
         '';
       in {
         packages.default = freefall;
