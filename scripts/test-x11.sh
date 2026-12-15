@@ -11,7 +11,7 @@ env -u WAYLAND_DISPLAY -u SWAYSOCK -u HYPRLAND_INSTANCE_SIGNATURE \
     XDG_SESSION_TYPE=x11 XDG_CURRENT_DESKTOP=test HOME="$temp" \
     XDG_CONFIG_HOME="$temp/config" XDG_STATE_HOME="$temp/state" CODEX_HOME="$temp/codex" \
     XDG_RUNTIME_DIR="$temp" XDG_CACHE_HOME="$temp/cache" \
-    xvfb-run -a -s '-screen 0 1280x720x24 -nolisten tcp' /usr/bin/python3 -I - "$app" <<'PY'
+    xvfb-run -a -s '-screen 0 1280x720x24 -nolisten tcp' python3 -I - "$app" <<'PY'
 import os, subprocess, sys, time
 from Xlib import X, display
 from Xlib.ext import shape, xtest

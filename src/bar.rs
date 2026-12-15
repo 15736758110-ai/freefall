@@ -822,15 +822,18 @@ fn spawn_driver(
                                 continue;
                             }
                             if preview.is_none() {
-                                match demo::open_preview_renderer(&base_opts).await {
-                                    Ok((renderer, screen, is_desktop_overlay)) => {
-                                        let label = if is_desktop_overlay {
-                                            "Desktop overlay ready"
-                                        } else {
-                                            "Sandbox overlay ready (no desktop overlay available)"
-                                        };
-                                        emit_session(&events, &repaint, SessionEvent::Log(label.into()));
+                                let mut preview_opts = base_opts.clone();
+                                preview_opts.no_overlay = !overlay;
+                                match demo::open_preview_renderer(&preview_opts).await {
+                                    Ok((renderer, screen, true)) => {
+                                        emit_session(&events, &repaint, SessionEvent::Log("Desktop overlay ready".into()));
                                         preview = Some(PreviewOverlay { renderer, screen });
+                                    }
+                                    Ok((_, _, false)) => {
+                                        emit_session(&events, &repaint, SessionEvent::Log(
+                                            "Overlay test failed: no desktop overlay available".into(),
+                                        ));
+                                        continue;
                                     }
                                     Err(e) => {
                                         emit_session(

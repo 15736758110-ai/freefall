@@ -64,7 +64,7 @@ impl Layout {
             .chunks_exact_mut(self.color_stride)
             .zip(mask.chunks_exact_mut(self.mask_stride))
         {
-            for (x, px) in row.chunks_exact_mut(4).enumerate() {
+            for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 let a = px[3];
                 if a == 0 || (!alpha && a < 96) {
                     continue;
