@@ -1,24 +1,12 @@
-# OpenAI Skydive Wire Protocol Notes
+# Skydive protocol notes
 
-Reverse-engineered from `ChatGPT-darwin-arm64-26.1212.21740.zip` (`ChatGPT.app/Contents/Resources/Skydive.app`, bundle ID `com.openai.sky.dive`, version `26.1213.1002518`, published 2026-12-14) and verified live against OpenAI's backend.
+These notes describe what Freefall has exercised against the undocumented service. The initial reference was the macOS Skydive client build `26.1213.1002518`. Treat payloads and capabilities as version-dependent.
 
-## Architecture Overview
+## Signaling
 
-`Skydive.app` is a native Swift app (macOS 26+) bundled inside the Electron `ChatGPT.app`. It embeds `LiveKitWebRTC.framework` purely as a prebuilt `libwebrtc` binary for direct peer-to-peer WebRTC signaling (not a LiveKit room).
+The Python controller reads the signed-in Codex account, posts JSON to `https://chatgpt.com/realtime/sd` with bearer authentication and the ChatGPT account ID, and passes the answer SDP to the peer. It does not follow redirects. `--probe` checks account access separately without signaling a session.
 
-It does **not** link Apple `DeviceCheck.framework` / App Attest. Authentication uses standard ChatGPT/Codex OAuth tokens (`~/.codex/auth.json` or `codex app-server`).
-
-## Endpoints
-
-| Purpose | Method & URL | Key Headers |
-| --- | --- | --- |
-| WebRTC SDP Offer/Answer | `POST https://chatgpt.com/realtime/sd` | `Authorization: Bearer <token>`, `ChatGPT-Account-ID: <id>`, `Content-Type: application/json`, `User-Agent: Skydive/1.0 (macOS) SkydiveEvents/1`, `OAI-Client-Version: 26.1213.1002518` |
-| Primary Dot / Aeon lookup | `GET https://chatgpt.com/backend-api/tbo/primary` | `Authorization`, `ChatGPT-Account-ID`, `X-OpenAI-Product-Sku: aeon`, `Accept: application/json` |
-| Usage limits | `GET https://chatgpt.com/backend-api/wham/usage` | `Authorization`, `ChatGPT-Account-ID` |
-
-## SDP Offer / Answer JSON (`POST https://chatgpt.com/realtime/sd`)
-
-Request body:
+An abbreviated offer for a voice-only question looks like this.
 
 ```json
 {
@@ -26,6 +14,8 @@ Request body:
     "type": "skydive",
     "computer": {
       "platform": "macos",
+      "command_extensions": ["hangup"],
+      "drawing": {"supported": ["ink", "annotations.clear"]},
       "reasoning_effort": "low",
       "timing": {
         "sleep_mode": "relative",
@@ -33,83 +23,61 @@ Request body:
         "client_action_freshness": true
       }
     },
-    "context": "You are controlling a 1280x720 Linux desktop...",
-    "input": [
-      {
-        "type": "message",
-        "role": "user",
-        "content": [{ "type": "input_text", "text": "..." }]
-      }
-    ]
+    "context": "You are viewing a Linux desktop. Answer questions with visible text1 ink."
   },
-  "transport": {
-    "type": "webrtc",
-    "dcid": 0,
-    "sdp": "<non-trickle SDP offer>"
-  }
+  "transport": {"type": "webrtc", "dcid": 0, "sdp": "<gathered offer>"}
 }
 ```
 
-Response (`201 Created`):
+The platform selects the command vocabulary. The context describes the actual display dimensions, Linux shortcuts, available ink tools and whether input is allowed. A question spoken through the microphone needs no `session.input`. An initial text prompt adds a user message with an `input_text` content item. The successful response contains `transport.sdp`. Wait for `session.created` before submitting further instructions.
+
+## Media and command channel
+
+| Stream | Client behavior |
+| --- | --- |
+| Video | Send-only H.264 at 90 kHz, packetization mode 1. The native worker encodes with OpenH264. Chrome uses a canvas stream. |
+| Audio | Send/receive Opus negotiated as `opus/48000/2`. The Rust source sends 20 ms frames from mono PCM, an input WAV or silence. |
+| Commands | A pre-negotiated ordered SCTP channel with ID 0 and an empty label, matching `transport.dcid`. Messages are UTF-8 JSON. |
+
+A remote audio track and `sendrecv` SDP do not establish that speech was sent. The live voice tests received ink responses with zero incoming audio packets. A local loopback test independently verifies decoding and playback. `--speak-labels` is optional local synthesis.
+
+With webrtc-rs 0.17.4 the service can deliver `session.created` before the worker has opened its pre-negotiated channel. The SCTP receive loop then creates the stream as an inbound channel and local open fails with a duplicate stream error. The flake applies [a small client-specific patch](../native/reserve-stream-zero.patch) that reserves stream zero before the reader starts and hands it to the first local open. This depends on Freefall always negotiating that stream out of band. The regression test sends a message and waits for its SCTP acknowledgment before opening the local data channel.
+
+## Input and visual replies
+
+Every outbound event carries a unique `event_id` and a `type`. A mid-session typed request uses `input.text.append` with `text`, `source: "typed"` and a `submission_id`. The `input.accepted` event references the original event ID in `client_event_id`. It acknowledges submission only.
+
+When the client advertises drawing, `session.created` has returned `style_profile: "ink"`. The controller names the available tools in the session context. A response can arrive in several separate commands.
+
+```json
+[
+  {"type":"computer.ink","tool":"text1","points":["450,190"],"color":"blue","size":32,"text":"Saturn"},
+  {"type":"computer.ink","tool":"pen","points":["684,475","991,475","991,602","684,602","684,475"],"color":"cyan","size":6},
+  {"type":"computer.ink","tool":"eraser","points":["680,450","806,450"],"size":50}
+]
+```
+
+`computer.text` types into the focused app. `computer.ink` with `tool: "text1"` draws a label at an image-pixel position. The renderer uses Pango for shaping and wrapping and Cairo for a transparent surface. The Wayland window is click-through. The sandbox composites the same ink onto the next frame. Eraser strokes clear pixels in that layer only. `annotations.clear`, the terminal's `/clear` and the browser's **Clear Overlay** remove all ink. Disconnect also clears the status and releases held input.
+
+## Command delivery
+
+`computer.commands` carries `batch_seq` and `updates`. Only execute updates whose `op` is `ready`. A `begin` or `delta` can arrive in a separate batch. Return one result for each completed command, preserving the IDs and order. Timestamps are integer microseconds since the client's monotonic start.
 
 ```json
 {
-  "session": { "id": "rtc_..." },
-  "transport": { "type": "webrtc", "sdp": "<SDP answer>" }
+  "event_id": "evt_example",
+  "type": "computer.command.results",
+  "results": [
+    {"command_id":"cmd_a","status":"succeeded","timestamp":2060000},
+    {"command_id":"cmd_b","status":"failed","code":"execution_failed","timestamp":2060320}
+  ],
+  "held_modifiers": []
 }
 ```
 
-### WebRTC Media & DataChannel Requirements
+Freefall logs failure details locally. The service rejected unsupported result fields in testing. The command loop waits for a fresh frame before allowing input and exits on repeated capture failure.
 
-1. **Audio transceiver:** `sendrecv`, Opus 48 kHz stereo (`opus/48000/2`). Server sends model voice audio back on this track.
-2. **Video transceiver:** `sendonly`, H.264 (`H264/90000`, `packetization-mode=1;level-asymmetry-allowed=1`) + `rtx`.
-   - *Implementation note:* `aiortc`'s `libx264` RTP stream triggered a backend `service_unavailable_error` (`internal_error`) ~130ms after the first video frame, whereas Chrome's native `libwebrtc` works reliably. Any native `libwebrtc` binding (Chrome, LiveKit Rust `libwebrtc`, Android `libwebrtc`) should work cleanly.
-3. **DataChannel:** Pre-negotiated SCTP DataChannel: `negotiated = true`, `id = 0`, `label = ""`, `ordered = true`, matching `transport.dcid = 0`. Without `transport.dcid: 0`, the server aborts SCTP with RFC 4960 cause 12 (User-Initiated Abort).
-
-## DataChannel Events (`SkydiveEvents/1`)
-
-UTF-8 JSON messages, max 64 KiB each. Every client-to-server event must include `event_id` and `type`.
-
-### Server -> Client
-
-- `session.created` — confirms session ID, keyboard/drawing/timing capabilities.
-- `computer.commands` — `batch_seq` + `updates[]` where ready items have `op: "ready"`, `command_id`, `input_video_capture_ntp_ms`, and `command`:
-  - `computer.move` (`x: {absolute|relative}`, `y: {absolute|relative}`)
-  - `computer.click` (`button: "left"|"right"|"middle"`)
-  - `computer.drag`, `computer.scroll`, `computer.press`, `computer.hold`, `computer.release`, `computer.hotkey`
-  - `computer.sleep` (`ms`), `computer.wait`, `computer.stop`, `computer.hangup`, `computer.inspect`
-  - Drawing/overlay commands (`pen2`–`pen7`, `eraser`, `selection`, `text1`, `rect`, `line`, `circle`, `polyline`, `fill`, `platter`, `annotations.clear`, `canvas`, `canvas.list`)
-- `input.accepted` — acknowledges `input.text.append` (`client_event_id`, `delivery: "inference_transport"`).
-- `computer.safety.started` / `computer.safety.finished`, `computer.label.updated`, `error`, `session.closed`.
-
-### Client -> Server
-
-- **`computer.command.results`** (acknowledges executed commands; `timestamp` is integer monotonic microseconds):
-  ```json
-  {
-    "event_id": "evt_...",
-    "type": "computer.command.results",
-    "results": [
-      {
-        "command_id": "cmd_...",
-        "status": "succeeded",
-        "timestamp": 2060000
-      }
-    ],
-    "held_modifiers": []
-  }
-  ```
-- **`input.text.append`** (live mid-session text steering):
-  ```json
-  {
-    "event_id": "evt_...",
-    "type": "input.text.append",
-    "text": "...",
-    "source": "typed",
-    "submission_id": "<uuid>"
-  }
-  ```
-
-## Built-in `RemoteDesktop` Module in `Skydive.app`
-
-`Skydive.app` also ships an internal `RemoteDesktop` module (`Skydive RemoteScreen v2`, TLS exporter pairing `EXPORTER-RemoteScreen-pair-v1`, MessagePack input/control messages, fragmented MP4 over TCP/TLS, persisted under `skydive.remotes.v1`). It is gated behind `skydive.showDeveloperSettings` and currently blocked on default production engines (`"No default engines support the selected remote computer. Choose This Mac."`).
+- `computer.move` uses absolute or relative image coordinates. `computer.drag` can start a held button followed by moves and a release. Negative vertical scroll moves down in the tested apps.
+- `computer.hold`, `computer.press`, `computer.text` and `computer.release` handle keyboard actions. The Linux backend maps the `spotlight` hotkey to a launcher.
+- `computer.safety.started`, `computer.safety.finished` and `computer.label.updated` supply status information. `computer.hangup` is acknowledged before disconnecting.
+- `--trace` records the start, negotiated directions, channel events, command results, audio statistics and shutdown. It can contain private text. Keep traces outside the checkout.
