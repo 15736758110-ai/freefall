@@ -35,7 +35,7 @@ async function until(ready, label, seconds = 10) {
     if (ready()) return;
     await wait(40);
   }
-  const detail = ['statusPill', 'audioStats', 'reply'].map(id => el(id).textContent).join(' | ');
+  const detail = ['notice', 'audioStats', 'reply'].map(id => el(id).textContent).join(' | ');
   throw new Error('Timed out waiting for ' + label + ' (' + detail + ')');
 }
 const check = (ok, msg) => { if (!ok) throw new Error(msg); };
@@ -58,15 +58,50 @@ async function visibleInk() {
   }, 'visible reply ink');
 }
 async function disconnect(s, waitForClose = true) {
-  el('disconnectBtn').click();
-  check(!current && !el('connectBtn').disabled && el('disconnectBtn').disabled, 'UI still connected');
+  const button = el('sessionBtn');
+  check(button.textContent === (s.ready ? 'Stop' : 'Cancel'), 'Wrong session action');
+  button.click();
+  check(!current && !button.disabled && button.textContent === 'Connect', 'UI still connected');
   check(s.abort.signal.aborted && (!s.pc || s.pc.signalingState === 'closed'), 'Peer still running');
   check(s.tracks.every(t => t.readyState === 'ended'), 'Media still active');
   if (waitForClose) await until(() => s.ws.readyState === WebSocket.CLOSED, 'socket close');
 }
+async function checkStop() {
+  const peer = new RTCPeerConnection();
+  const channel = peer.createDataChannel('', {negotiated:true, id:0, ordered:true});
+  const originalFetch = window.fetch;
+  window.fetch = async (url, options) => {
+    if (url !== '/offer') return originalFetch(url, options);
+    await peer.setRemoteDescription({type:'offer', sdp:JSON.parse(options.body).sdp});
+    await peer.setLocalDescription(await peer.createAnswer());
+    await until(() => peer.iceGatheringState === 'complete', 'local peer ICE');
+    return Response.json({transport:{sdp:peer.localDescription.sdp}});
+  };
+  try {
+    const button = el('sessionBtn');
+    button.click();
+    const s = current;
+    await until(() => channel.readyState === 'open' && s.dc?.readyState === 'open', 'local channel');
+    check(button.textContent === 'Cancel', 'Session started before session.created');
+    channel.send(JSON.stringify({type:'session.created'}));
+    await until(() => s.ready && !el('sendBtn').disabled, 'local session');
+    channel.send(JSON.stringify({type:'computer.safety.started'}));
+    await until(() => el('notice').className === 'warn', 'safety warning');
+    await disconnect(s);
+    button.dispatchEvent(new MouseEvent('click', {detail:2}));
+    check(!current, 'Double-clicking Stop started another session');
+    check(!el('notice').textContent, 'Warning remained after Stop');
+  } finally {
+    window.fetch = originalFetch;
+    peer.close();
+  }
+}
 async function offline() {
+  const icon = new Image();
+  icon.src = document.querySelector('link[rel="icon"]').href;
+  await Promise.all([icon.decode(), document.querySelector('#topbar img').decode()]);
   await checkOverlay();
-  check(!current && el('statusPill').textContent.includes('Disconnected'), 'Overlay started a connection');
+  check(!current && el('sessionBtn').textContent === 'Connect', 'Overlay started a connection');
   let offers = 0, canceled = 0;
   const originalFetch = window.fetch;
   window.fetch = (url, options) => {
@@ -82,7 +117,7 @@ async function offline() {
   const track = canvas.captureStream(1).getVideoTracks()[0];
   navigator.mediaDevices.getUserMedia = () => deferred;
   el('micEnabled').checked = true;
-  el('connectBtn').click();
+  el('sessionBtn').click();
   const first = current;
   await until(() => first.ws.readyState === WebSocket.OPEN, 'first socket');
   await disconnect(first);
@@ -96,7 +131,7 @@ async function offline() {
     return capture(fps);
   };
   for (let i = 0; i < 2; i++) {
-    el('connectBtn').click();
+    el('sessionBtn').click();
     const s = current;
     await until(() => s.pc?.localDescription, 'text fallback');
     check(startedWithFrame, 'Started streaming a placeholder');
@@ -105,27 +140,28 @@ async function offline() {
     await checkOverlay();
     await disconnect(s);
   }
-  el('connectBtn').click();
+  el('sessionBtn').click();
   const last = current;
   await until(() => last.pc?.localDescription, 'final offer');
   await until(() => !current, 'automatic disconnect');
   check(last.tracks.every(t => t.readyState === 'ended'), 'Session limit left a track running');
   check(last.pc.signalingState === 'closed', 'Session limit left the peer connected');
-  check(el('statusPill').textContent.includes('time limit'), 'Missing timeout status');
+  check(el('notice').textContent.includes('time limit'), 'Missing timeout status');
   check(offers === 3 && canceled === 3, 'Uncanceled offers ' + offers + '/' + canceled);
   for (let i = 0; i < RAPID_COUNT; ++i) {
-    el('connectBtn').click();
+    el('sessionBtn').click();
     const s = current;
     await until(() => !current || s.pc?.localDescription, 'rapid reconnect');
-    check(current === s, 'Rapid reconnect failed at ' + (i + 1) + ': ' + el('statusPill').textContent);
+    check(current === s, 'Rapid reconnect failed at ' + (i + 1) + ': ' + el('notice').textContent);
     await disconnect(s, i === RAPID_COUNT - 1);
   }
   check(offers === canceled, 'Rapid disconnect left an offer running');
+  await checkStop();
 }
 async function live() {
   el('micEnabled').checked = false;
   for (const label of ['FIRST','SECOND']) {
-    el('connectBtn').click();
+    el('sessionBtn').click();
     const s = current;
     await until(() => !el('sendBtn').disabled, 'session created');
     el('promptInput').value = 'Use text1 to put ' + label + ' in large cyan ink above the green button.';
@@ -137,7 +173,7 @@ async function live() {
 }
 async function voice() {
   el('micEnabled').checked = true;
-  el('connectBtn').click();
+  el('sessionBtn').click();
   const s = current;
   await until(() => !el('sendBtn').disabled, 'session created');
   check(s.mic?.enabled, 'No microphone track');
@@ -523,7 +559,7 @@ fn check_trace(trace: &Path, live: bool, voice: bool) -> Result<()> {
     } else if live {
         2
     } else {
-        6 + RAPID_CONNECTIONS
+        7 + RAPID_CONNECTIONS
     };
     let ends = events.iter().filter(|e| e["dir"] == "end").count();
     if ends != expected {

@@ -1,4 +1,9 @@
-# freefall
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="src/brand/wordmark-dark.svg">
+    <img src="src/brand/wordmark.svg" width="234" alt="Freefall">
+  </picture>
+</h1>
 
 [![CI](https://github.com/colonelpanic8/freefall/actions/workflows/ci.yml/badge.svg)](https://github.com/colonelpanic8/freefall/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -19,13 +24,15 @@ Test the transparent, click-through Wayland annotation layer locally without sig
 nix run . -- --mode linux --demo
 ```
 
-Or launch the native floating Rust desktop control bar (no Chrome tab needed; press `Esc` twice to stop and clear):
+To open the floating desktop bar without Chrome, run
 
 ```sh
 nix run . -- --mode linux --bar
 ```
 
-The bar floats on tiling compositors and uses a light theme. Pass `--bar-theme dark` for the dark one.
+**Test overlay** works offline. **Connect** starts a live session. The same button changes to **Cancel** during startup and **Stop** once connected. Pressing `Esc` twice with the bar focused also stops the session, releases input and clears the overlay.
+
+The bar uses a light theme by default. Pass `--bar-theme dark` for the dark theme.
 
 ## Ask by voice and get an overlay
 
@@ -98,7 +105,7 @@ nix run . -- --mode linux --ui --timeout 300
 
 Open the printed loopback URL in Chrome or Chromium. **Test Overlay** and **Clear Overlay** work before you connect. Check the target and microphone, press **Connect**, then ask by voice or type a message. The Linux preview starts hidden to avoid capturing the preview inside itself. **Show Preview** reveals it. Replies also appear above the message field and in the log.
 
-**Disconnect** stops the current peer and its media tracks. The control page stays available for reconnection. The optional time limit applies to each connection. Without it, a manual UI session stays open until disconnected. Stop the local server with Ctrl+C.
+Use **Cancel** while connecting or **Stop** to end a session and release its media tracks. The button returns to **Connect** so you can start another session. The optional time limit applies to each connection. Without it, a manual UI session stays open until disconnected. Stop the local server with Ctrl+C.
 
 ## Computer control & platforms
 

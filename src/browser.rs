@@ -67,14 +67,6 @@ fn page(opts: &Options, screen: Screen) -> String {
             "@PREVIEW@",
             if opts.mode.is_desktop() { "hidden" } else { "" },
         )
-        .replace(
-            "@STATUS@",
-            if connect {
-                "Connecting..."
-            } else {
-                "Disconnected (click Connect to start)"
-            },
-        )
         .replace("@ICON@", &BASE64_STANDARD.encode(brand::ICON))
         .replace("@WORDMARK@", &BASE64_STANDARD.encode(brand::WORDMARK_DARK))
 }
@@ -479,10 +471,8 @@ mod tests {
             "USE_MIC = true",
             "Linux desktop",
             "width=\"1720\" height=\"720\" hidden",
-            "Disconnected (click Connect to start)",
             "negotiated: true, id: 0",
-            "connectBtn",
-            "disconnectBtn",
+            "sessionBtn",
             "testOverlayBtn",
             "clearAudioBtn",
             "remoteAudio",

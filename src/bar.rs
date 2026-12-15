@@ -142,7 +142,7 @@ impl BarState {
             mic,
             overlay,
             hyprland_bindings,
-            status_line: "Ready — enter a prompt or click Connect".into(),
+            status_line: String::new(),
             status_tone: Tone::Info,
             log_open: false,
             logs: VecDeque::new(),
@@ -151,7 +151,10 @@ impl BarState {
     }
 
     pub fn is_active(&self) -> bool {
-        !matches!(self.connection, ConnectionState::Disconnected)
+        matches!(
+            self.connection,
+            ConnectionState::Connecting | ConnectionState::Connected
+        )
     }
 
     pub fn push_log(&mut self, kind: LogKind, text: impl Into<String>) {
@@ -174,25 +177,27 @@ impl BarState {
     /// Handle submitting the prompt input box.
     /// Starts a session if disconnected, or sends mid-session text if already active.
     pub fn submit_prompt(&mut self) -> Option<BarAction> {
-        let text = self.prompt_draft.trim().to_owned();
-        if text.is_empty() {
+        if self.prompt_draft.trim().is_empty() {
             return None;
         }
+        if !self.is_active() {
+            return self.connect_action();
+        }
+        let text = self.prompt_draft.trim().to_owned();
         self.prompt_draft.clear();
         self.push_log(LogKind::User, format!("You: {text}"));
-        if self.is_active() {
-            Some(BarAction::SendText(text))
-        } else {
-            self.connection = ConnectionState::Connecting;
-            self.status_line = "Connecting to Skydive…".into();
-            self.status_tone = Tone::Info;
-            Some(BarAction::Connect {
-                prompt: Some(text),
-                mic: self.mic,
-                overlay: self.overlay,
-                hyprland_bindings: self.hyprland_bindings,
-            })
-        }
+        Some(BarAction::SendText(text))
+    }
+
+    fn session_action(&mut self) -> Option<BarAction> {
+        let reason = match self.connection {
+            ConnectionState::Disconnected => return self.connect_action(),
+            ConnectionState::Connecting => "Connection canceled",
+            ConnectionState::Connected => "Stopped — input released and overlay cleared",
+            ConnectionState::Demo => "Overlay preview stopped",
+        };
+        self.mark_stopped(reason, Tone::Info);
+        Some(BarAction::Disconnect)
     }
 
     pub fn connect_action(&mut self) -> Option<BarAction> {
@@ -218,12 +223,17 @@ impl BarState {
         })
     }
 
-    pub fn trigger_emergency_stop(&mut self, reason: &str) -> BarAction {
+    fn mark_stopped(&mut self, reason: &str, tone: Tone) {
         self.double_escape.reset();
         self.connection = ConnectionState::Disconnected;
-        self.status_line = reason.to_owned();
-        self.status_tone = Tone::Warning;
-        self.push_log(LogKind::Warning, reason);
+        self.apply_event(SessionEvent::Status {
+            text: reason.to_owned(),
+            tone,
+        });
+    }
+
+    pub fn trigger_emergency_stop(&mut self, reason: &str) -> BarAction {
+        self.mark_stopped(reason, Tone::Warning);
         BarAction::EmergencyStop
     }
 
@@ -425,7 +435,12 @@ fn spawn_driver(
                             &repaint_clone,
                             SessionEvent::State(ConnectionState::Connecting),
                         );
-                        let backend = match Backend::open(&session_opts).await {
+                        let opened = tokio::select! {
+                            biased;
+                            _ = cancel_child.cancelled() => return,
+                            opened = Backend::open(&session_opts) => opened,
+                        };
+                        let backend = match opened {
                             Ok(backend) => backend,
                             Err(e) => {
                                 emit(
@@ -476,15 +491,7 @@ fn spawn_driver(
                         );
                     }
                 }
-                BarAction::Disconnect => {
-                    stop_active(&mut active).await;
-                    emit(
-                        &events,
-                        &repaint,
-                        SessionEvent::State(ConnectionState::Disconnected),
-                    );
-                }
-                BarAction::EmergencyStop => {
+                BarAction::Disconnect | BarAction::EmergencyStop => {
                     stop_active(&mut active).await;
                     drop_preview(&mut preview).await;
                     emit(
@@ -632,16 +639,6 @@ impl BarApp {
         }
     }
 
-    fn connection_badge(&self) -> (&'static str, Color32) {
-        let p = &self.palette;
-        match self.state.connection {
-            ConnectionState::Disconnected => ("Disconnected", p.muted),
-            ConnectionState::Connecting => ("Connecting…", p.amber),
-            ConnectionState::Connected => ("Connected", p.green),
-            ConnectionState::Demo => ("Demo", p.accent),
-        }
-    }
-
     /// Keeps the window exactly as tall as its content. Equal size limits make
     /// tiling compositors float the bar.
     fn fit_height(&mut self, ctx: &egui::Context, content_height: f32) {
@@ -671,12 +668,10 @@ struct Palette {
     on_primary: Color32,
     accent: Color32,
     accent_bg: Color32,
-    green: Color32,
     amber: Color32,
     warn_bg: Color32,
     red: Color32,
     red_text: Color32,
-    danger_bg: Color32,
     log_bg: Color32,
 }
 
@@ -694,12 +689,10 @@ impl Palette {
         on_primary: Color32::WHITE,
         accent: Color32::from_rgb(10, 108, 208),
         accent_bg: Color32::from_rgb(221, 237, 255),
-        green: Color32::from_rgb(16, 146, 72),
         amber: Color32::from_rgb(178, 92, 0),
         warn_bg: Color32::from_rgb(255, 240, 212),
         red: Color32::from_rgb(217, 45, 45),
         red_text: Color32::from_rgb(186, 32, 32),
-        danger_bg: Color32::from_rgb(253, 228, 228),
         log_bg: Color32::from_rgb(239, 244, 250),
     };
 
@@ -716,12 +709,10 @@ impl Palette {
         on_primary: Color32::WHITE,
         accent: Color32::from_rgb(64, 220, 240),
         accent_bg: Color32::from_rgb(16, 56, 62),
-        green: Color32::from_rgb(51, 217, 115),
         amber: Color32::from_rgb(242, 163, 58),
         warn_bg: Color32::from_rgb(66, 36, 14),
         red: Color32::from_rgb(214, 58, 58),
         red_text: Color32::from_rgb(255, 140, 140),
-        danger_bg: Color32::from_rgb(76, 24, 24),
         log_bg: Color32::from_rgb(12, 16, 24),
     };
 
@@ -738,14 +729,6 @@ impl Palette {
 
     fn danger_tint(&self) -> Tint {
         Tint::solid(self.red, Color32::WHITE)
-    }
-
-    fn danger_soft_tint(&self) -> Tint {
-        Tint {
-            fill: self.danger_bg,
-            stroke: mix(self.danger_bg, self.red, 0.55),
-            text: self.red_text,
-        }
     }
 
     fn secondary_tint(&self) -> Tint {
@@ -837,6 +820,8 @@ impl Tint {
 enum Lead {
     None,
     Dot { filled: bool },
+    Spinner,
+    Stop,
     Chevron { open: bool },
 }
 
@@ -853,9 +838,9 @@ impl ButtonSpec {
     const ACTION: Self = Self {
         font: 12.5,
         height: 26.0,
-        min_width: 0.0,
+        min_width: 94.0,
         pad: 12.0,
-        radius: 8,
+        radius: 13,
     };
     const SEND: Self = Self {
         font: 13.0,
@@ -945,6 +930,16 @@ fn button(
             Lead::Dot { filled: false } => {
                 painter.circle_stroke(center, LEAD_SIZE / 2.0 - 0.75, Stroke::new(1.5, tint.text));
             }
+            Lead::Spinner => egui::Spinner::new()
+                .color(tint.text)
+                .paint_at(ui, egui::Rect::from_center_size(center, Vec2::splat(13.0))),
+            Lead::Stop => {
+                painter.rect_filled(
+                    egui::Rect::from_center_size(center, Vec2::splat(8.0)),
+                    CornerRadius::same(1),
+                    tint.text,
+                );
+            }
             Lead::Chevron { open } => {
                 let r = LEAD_SIZE / 2.0;
                 let points = if open {
@@ -1025,34 +1020,34 @@ fn action_button(
     button(ui, label, tint, Lead::None, enabled, spec)
 }
 
-fn status_pill(ui: &mut egui::Ui, palette: &Palette, label: &str, color: Color32) {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), FontId::proportional(11.5), color);
-    let size = Vec2::new(galley.size().x + LEAD_SIZE + LEAD_GAP + 18.0, 22.0);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let painter = ui.painter();
-    painter.rect(
-        rect,
-        CornerRadius::same(11),
-        mix(palette.panel, color, 0.1),
-        Stroke::new(1.0, mix(palette.panel, color, 0.4)),
-        StrokeKind::Inside,
-    );
-    let left = rect.left() + 9.0;
-    painter.circle_filled(
-        Pos2::new(left + LEAD_SIZE / 2.0, rect.center().y),
-        LEAD_SIZE / 2.0,
-        color,
-    );
-    painter.galley(
-        Pos2::new(
-            left + LEAD_SIZE + LEAD_GAP,
-            rect.center().y - galley.size().y / 2.0,
+fn session_button(ui: &mut egui::Ui, p: &Palette, state: ConnectionState) -> egui::Response {
+    let (label, tint, lead, hint) = match state {
+        ConnectionState::Disconnected => (
+            "Connect",
+            p.primary_tint(),
+            Lead::Dot { filled: false },
+            "Start a Skydive session",
         ),
-        galley,
-        color,
-    );
+        ConnectionState::Connecting => (
+            "Cancel",
+            p.warning_tint(),
+            Lead::Spinner,
+            "Cancel the connection",
+        ),
+        ConnectionState::Connected => (
+            "Stop",
+            p.danger_tint(),
+            Lead::Stop,
+            "Stop the session, release input and clear the overlay (Esc twice)",
+        ),
+        ConnectionState::Demo => (
+            "Stop",
+            p.danger_tint(),
+            Lead::Stop,
+            "Stop the local overlay preview",
+        ),
+    };
+    button(ui, label, tint, lead, true, ButtonSpec::ACTION).on_hover_text(hint)
 }
 
 fn configure_visuals(ctx: &egui::Context, p: &Palette) {
@@ -1129,19 +1124,7 @@ impl eframe::App for BarApp {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
 
-                let drag_handle = ui.interact(
-                    egui::Rect::from_min_size(
-                        ui.cursor().min,
-                        Vec2::new(ui.available_width(), ButtonSpec::ACTION.height),
-                    ),
-                    ui.scope_id().with("drag_handle"),
-                    Sense::drag(),
-                );
-                if drag_handle.drag_started() {
-                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                }
-
-                ui.horizontal(|ui| {
+                let header = ui.horizontal(|ui| {
                     ui.set_min_height(ButtonSpec::ACTION.height);
                     ui.add(
                         egui::Image::new(&self.wordmark)
@@ -1149,8 +1132,6 @@ impl eframe::App for BarApp {
                             .alt_text("Freefall"),
                     );
                     ui.label(RichText::new(self.mode_badge()).size(11.5).color(p.muted));
-                    let (badge_text, badge_color) = self.connection_badge();
-                    status_pill(ui, &p, badge_text, badge_color);
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -1161,56 +1142,27 @@ impl eframe::App for BarApp {
                             ctx.send_viewport_cmd(ViewportCommand::Close);
                         }
 
-                        let stop = action_button(
-                            ui,
-                            &p,
-                            "Stop",
-                            p.danger_tint(),
-                            self.state.is_active(),
-                            ButtonSpec::ACTION,
-                        );
-                        if stop
-                            .on_hover_text("Emergency stop (or press Esc twice)")
-                            .clicked()
+                        let session = session_button(ui, &p, self.state.connection);
+                        // A double-click on Stop must not start a new session.
+                        let repeated_start = self.state.connection == ConnectionState::Disconnected
+                            && (session.double_clicked() || session.triple_clicked());
+                        if session.clicked()
+                            && !repeated_start
+                            && let Some(action) = self.state.session_action()
                         {
-                            let action = self.state.trigger_emergency_stop(
-                                "Stopped — input released and overlay cleared",
-                            );
                             self.dispatch(action);
                         }
-
-                        if matches!(
-                            self.state.connection,
-                            ConnectionState::Connected | ConnectionState::Connecting
-                        ) {
-                            let disconnect = action_button(
-                                ui,
-                                &p,
-                                "Disconnect",
-                                p.danger_soft_tint(),
-                                true,
-                                ButtonSpec::ACTION,
-                            );
-                            if disconnect.clicked() {
-                                self.dispatch(BarAction::Disconnect);
-                            }
-                        } else {
-                            let connect = action_button(
-                                ui,
-                                &p,
-                                "Connect",
-                                p.primary_tint(),
-                                true,
-                                ButtonSpec::ACTION,
-                            );
-                            if connect.clicked()
-                                && let Some(action) = self.state.connect_action()
-                            {
-                                self.dispatch(action);
-                            }
-                        }
-                    });
+                        session.rect.left()
+                    })
+                    .inner
                 });
+                let mut drag_rect = header.response.rect;
+                drag_rect.max.x = header.inner - ui.spacing().item_spacing.x;
+                let drag_handle =
+                    ui.interact(drag_rect, ui.scope_id().with("drag_handle"), Sense::drag());
+                if drag_handle.drag_started() {
+                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
 
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1244,10 +1196,7 @@ impl eframe::App for BarApp {
                     });
                 });
 
-                let session_running = matches!(
-                    self.state.connection,
-                    ConnectionState::Connected | ConnectionState::Connecting
-                );
+                let session_running = self.state.is_active();
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
@@ -1568,6 +1517,42 @@ mod tests {
             Some(BarAction::SendText("Now circle the blue button".into()))
         );
         assert!(state.prompt_draft.is_empty());
+    }
+
+    #[test]
+    fn session_button_cancels_startup_stops_and_reconnects() {
+        let mut state = BarState::new(Options::parse_from(["freefall", "--bar"]));
+        assert!(matches!(
+            state.session_action(),
+            Some(BarAction::Connect { prompt: None, .. })
+        ));
+        assert_eq!(state.connection, ConnectionState::Connecting);
+        state.prompt_draft = "Show me the menu".into();
+        assert_eq!(state.session_action(), Some(BarAction::Disconnect));
+        assert_eq!(state.connection, ConnectionState::Disconnected);
+        assert!(matches!(
+            state.session_action(),
+            Some(BarAction::Connect { prompt: Some(text), .. }) if text == "Show me the menu"
+        ));
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        assert_eq!(state.session_action(), Some(BarAction::Disconnect));
+        assert_eq!(state.connection, ConnectionState::Disconnected);
+        assert_eq!(state.logs.back().unwrap().kind, LogKind::Status);
+    }
+
+    #[test]
+    fn preview_can_be_stopped_or_replaced_by_a_prompt() {
+        let mut state = BarState::new(Options::parse_from(["freefall", "--bar"]));
+        state.apply_event(SessionEvent::State(ConnectionState::Demo));
+        assert_eq!(state.session_action(), Some(BarAction::Disconnect));
+        assert_eq!(state.connection, ConnectionState::Disconnected);
+
+        state.apply_event(SessionEvent::State(ConnectionState::Demo));
+        state.prompt_draft = "Circle the button".into();
+        assert!(matches!(
+            state.submit_prompt(),
+            Some(BarAction::Connect { prompt: Some(text), .. }) if text == "Circle the button"
+        ));
     }
 
     #[test]
