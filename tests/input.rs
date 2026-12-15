@@ -296,6 +296,8 @@ done
             json!({"type":"computer.release","key":"command"}),
             json!({"type":"computer.hotkey","keys":["super","shift","enter"]}),
             json!({"type":"computer.hotkey","keys":["cmd","option","t"]}),
+            json!({"type":"computer.hotkey","keys":["cmd","ctrl","option","f12"]}),
+            json!({"type":"computer.hotkey","keys":["ctrl","alt","f1"]}),
         ] {
             desktop.execute(&cmd).await?;
         }
@@ -311,6 +313,8 @@ done
                 json!({"op":"press","mods":64,"code":4}),
                 json!({"op":"press","mods":65,"code":28}),
                 json!({"op":"press","mods":72,"code":20}),
+                json!({"op":"press","mods":76,"code":88}),
+                json!({"op":"press","mods":12,"code":59}),
             ]
         );
         assert_eq!(fs::read_to_string("calls")?, "hyprctl monitors -j\n");

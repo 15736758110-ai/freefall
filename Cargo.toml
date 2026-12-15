@@ -38,6 +38,7 @@ xcap = "0.10"
 
 [dev-dependencies]
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake"] }
+xkbcommon = "0.9"
 
 [patch.crates-io]
 # Prepared by the flake, for freefall's single pre-negotiated channel.

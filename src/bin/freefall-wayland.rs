@@ -25,6 +25,14 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
     zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
 };
 
+// Keep Ctrl+Alt+Fn as function keys instead of requesting a console switch.
+const KEYMAP: &std::ffi::CStr = cr#"xkb_keymap {
+    xkb_keycodes { include "evdev+aliases(qwerty)" };
+    xkb_types { include "complete" };
+    xkb_compatibility { include "complete" };
+    xkb_symbols { include "pc+us+inet(evdev)+srvr_ctrl(no_srvr_keys)" };
+};"#;
+
 struct State;
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     fn event(
@@ -79,12 +87,7 @@ fn main() -> Result<()> {
     let pointer = pointer_manager.create_virtual_pointer(Some(&seat), &q, ());
     let keyboard = key_manager.create_virtual_keyboard(&seat, &q, ());
     let mut map = tempfile::tempfile()?;
-    let source = b"xkb_keymap {
-        xkb_keycodes { include \"evdev+aliases(qwerty)\" };
-        xkb_types { include \"complete\" };
-        xkb_compatibility { include \"complete\" };
-        xkb_symbols { include \"pc+us+inet(evdev)\" };
-    };\0";
+    let source = KEYMAP.to_bytes_with_nul();
     map.write_all(source)?;
     map.rewind()?;
     keyboard.keymap(1, map.as_fd(), source.len() as u32);
@@ -144,4 +147,24 @@ fn main() -> Result<()> {
     pointer.destroy();
     conn.flush()?;
     Ok(())
+}
+
+#[test]
+fn ctrl_alt_super_preserves_function_keys() {
+    use xkbcommon::xkb;
+
+    let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let map = xkb::Keymap::new_from_string(
+        &context,
+        KEYMAP.to_str().unwrap().to_owned(),
+        xkb::KEYMAP_FORMAT_TEXT_V1,
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .unwrap();
+    let mut state = xkb::State::new(&map);
+    state.update_mask(4 | 8 | 64, 0, 0, 0, 0, 0);
+    for (n, code) in (59..=68u32).chain([87, 88]).enumerate() {
+        let sym = state.key_get_one_sym(xkb::Keycode::new(code + 8));
+        assert_eq!(xkb::keysym_get_name(sym), format!("F{}", n + 1));
+    }
 }

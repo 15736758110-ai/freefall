@@ -388,17 +388,16 @@ impl Linux {
         if let Some((code, shifted)) = keys::key(key) {
             // Hyprland matches physical shortcuts against its keymap. wtype
             // assigns temporary keycodes which can trigger a different binding.
-            if self.sway() || super_chord || self.hyprland() && code == keys::KEY_LEFTMETA {
-                let fallback = self.hyprland() && self.ydotool_available();
-                match self.devices().await {
-                    Ok(worker) => {
-                        return worker
-                            .input(json!({"op":"press","code":code,"mods":mask|u32::from(shifted)}))
-                            .await;
-                    }
-                    Err(e) if fallback => eprintln!("[INPUT] Using ydotool for Super: {e:#}"),
-                    Err(e) => return Err(e),
-                }
+            let ctrl_alt_fn = matches!(code, 59..=68 | 87 | 88) && mask & (4 | 8) == (4 | 8);
+            if self.sway()
+                || super_chord
+                || self.hyprland() && (code == keys::KEY_LEFTMETA || ctrl_alt_fn)
+            {
+                return self
+                    .devices()
+                    .await?
+                    .input(json!({"op":"press","code":code,"mods":mask|u32::from(shifted)}))
+                    .await;
             }
             let can_ydotool = if self.generic_wayland() {
                 self.ydotool_available()
