@@ -1,4 +1,4 @@
-# skydive-linux
+# Freefall
 
 Unofficial proof-of-concept Linux and Android WebRTC client for OpenAI **Skydive** (the continuous real-time video + voice computer-use loop introduced in the macOS ChatGPT desktop app).
 
@@ -24,6 +24,6 @@ just run-sandbox
 just run-linux-ui
 
 # Live input injection (use with care)
-PYTHONPATH=src python3 -m skydive_linux.cli --mode linux --ui --live-input --port 8765
-PYTHONPATH=src python3 -m skydive_linux.cli --mode android --ui --live-input --port 8765
+PYTHONPATH=src python3 -m freefall.cli --mode linux --ui --live-input --port 8765
+PYTHONPATH=src python3 -m freefall.cli --mode android --ui --live-input --port 8765
 ```

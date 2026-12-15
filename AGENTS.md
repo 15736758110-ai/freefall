@@ -1,10 +1,10 @@
-# skydive-linux
+# Freefall
 
 Unofficial Linux/Android WebRTC proof-of-concept client for OpenAI Skydive (`https://chatgpt.com/realtime/sd`).
 
 ## Repository structure
 
-- `src/skydive_linux/cli.py` — local aiohttp/WebSocket server, Codex OAuth loader (`~/.codex/auth.json`), pluggable computer-use backends (`SandboxBackend`, `LinuxDesktopBackend`, `AndroidAdbBackend`), and the Chrome `libwebrtc` host page.
+- `src/freefall/cli.py` — local aiohttp/WebSocket server, Codex OAuth loader (`~/.codex/auth.json`), pluggable computer-use backends (`SandboxBackend`, `LinuxDesktopBackend`, `AndroidAdbBackend`), and the Chrome `libwebrtc` host page.
 - `docs/protocol.md` — reverse-engineered Skydive signaling, WebRTC, and `SkydiveEvents/1` data-channel reference.
 - `tests/test_sandbox_backend.py` — offline unit tests (must never require network access or credentials).
 - `flake.nix`, `justfile`, `.envrc` — Nix devShell/package and task recipes.

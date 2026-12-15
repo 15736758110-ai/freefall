@@ -2,8 +2,8 @@ import asyncio
 import unittest
 from unittest.mock import patch
 
-from skydive_linux.cli import LinuxDesktopBackend, build_html
-from skydive_linux.overlay import (
+from freefall.cli import LinuxDesktopBackend, build_html
+from freefall.overlay import (
     apply_overlay_item,
     extract_point,
     extract_rect,

@@ -119,7 +119,7 @@ def run_overlay(stream_w: int, stream_h: int, monitor_point: tuple[int, int] | N
     if not GtkLayerShell.is_supported():
         raise RuntimeError("Wayland layer-shell is not supported")
 
-    class SkydiveOverlayWindow(Gtk.Window):
+    class FreefallOverlayWindow(Gtk.Window):
         def __init__(self, width: int, height: int):
             super().__init__(type=Gtk.WindowType.TOPLEVEL)
             self.stream_w = max(1, width)
@@ -133,7 +133,7 @@ def run_overlay(stream_w: int, stream_h: int, monitor_point: tuple[int, int] | N
             if monitor_point is not None:
                 monitor = self.get_display().get_monitor_at_point(*monitor_point)
                 GtkLayerShell.set_monitor(self, monitor)
-            GtkLayerShell.set_namespace(self, "skydive-overlay")
+            GtkLayerShell.set_namespace(self, "freefall-overlay")
             GtkLayerShell.set_layer(self, GtkLayerShell.Layer.OVERLAY)
             GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.NONE)
             GtkLayerShell.set_exclusive_zone(self, -1)
@@ -336,7 +336,7 @@ def run_overlay(stream_w: int, stream_h: int, monitor_point: tuple[int, int] | N
             cr.move_to(x - ext.x_bearing, y)
             cr.show_text(text)
 
-    win = SkydiveOverlayWindow(stream_w, stream_h)
+    win = FreefallOverlayWindow(stream_w, stream_h)
     print("ready", flush=True)
 
     def stdin_reader() -> None:

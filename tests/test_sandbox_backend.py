@@ -1,7 +1,7 @@
 import asyncio
 import unittest
 
-from skydive_linux.cli import SandboxBackend, build_html
+from freefall.cli import SandboxBackend, build_html
 
 
 class TestSandboxBackend(unittest.TestCase):

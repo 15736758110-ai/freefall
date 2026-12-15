@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Skydive Linux PoC — Continuous WebRTC Video/Voice Computer-Use Client
+Freefall — Continuous WebRTC Video/Voice Computer-Use Client
 for OpenAI Skydive (https://chatgpt.com/realtime/sd).
 
 Architecture:
@@ -47,7 +47,7 @@ def load_codex_auth() -> tuple[str, str]:
 
 def probe_environment() -> int:
     """Check Codex auth, Skydive usage/entitlement endpoints, and local Linux tooling (zero WebRTC usage)."""
-    print("=== Skydive Linux Probe (offline-safe, zero WebRTC usage) ===")
+    print("=== Freefall Probe (offline-safe, zero WebRTC usage) ===")
     ydotool_sock = os.environ.get("YDOTOOL_SOCKET") or (
         "/run/ydotoold/socket" if os.path.exists("/run/ydotoold/socket") else "(none)"
     )
@@ -182,7 +182,7 @@ class SandboxBackend(BaseBackend):
         d.rectangle([0, 0, self.width, 44], fill=(15, 18, 25))
         d.text(
             (18, 14),
-            f"Linux Skydive Continuous Loop Sandbox  |  Step {self.step}/3  |  frame={self.frame_no}",
+            f"Freefall Sandbox  |  Step {self.step}/3  |  frame={self.frame_no}",
             fill=(220, 230, 245),
         )
 
@@ -417,7 +417,7 @@ class WaylandOverlayClient:
                 [
                     os.sys.executable,
                     "-m",
-                    "skydive_linux.overlay",
+                    "freefall.overlay",
                     "--stream-width",
                     str(stream_w),
                     "--stream-height",
@@ -873,7 +873,7 @@ def build_html(width: int, height: int, use_mic: bool, auto_connect: bool = True
 <html>
 <head>
 <meta charset="utf-8" />
-<title>Skydive Linux PoC</title>
+<title>Freefall</title>
 <style>
   body {{ background:#111; color:#eee; font-family:monospace; margin:16px; }}
   canvas {{ border:1px solid #444; max-width:100%; height:auto; display:block; }}
@@ -896,7 +896,7 @@ def build_html(width: int, height: int, use_mic: bool, auto_connect: bool = True
 </head>
 <body>
 <div id="topbar">
-  <strong>Skydive Linux ({width}x{height})</strong>
+  <strong>Freefall ({width}x{height})</strong>
   <button id="connectBtn">Connect</button>
   <button id="disconnectBtn" class="danger" disabled>Disconnect</button>
   <button id="muteMicBtn" class="secondary" disabled>Mute Mic</button>
@@ -1558,11 +1558,11 @@ async def run_poc(args: argparse.Namespace) -> None:
                         "origin": {"x": cx - 180, "y": cy - 70},
                         "size": {"width": 360, "height": 140},
                         "style": {"color": "cyan", "width": 4},
-                        "label": "Skydive Overlay OK",
+                        "label": "Freefall Overlay OK",
                     },
                 }
             )
-            backend.overlay.send({"op": "status", "text": "Skydive Overlay Active (click-through)", "tone": "info"})
+            backend.overlay.send({"op": "status", "text": "Freefall Overlay Active (click-through)", "tone": "info"})
             return web.json_response({"ok": True})
         return web.json_response({"ok": False, "reason": "overlay disabled"})
 
@@ -1597,7 +1597,7 @@ async def run_poc(args: argparse.Namespace) -> None:
     await site.start()
     port = site._server.sockets[0].getsockname()[1]
     url = f"http://127.0.0.1:{port}/"
-    print(f"[SERVER] Skydive Linux PoC listening on {url} (mode={args.mode})", flush=True)
+    print(f"[SERVER] Freefall listening on {url} (mode={args.mode})", flush=True)
 
     profile = None
     try:
@@ -1608,7 +1608,7 @@ async def run_poc(args: argparse.Namespace) -> None:
             chrome = shutil.which("google-chrome") or shutil.which("google-chrome-stable") or shutil.which("chromium")
             if not chrome:
                 raise RuntimeError("No Chrome/Chromium binary found in PATH")
-            profile = tempfile.TemporaryDirectory(prefix="skydive-chrome-", ignore_cleanup_errors=True)
+            profile = tempfile.TemporaryDirectory(prefix="freefall-chrome-", ignore_cleanup_errors=True)
             proc = subprocess.Popen(
                 [
                     chrome,
@@ -1646,7 +1646,7 @@ async def run_poc(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Skydive Linux/Android WebRTC PoC")
+    p = argparse.ArgumentParser(description="Freefall — a Linux/Android WebRTC client for Skydive")
     p.add_argument("--probe", action="store_true", help="Check auth, usage quota, and Linux tools (no live session)")
     p.add_argument("--mode", choices=["sandbox", "linux", "android"], default="sandbox")
     p.add_argument(

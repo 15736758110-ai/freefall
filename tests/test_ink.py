@@ -4,8 +4,8 @@ import unittest
 
 from PIL import Image
 
-from skydive_linux.cli import AndroidAdbBackend, SandboxBackend, build_session
-from skydive_linux.ink import InkLayer, ink_point
+from freefall.cli import AndroidAdbBackend, SandboxBackend, build_session
+from freefall.ink import InkLayer, ink_point
 
 BOX = {
     "type": "computer.ink",

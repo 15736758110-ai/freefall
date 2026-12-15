@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "skydive-linux"
+name = "freefall"
 version = "0.1.0"
 description = "Unofficial Linux/Android WebRTC proof-of-concept client for OpenAI Skydive"
 readme = "README.md"
@@ -16,7 +16,7 @@ dependencies = [
 ]
 
 [project.scripts]
-skydive-linux = "skydive_linux.cli:main"
+freefall = "freefall.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

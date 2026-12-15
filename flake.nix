@@ -31,7 +31,7 @@
         ]);
       in {
         packages.default = python.pkgs.buildPythonApplication {
-          pname = "skydive-linux";
+          pname = "freefall";
           version = "0.1.0";
           pyproject = true;
           src = ./.;
@@ -47,7 +47,7 @@
           ];
 
           nativeCheckInputs = [python.pkgs.pytestCheckHook];
-          pythonImportsCheck = ["skydive_linux"];
+          pythonImportsCheck = ["freefall"];
         };
 
         devShells.default = pkgs.mkShell {
