@@ -410,6 +410,12 @@ async function start() {{
   }};
   dc.onmessage = (e) => {{
     ws.send(JSON.stringify({{ kind: 'dc_recv', raw: e.data }}));
+    try {{
+      const ev = JSON.parse(e.data);
+      uiLog('[SKYDIVE] ' + ev.type + ': ' + e.data.slice(0, 300));
+    }} catch {{
+      uiLog('[SKYDIVE] ' + String(e.data).slice(0, 300));
+    }}
   }};
 
   pc.ontrack = (e) => {{
@@ -445,7 +451,7 @@ async function start() {{
   await pc.setRemoteDescription({{ type: 'answer', sdp: ans.transport.sdp }});
 }}
 
-document.getElementById('sendBtn').onclick = () => {{
+function sendPrompt() {{
   const input = document.getElementById('promptInput');
   const text = input.value.trim();
   if (!text || !dc || dc.readyState !== 'open') return;
@@ -459,7 +465,11 @@ document.getElementById('sendBtn').onclick = () => {{
   }};
   dc.send(JSON.stringify(evt));
   uiLog('[USER SEND] ' + text);
-}};
+}}
+document.getElementById('sendBtn').onclick = sendPrompt;
+document.getElementById('promptInput').addEventListener('keydown', (e) => {{
+  if (e.key === 'Enter') sendPrompt();
+}});
 
 start().catch(err => uiLog('[FATAL] ' + (err.stack || err)));
 </script>
@@ -575,7 +585,8 @@ async def run_poc(args: argparse.Namespace) -> None:
                 if kind == "log":
                     print(pkt["message"], flush=True)
                 elif kind == "dc_closed":
-                    finished.set()
+                    if not args.ui:
+                        finished.set()
                 elif kind == "dc_recv":
                     raw = pkt["raw"]
                     ev = json.loads(raw)
