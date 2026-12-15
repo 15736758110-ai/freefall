@@ -19,8 +19,11 @@ import asyncio
 import io
 import json
 import os
+import select
 import shutil
 import subprocess
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -30,6 +33,8 @@ from typing import Any, Optional
 
 from aiohttp import web
 from PIL import Image, ImageDraw
+
+from .ink import InkLayer
 
 
 def load_codex_auth() -> tuple[str, str]:
@@ -135,6 +140,7 @@ class BaseBackend:
     width: int = 1280
     height: int = 720
     platform_hint: str = "Linux desktop"
+    supports_ink: bool = False
 
     def render_jpeg(self) -> bytes:
         raise NotImplementedError
@@ -160,6 +166,12 @@ class SandboxBackend(BaseBackend):
     typed_text: str = ""
     clicks: list[tuple[int, int]] = field(default_factory=list)
     frame_no: int = 0
+    supports_ink = True
+    ink: InkLayer = field(init=False)
+    ink_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
+
+    def __post_init__(self) -> None:
+        self.ink = InkLayer(self.width, self.height)
 
     def render_jpeg(self) -> bytes:
         self.frame_no += 1
@@ -191,6 +203,9 @@ class SandboxBackend(BaseBackend):
             if self.typed_text:
                 d.text((420, 380), f"Typed: {self.typed_text}", fill=(220, 255, 220))
 
+        with self.ink_lock:
+            self.ink.composite(img)
+
         # Draw visible red/white cursor so the model sees pointer feedback live
         cx, cy = self.cursor_x, self.cursor_y
         d.polygon(
@@ -205,6 +220,13 @@ class SandboxBackend(BaseBackend):
 
     async def execute_command(self, cmd: dict[str, Any]) -> tuple[str, Optional[str]]:
         ctype = cmd.get("type", "")
+        if ctype in ("computer.ink", "annotations.clear", "computer.annotations.clear"):
+            with self.ink_lock:
+                self.ink.apply(cmd)
+            return "succeeded", None
+        if ctype == "computer.text":
+            self.typed_text += cmd["text"]
+            return "succeeded", None
         if ctype == "computer.move":
             x = cmd.get("x", {})
             y = cmd.get("y", {})
@@ -385,8 +407,9 @@ DRAWING_SHORT_TYPES = {
 class WaylandOverlayClient:
     """Spawns the click-through GTK3+gtk-layer-shell overlay subprocess if available."""
 
-    def __init__(self, stream_w: int, stream_h: int):
+    def __init__(self, stream_w: int, stream_h: int, monitor_point: tuple[int, int] | None = None):
         self.proc: Optional[subprocess.Popen[str]] = None
+        self._lock = threading.Lock()
         if not os.environ.get("WAYLAND_DISPLAY"):
             return
         try:
@@ -399,23 +422,37 @@ class WaylandOverlayClient:
                     str(stream_w),
                     "--stream-height",
                     str(stream_h),
+                    *(["--monitor-point", *map(str, monitor_point)] if monitor_point else []),
                 ],
                 stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
                 text=True,
             )
+            if self._read_reply(4) != "ready":
+                raise RuntimeError("overlay did not initialize")
             print(f"[OVERLAY] Started Wayland layer-shell overlay (pid={self.proc.pid})", flush=True)
         except Exception as e:
             print(f"[OVERLAY] Unavailable: {e}", flush=True)
-            self.proc = None
+            self.close()
 
-    def send(self, payload: dict[str, Any]) -> None:
-        if not self.proc or self.proc.poll() is not None or not self.proc.stdin:
-            return
-        try:
-            self.proc.stdin.write(json.dumps(payload) + "\n")
-            self.proc.stdin.flush()
-        except Exception:
-            pass
+    def _read_reply(self, timeout: float) -> str:
+        assert self.proc and self.proc.stdout
+        if not select.select([self.proc.stdout], [], [], timeout)[0]:
+            self.proc.kill()
+            raise TimeoutError("overlay did not respond")
+        return self.proc.stdout.readline().strip()
+
+    def send(self, payload: dict[str, Any]) -> bool:
+        with self._lock:
+            if not self.proc or self.proc.poll() is not None or not self.proc.stdin:
+                return False
+            try:
+                self.proc.stdin.write(json.dumps(payload) + "\n")
+                self.proc.stdin.flush()
+                return payload["op"] == "quit" or self._read_reply(1) == "ok"
+            except OSError as e:
+                print(f"[OVERLAY] {e}", flush=True)
+                return False
 
     def close(self) -> None:
         if not self.proc:
@@ -423,8 +460,13 @@ class WaylandOverlayClient:
         self.send({"op": "quit"})
         try:
             self.proc.wait(timeout=1.5)
-        except Exception:
+        except subprocess.TimeoutExpired:
             self.proc.kill()
+            self.proc.wait()
+        if self.proc.stdin:
+            self.proc.stdin.close()
+        if self.proc.stdout:
+            self.proc.stdout.close()
         self.proc = None
 
 
@@ -457,14 +499,18 @@ class LinuxDesktopBackend(BaseBackend):
         if self.hyprland:
             self._detect_hyprland_monitor()
 
-        self.overlay: Optional[WaylandOverlayClient] = (
-            WaylandOverlayClient(self.width, self.height) if (enable_overlay and self.wayland) else None
+        monitor_point = (self.offset_x + self.screen_w // 2, self.offset_y + self.screen_h // 2)
+        self.overlay = (
+            WaylandOverlayClient(self.width, self.height, monitor_point if self.output_name else None)
+            if (enable_overlay and self.wayland)
+            else None
         )
+        self.supports_ink = bool(self.overlay and self.overlay.proc)
 
         self.platform_hint = (
             f"{self.width}x{self.height} Linux desktop (Hyprland/Wayland, native {self.screen_w}x{self.screen_h}; "
             "use Ctrl for shortcuts like copy/paste/new-tab, use computer.hotkey name=spotlight to open the app "
-            "launcher, no macOS menu bar; on-screen drawing overlays like box/rect/label/line/fill/clear are visible)"
+            "launcher, no macOS menu bar)"
             if self.hyprland
             else f"{self.width}x{self.height} Linux desktop ({'Wayland' if self.wayland else 'X11'})"
         )
@@ -651,8 +697,8 @@ class LinuxDesktopBackend(BaseBackend):
         # Route drawing/annotation commands directly to the Wayland overlay (works in both dry-run and live)
         if ctype.startswith(("annotation.", "drawing.", "annotations.")) or short in DRAWING_SHORT_TYPES:
             print(f"  [OVERLAY DRAW] {json.dumps(cmd)}", flush=True)
-            if self.overlay:
-                self.overlay.send({"op": "draw", "cmd": cmd})
+            if not self.overlay or self.overlay.send({"op": "draw", "cmd": cmd}) is False:
+                return "failed", "Overlay unavailable or drawing rejected"
             return "succeeded", None
 
         if self.dry_run:
@@ -1030,6 +1076,10 @@ async function start() {{
       return;
     }}
     const msg = JSON.parse(ev.data);
+    if (msg.kind === 'failed') {{
+      setStatus(msg.message, 'error');
+      uiLog('[COMMAND FAILED] ' + msg.message);
+    }}
     if (msg.kind === 'dc_send' && dc && dc.readyState === 'open') {{
       dc.send(JSON.stringify(msg.event));
     }}
@@ -1246,8 +1296,44 @@ if (AUTO_CONNECT) {{
 # ---------------------------------------------------------------------------
 
 
+def build_session(backend: BaseBackend, prompt: str, reasoning_effort: str) -> dict[str, Any]:
+    context = (
+        f"You are controlling a {backend.platform_hint}. "
+        f"Click coordinates are in image pixels (0..{backend.width}, 0..{backend.height}). "
+        "There is no macOS menu bar. After completing all requested steps, issue computer.stop."
+    )
+    session_obj: dict[str, Any] = {
+        "type": "skydive",
+        "computer": {
+            "platform": "macos",
+            "reasoning_effort": reasoning_effort,
+            "timing": {
+                "sleep_mode": "relative",
+                "client_monotonic": True,
+                "client_action_freshness": True,
+            },
+        },
+        "context": context,
+    }
+    if backend.supports_ink:
+        session_obj["computer"]["drawing"] = {"supported": ["ink", "annotations.clear"]}
+        session_obj["context"] += (
+            " Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. "
+            "Use pen for outlines and boxes, and text1 for visible labels or replies. "
+            "Use text for typing into an app only."
+        )
+    if prompt:
+        session_obj["input"] = [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": prompt}],
+            }
+        ]
+    return session_obj
+
+
 async def run_poc(args: argparse.Namespace) -> None:
-    access_token, account_id = load_codex_auth()
 
     if args.mode == "sandbox":
         backend: BaseBackend = SandboxBackend()
@@ -1258,7 +1344,11 @@ async def run_poc(args: argparse.Namespace) -> None:
     else:
         raise ValueError(f"Unknown mode: {args.mode}")
 
-    trace_fp = open(args.trace, "a", encoding="utf-8") if args.trace else None
+    trace_fp = (
+        open(args.trace, "a", encoding="utf-8", opener=lambda path, flags: os.open(path, flags, 0o600))
+        if args.trace
+        else None
+    )
 
     def write_trace(direction: str, payload: Any) -> None:
         if not trace_fp:
@@ -1289,33 +1379,9 @@ async def run_poc(args: argparse.Namespace) -> None:
 
     async def handle_offer(request: web.Request) -> web.Response:
         body = await request.json()
-        context = (
-            f"You are controlling a {backend.platform_hint}. "
-            f"Click coordinates are in image pixels (0..{backend.width}, 0..{backend.height}). "
-            "There is no macOS menu bar. After completing all requested steps, issue computer.stop."
-        )
-        session_obj: dict[str, Any] = {
-            "type": "skydive",
-            "computer": {
-                "platform": "macos",
-                "reasoning_effort": args.reasoning_effort,
-                "timing": {
-                    "sleep_mode": "relative",
-                    "client_monotonic": True,
-                    "client_action_freshness": True,
-                },
-            },
-            "context": context,
-        }
-        if args.prompt:
-            session_obj["input"] = [
-                {
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": args.prompt}],
-                }
-            ]
-
+        access_token, account_id = load_codex_auth()
+        session_obj = build_session(backend, args.prompt, args.reasoning_effort)
+        write_trace("start", {"mode": args.mode, "prompt": args.prompt, "ink": backend.supports_ink})
         payload = {
             "session": session_obj,
             "transport": {
@@ -1412,7 +1478,13 @@ async def run_poc(args: argparse.Namespace) -> None:
                             ctype = cmd.get("type", "")
                             if ctype in ("computer.stop", "computer.hangup"):
                                 saw_stop = True
-                            status, out_text = await backend.execute_command(cmd)
+                            try:
+                                status, out_text = await backend.execute_command(cmd)
+                            except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError) as exc:
+                                status, out_text = "failed", f"{ctype}: {type(exc).__name__}"
+                            if status != "succeeded":
+                                print(f"[COMMAND FAILED] {ctype}: {out_text}", flush=True)
+                                await ws.send_json({"kind": "failed", "message": f"{ctype}: {out_text}"})
                             res_item: dict[str, Any] = {
                                 "command_id": cid,
                                 "status": status,
@@ -1421,9 +1493,6 @@ async def run_poc(args: argparse.Namespace) -> None:
                             if out_text is not None:
                                 res_item["output"] = out_text
                             results.append(res_item)
-
-                        jpg = await asyncio.to_thread(backend.render_jpeg)
-                        await ws.send_bytes(jpg)
 
                         if results:
                             ack = {
@@ -1468,6 +1537,10 @@ async def run_poc(args: argparse.Namespace) -> None:
                             finished.set()
         finally:
             frame_task.cancel()
+            await asyncio.gather(frame_task, return_exceptions=True)
+            write_trace("end", {"reason": "websocket closed"})
+            if not args.ui:
+                finished.set()
             if hasattr(backend, "overlay") and backend.overlay:
                 backend.overlay.send({"op": "clear"})
                 backend.overlay.send({"op": "status", "text": ""})
@@ -1526,7 +1599,7 @@ async def run_poc(args: argparse.Namespace) -> None:
     url = f"http://127.0.0.1:{port}/"
     print(f"[SERVER] Skydive Linux PoC listening on {url} (mode={args.mode})", flush=True)
 
-    proc = None
+    profile = None
     try:
         if args.ui:
             print(f"[UI] Open {url} in Chrome and click Connect to start a live session.", flush=True)
@@ -1535,18 +1608,20 @@ async def run_poc(args: argparse.Namespace) -> None:
             chrome = shutil.which("google-chrome") or shutil.which("google-chrome-stable") or shutil.which("chromium")
             if not chrome:
                 raise RuntimeError("No Chrome/Chromium binary found in PATH")
+            profile = tempfile.TemporaryDirectory(prefix="skydive-chrome-", ignore_cleanup_errors=True)
             proc = subprocess.Popen(
                 [
                     chrome,
                     "--headless=new",
-                    "--no-sandbox",
-                    "--disable-gpu-sandbox",
+                    f"--user-data-dir={profile.name}",
+                    "--no-first-run",
+                    "--disable-background-networking",
                     "--autoplay-policy=no-user-gesture-required",
                     "--use-fake-ui-for-media-stream",
                     url,
                 ],
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=None,
             )
             try:
                 await asyncio.wait_for(finished.wait(), timeout=args.timeout)
@@ -1559,12 +1634,15 @@ async def run_poc(args: argparse.Namespace) -> None:
                         proc.wait(timeout=3)
                     except Exception:
                         proc.kill()
+                        proc.wait()
     finally:
+        if profile is not None:
+            profile.cleanup()
+        await runner.cleanup()
         if hasattr(backend, "close"):
             backend.close()
         if trace_fp:
             trace_fp.close()
-        await runner.cleanup()
 
 
 def main() -> None:
@@ -1573,7 +1651,7 @@ def main() -> None:
     p.add_argument("--mode", choices=["sandbox", "linux", "android"], default="sandbox")
     p.add_argument(
         "--prompt",
-        default="Complete the on-screen task steps in order, then stop when it says ALL STEPS COMPLETE.",
+        default=None,
     )
     p.add_argument(
         "--steer-on-step2",
@@ -1608,6 +1686,12 @@ def main() -> None:
         help="Optional JSONL file path to record all DataChannel events for debugging",
     )
     args = p.parse_args()
+    if args.prompt is None:
+        args.prompt = (
+            "Complete the on-screen task steps in order, then stop when it says ALL STEPS COMPLETE."
+            if args.mode == "sandbox" and not args.ui
+            else ""
+        )
     if args.probe:
         raise SystemExit(probe_environment())
     try:

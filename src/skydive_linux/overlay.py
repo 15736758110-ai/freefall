@@ -17,40 +17,7 @@ import sys
 import threading
 from typing import Any
 
-COLOR_MAP: dict[str, tuple[float, float, float, float]] = {
-    "red": (1.0, 0.25, 0.25, 0.92),
-    "green": (0.20, 0.85, 0.45, 0.92),
-    "blue": (0.25, 0.58, 1.0, 0.92),
-    "cyan": (0.15, 0.88, 0.95, 0.92),
-    "yellow": (1.0, 0.85, 0.15, 0.92),
-    "orange": (1.0, 0.55, 0.15, 0.92),
-    "purple": (0.72, 0.35, 1.0, 0.92),
-    "pink": (1.0, 0.42, 0.72, 0.92),
-    "magenta": (0.95, 0.30, 0.85, 0.92),
-    "white": (1.0, 1.0, 1.0, 0.95),
-    "black": (0.08, 0.08, 0.10, 0.90),
-    "gray": (0.65, 0.68, 0.72, 0.88),
-    "grey": (0.65, 0.68, 0.72, 0.88),
-    "primary": (0.25, 0.75, 1.0, 0.95),
-    "secondary": (0.95, 0.65, 0.20, 0.90),
-}
-
-
-def parse_color(name: Any, default: str = "cyan") -> tuple[float, float, float, float]:
-    if isinstance(name, str):
-        key = name.strip().lower()
-        if key in COLOR_MAP:
-            return COLOR_MAP[key]
-        if key.startswith("#") and len(key) in (7, 9):
-            try:
-                r = int(key[1:3], 16) / 255.0
-                g = int(key[3:5], 16) / 255.0
-                b = int(key[5:7], 16) / 255.0
-                a = int(key[7:9], 16) / 255.0 if len(key) == 9 else 0.92
-                return (r, g, b, a)
-            except ValueError:
-                pass
-    return COLOR_MAP[default]
+from .ink import InkLayer, parse_color
 
 
 def extract_coord(val: Any) -> float:
@@ -83,7 +50,9 @@ def extract_style(cmd: dict[str, Any]) -> tuple[tuple[float, float, float, float
         or cmd.get("fill")
         or cmd.get("tint")
     )
-    width_val = style.get("width") if style.get("width") is not None else cmd.get("width")
+    width_val = style.get("width", cmd.get("stroke_width"))
+    if width_val is None and "height" not in cmd:
+        width_val = cmd.get("width")
     try:
         line_w = float(width_val) if width_val is not None else 4.0
     except (TypeError, ValueError):
@@ -145,8 +114,10 @@ def _load_gtk_layer_shell() -> tuple[Any, Any, Any, Any]:
     return cairo, GLib, Gtk, GtkLayerShell
 
 
-def run_overlay(stream_w: int, stream_h: int) -> None:
+def run_overlay(stream_w: int, stream_h: int, monitor_point: tuple[int, int] | None = None) -> None:
     cairo, GLib, Gtk, GtkLayerShell = _load_gtk_layer_shell()
+    if not GtkLayerShell.is_supported():
+        raise RuntimeError("Wayland layer-shell is not supported")
 
     class SkydiveOverlayWindow(Gtk.Window):
         def __init__(self, width: int, height: int):
@@ -154,10 +125,14 @@ def run_overlay(stream_w: int, stream_h: int) -> None:
             self.stream_w = max(1, width)
             self.stream_h = max(1, height)
             self.items: list[dict[str, Any]] = []
+            self.ink = InkLayer(self.stream_w, self.stream_h)
             self.status_text: str = ""
             self.status_tone: str = "info"
 
             GtkLayerShell.init_for_window(self)
+            if monitor_point is not None:
+                monitor = self.get_display().get_monitor_at_point(*monitor_point)
+                GtkLayerShell.set_monitor(self, monitor)
             GtkLayerShell.set_namespace(self, "skydive-overlay")
             GtkLayerShell.set_layer(self, GtkLayerShell.Layer.OVERLAY)
             GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.NONE)
@@ -192,19 +167,37 @@ def run_overlay(stream_w: int, stream_h: int) -> None:
 
         def handle_message(self, msg: dict[str, Any]) -> bool:
             op = msg.get("op")
+            if op == "quit":
+                Gtk.main_quit()
+                return False
+            try:
+                self._apply(msg)
+                self.drawing.queue_draw()
+                print("ok", flush=True)
+            except Exception as exc:
+                print(f"Overlay rejected message: {exc}", file=sys.stderr, flush=True)
+                print("error", flush=True)
+            return False
+
+        def _apply(self, msg: dict[str, Any]) -> None:
+            op = msg.get("op")
             if op == "clear":
                 self.items.clear()
+                self.ink.clear()
             elif op == "status":
                 self.status_text = str(msg.get("text") or "").strip()
                 self.status_tone = str(msg.get("tone") or "info").strip().lower()
             elif op == "draw":
                 cmd = msg.get("cmd") or {}
-                self.items = apply_overlay_item(self.items, cmd)
-            elif op == "quit":
-                Gtk.main_quit()
-                return False
-            self.drawing.queue_draw()
-            return False
+                short = cmd["type"].split(".")[-1]
+                if short == "ink":
+                    self.ink.apply(cmd)
+                else:
+                    if short == "clear":
+                        self.ink.clear()
+                    self.items = apply_overlay_item(self.items, cmd)
+            else:
+                raise ValueError(f"Unknown overlay operation {op}")
 
         def _on_draw(self, widget: Any, cr: Any) -> bool:
             alloc = widget.get_allocation()
@@ -221,6 +214,7 @@ def run_overlay(stream_w: int, stream_h: int) -> None:
 
             for cmd in self.items:
                 self._draw_item(cr, cmd, sx, sy)
+            self.ink.paint(cr, sx, sy)
 
             if self.status_text:
                 self._draw_status_pill(cr, w, self.status_text, self.status_tone)
@@ -304,7 +298,7 @@ def run_overlay(stream_w: int, stream_h: int) -> None:
                 cr.arc(cx * sx, cy * sy, rad, start_rad, end_rad)
                 cr.stroke()
 
-            elif short in ("polyline", "ink"):
+            elif short == "polyline":
                 pts = cmd.get("points") or (cmd.get("ink") or {}).get("points") or []
                 if len(pts) >= 2:
                     cr.set_source_rgba(r, g, b, a)
@@ -343,6 +337,7 @@ def run_overlay(stream_w: int, stream_h: int) -> None:
             cr.show_text(text)
 
     win = SkydiveOverlayWindow(stream_w, stream_h)
+    print("ready", flush=True)
 
     def stdin_reader() -> None:
         for line in sys.stdin:
@@ -365,8 +360,9 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--stream-width", type=int, default=1720)
     p.add_argument("--stream-height", type=int, default=720)
+    p.add_argument("--monitor-point", type=int, nargs=2)
     args = p.parse_args()
-    run_overlay(args.stream_width, args.stream_height)
+    run_overlay(args.stream_width, args.stream_height, args.monitor_point)
 
 
 if __name__ == "__main__":
