@@ -2,6 +2,9 @@
 use anyhow::{Result, bail, ensure};
 use enigo::{Button as EnigoButton, Key as EnigoKey};
 
+pub const SUPER_MASK: u32 = 64;
+pub const KEY_LEFTMETA: u32 = 125;
+
 pub fn button(name: &str) -> Result<u32> {
     match name {
         "left" => Ok(272),
@@ -24,10 +27,10 @@ pub fn enigo_modifier(name: &str) -> Result<EnigoKey> {
     Ok(match name {
         "shift" => EnigoKey::Shift,
         "right_shift" => EnigoKey::RShift,
-        "ctrl" | "control" | "cmd" | "command" => EnigoKey::Control,
+        "ctrl" | "control" => EnigoKey::Control,
         "right_ctrl" | "right_control" => EnigoKey::RControl,
         "alt" | "option" | "right_alt" | "right_option" => EnigoKey::Alt,
-        "super" | "meta" | "logo" => EnigoKey::Meta,
+        "cmd" | "command" | "super" | "meta" | "logo" | "win" | "windows" => EnigoKey::Meta,
         _ => bail!("Unknown modifier: {name}"),
     })
 }
@@ -91,11 +94,13 @@ pub fn modifier(name: &str) -> Result<(&'static str, u32, u32)> {
     Ok(match name {
         "shift" => ("shift", 42, 1),
         "right_shift" => ("shift", 54, 1),
-        "ctrl" | "control" | "cmd" | "command" => ("ctrl", 29, 4),
+        "ctrl" | "control" => ("ctrl", 29, 4),
         "right_ctrl" | "right_control" => ("ctrl", 97, 4),
         "alt" | "option" => ("alt", 56, 8),
         "right_alt" | "right_option" => ("alt", 100, 8),
-        "super" | "meta" | "logo" => ("logo", 125, 64),
+        "cmd" | "command" | "super" | "meta" | "logo" | "win" | "windows" => {
+            ("logo", KEY_LEFTMETA, SUPER_MASK)
+        }
         _ => bail!("Unknown modifier: {name}"),
     })
 }
@@ -133,8 +138,8 @@ pub fn key(name: &str) -> Option<(u32, bool)> {
         "equal" => 13,
         "backspace" => 14,
         "tab" | "\t" => 15,
-        "left_bracket" => 26,
-        "right_bracket" => 27,
+        "left_bracket" | "bracketleft" => 26,
+        "right_bracket" | "bracketright" => 27,
         "enter" | "return" | "\r" | "\n" => 28,
         "semicolon" => 39,
         "apostrophe" => 40,
@@ -198,7 +203,7 @@ fn ticks(distance: f64) -> i32 {
 mod tests {
     use super::*;
     #[test]
-    fn us_shifted_characters_and_mac_shortcuts() -> Result<()> {
+    fn us_shifted_characters_and_super_shortcuts() -> Result<()> {
         assert_eq!(key("*"), Some((9, true)));
         assert_eq!(key("L"), Some((38, true)));
         assert_eq!(key("l"), Some((38, false)));
@@ -206,8 +211,9 @@ mod tests {
         assert_eq!(key(":"), Some((39, true)));
         assert_eq!(key("F10"), Some((68, false)));
         assert_eq!(key("é"), None);
-        assert_eq!(mask(&["shift".into(), "cmd".into()])?, 5);
-        assert_eq!(codes(&["command".into(), "option".into()])?, [29, 56]);
+        assert_eq!(mask(&["shift".into(), "ctrl".into()])?, 5);
+        assert_eq!(mask(&["cmd".into()])?, 64);
+        assert_eq!(codes(&["command".into(), "option".into()])?, [125, 56]);
         assert!(mask(&["delete".into()]).is_err());
         assert_eq!((ticks(-240.0), ticks(0.0), ticks(480.0)), (-6, 0, 10));
         Ok(())
@@ -221,7 +227,7 @@ mod tests {
         assert!(enigo_button("extra").is_err());
 
         assert_eq!(enigo_modifier("ctrl")?, EnigoKey::Control);
-        assert_eq!(enigo_modifier("cmd")?, EnigoKey::Control);
+        assert_eq!(enigo_modifier("cmd")?, EnigoKey::Meta);
         assert_eq!(enigo_modifier("option")?, EnigoKey::Alt);
         assert_eq!(enigo_modifier("super")?, EnigoKey::Meta);
         assert_eq!(enigo_modifier("right_shift")?, EnigoKey::RShift);

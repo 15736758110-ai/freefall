@@ -384,13 +384,21 @@ impl Linux {
             self.dms = false;
         }
         let mask = keys::mask(mods)?;
+        let super_chord = self.hyprland() && mask & keys::SUPER_MASK != 0;
         if let Some((code, shifted)) = keys::key(key) {
-            if self.sway() {
-                return self
-                    .devices()
-                    .await?
-                    .input(json!({"op":"press","code":code,"mods":mask|u32::from(shifted)}))
-                    .await;
+            // Hyprland matches physical shortcuts against its keymap. wtype
+            // assigns temporary keycodes which can trigger a different binding.
+            if self.sway() || super_chord || self.hyprland() && code == keys::KEY_LEFTMETA {
+                let fallback = self.hyprland() && self.ydotool_available();
+                match self.devices().await {
+                    Ok(worker) => {
+                        return worker
+                            .input(json!({"op":"press","code":code,"mods":mask|u32::from(shifted)}))
+                            .await;
+                    }
+                    Err(e) if fallback => eprintln!("[INPUT] Using ydotool for Super: {e:#}"),
+                    Err(e) => return Err(e),
+                }
             }
             let can_ydotool = if self.generic_wayland() {
                 self.ydotool_available()
@@ -415,6 +423,7 @@ impl Linux {
                 return Ok(());
             }
         }
+        ensure!(!super_chord, "Unsupported key in Super shortcut: {key}");
         if mods.is_empty() && key.chars().count() == 1 && !key.contains(['\n', '\r', '\t']) {
             return self.type_part(key).await;
         }
@@ -626,8 +635,9 @@ impl Linux {
             self.release_buttons().await;
             self.modifiers.clear();
         } else {
-            keys::modifier(key)?;
-            self.modifiers.retain(|m| m != key);
+            let (_, code, _) = keys::modifier(key)?;
+            self.modifiers
+                .retain(|m| !keys::modifier(m).is_ok_and(|(_, held, _)| held == code));
             if down {
                 self.modifiers.push(key.to_owned());
             }

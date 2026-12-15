@@ -132,6 +132,56 @@ fn android_capture_and_swipe() -> Result<()> {
 }
 
 #[test]
+fn hyprland_super_shortcuts_use_physical_keys() -> Result<()> {
+    isolated("hyprland_super_shortcuts_use_physical_keys", async {
+        fs::write(
+            "freefall-wayland",
+            r#"#!/bin/sh
+echo ready
+while IFS= read -r packet; do
+    echo "$packet" >> packets
+    echo ok
+done
+"#,
+        )?;
+        fs::set_permissions("freefall-wayland", fs::Permissions::from_mode(0o700))?;
+        let opts = Options::parse_from([
+            "freefall",
+            "--mode",
+            "linux",
+            "--no-overlay",
+            "--live-input",
+        ]);
+        let mut desktop = Backend::open(&opts).await?;
+        for cmd in [
+            json!({"type":"computer.hold","key":"cmd"}),
+            json!({"type":"computer.press","character":"3"}),
+            json!({"type":"computer.release","key":"command"}),
+            json!({"type":"computer.hotkey","keys":["super","shift","enter"]}),
+            json!({"type":"computer.hotkey","keys":["cmd","option","t"]}),
+        ] {
+            desktop.execute(&cmd).await?;
+        }
+        assert!(desktop.modifiers().is_empty());
+        desktop.reset().await;
+        let packets = fs::read_to_string("packets")?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<serde_json::Result<Vec<serde_json::Value>>>()?;
+        assert_eq!(
+            packets,
+            [
+                json!({"op":"press","mods":64,"code":4}),
+                json!({"op":"press","mods":65,"code":28}),
+                json!({"op":"press","mods":72,"code":20}),
+            ]
+        );
+        assert_eq!(fs::read_to_string("calls")?, "hyprctl monitors -j\n");
+        Ok(())
+    })
+}
+
+#[test]
 fn hyprland_input_and_cancellation() -> Result<()> {
     isolated("hyprland_input_and_cancellation", hyprland())
 }

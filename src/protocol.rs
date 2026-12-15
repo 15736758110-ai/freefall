@@ -27,7 +27,7 @@ impl Screen {
         let platform = match opts.mode {
             Mode::Android => "Android touchscreen device (single-tap/swipe UI, no macOS menu bar)",
             Mode::Linux if opts.live_input => {
-                "Linux desktop. Use Ctrl for app shortcuts. To open an installed application, use hotkey spotlight to open the app launcher, type the application name with text, then press enter. Check the screen for the resulting window"
+                "Linux desktop. Use Ctrl for app shortcuts such as copy, paste and new tab. The cmd key is the Super key and triggers window manager shortcuts only, for example switching workspaces. To open an installed application, use hotkey spotlight to open the app launcher, type the application name with text, then press enter. Check the screen for the resulting window"
             }
             _ => "Linux desktop",
         };

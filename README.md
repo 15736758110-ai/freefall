@@ -99,7 +99,7 @@ Only add `--live-input` when you want Skydive to take actions on that desktop. I
 The same flag works with `--ui`. To draw inside a paint app with the annotation layer disabled, add `--no-overlay`.
 
 - **Linux** supports Wayland and X11:
-  - **Hyprland & Sway**: uses `grim` for capture and draws directly on a `wlr-layer-shell` surface. Hyprland targets the focused output at startup and uses `hyprctl`, `wtype`, `ydotool` (with `ydotoold`), and DMS or `fuzzel`. Sway uses the compositor-scoped `freefall-wayland` helper.
+  - **Hyprland & Sway** use `grim` for capture and draw directly on a `wlr-layer-shell` surface. Hyprland targets the focused output at startup and uses `hyprctl`, `wtype`, `ydotool` (with `ydotoold`), and DMS or `fuzzel`. The compositor-scoped `freefall-wayland` helper handles Sway input and Hyprland Super shortcuts. Skydive's `cmd` means Super on Linux. Ctrl remains the application shortcut modifier.
   - **GNOME / KDE Wayland**: captures via PipeWire / XDG Desktop Portal (`xcap`), with optional `ydotool` input when `--live-input` is enabled.
   - **X11**: captures the primary monitor via `xcap` and injects input via XTest (`enigo`) when `--live-input` is enabled.
 - **Sandbox** is the default mode. `nix run .` starts a real service session against a generated two-button task without sharing the desktop. With `--ui`, `--mic` or `--interactive`, the sandbox starts without task instructions and waits for your request. Disconnecting resets its buttons, text and ink.
