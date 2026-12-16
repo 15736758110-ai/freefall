@@ -157,6 +157,7 @@ fn display_mode_for(compositor: Compositor, xdg_session_type: Option<&str>, x11:
         Compositor::Niri => "Niri (Wayland)".to_owned(),
         Compositor::Sway => "Sway (Wayland)".to_owned(),
         Compositor::Hyprland => "Hyprland (Wayland)".to_owned(),
+        Compositor::Umbriel => "Umbriel (Wayland)".to_owned(),
         Compositor::GnomeWayland => "GNOME (Wayland)".to_owned(),
         Compositor::KdeWayland => "KDE Plasma (Wayland)".to_owned(),
         Compositor::GenericWayland if x11 => "Wayland (generic, XWayland set)".to_owned(),
@@ -671,6 +672,7 @@ fn missing_tool_severity(compositor: Compositor, tool: &str) -> ProbeSeverity {
         (Compositor::Hyprland, "grim" | "hyprctl") => ProbeSeverity::Warn,
         (Compositor::Sway, "grim") => ProbeSeverity::Warn,
         (Compositor::Niri, "niri") => ProbeSeverity::Warn,
+        (Compositor::Umbriel, "grim" | "umbriel") => ProbeSeverity::Warn,
         (Compositor::X11, "xdotool") => ProbeSeverity::Warn,
         _ => ProbeSeverity::Info,
     }
@@ -698,7 +700,11 @@ pub async fn probe_report_with_model_dir(wake_model_dir: Option<&Path>) -> Probe
             .filter(|v| !v.is_empty());
         let wayland_display = env::var("WAYLAND_DISPLAY").ok().filter(|v| !v.is_empty());
         let display = env::var("DISPLAY").ok().filter(|v| !v.is_empty());
-        let (compositor, niri_socket) = crate::backend::capture::display_info();
+        let crate::backend::capture::DisplayInfo {
+            compositor,
+            niri_socket,
+            umbriel_socket,
+        } = crate::backend::capture::display_info();
         let display_mode =
             display_mode_for(compositor, xdg_session_type.as_deref(), display.is_some());
         sys_checks.push(ProbeCheck::new(
@@ -752,6 +758,16 @@ pub async fn probe_report_with_model_dir(wake_model_dir: Option<&Path>) -> Probe
             None => ("unset", ProbeSeverity::Info),
         };
         sys_checks.push(ProbeCheck::new("NIRI_SOCKET", niri_text, niri_sev));
+
+        let (umbriel_text, umbriel_sev) = match umbriel_socket {
+            Some(true) => ("set (matches WAYLAND_DISPLAY)", ProbeSeverity::Ok),
+            Some(false) => (
+                "set (different display or unreachable)",
+                ProbeSeverity::Warn,
+            ),
+            None => ("unset", ProbeSeverity::Info),
+        };
+        sys_checks.push(ProbeCheck::new("UMBRIEL_SOCKET", umbriel_text, umbriel_sev));
 
         #[cfg(target_os = "linux")]
         if wayland_display.is_some() {
@@ -894,10 +910,12 @@ pub async fn probe_report_with_model_dir(wake_model_dir: Option<&Path>) -> Probe
         "grim",
         "hyprctl",
         "niri",
+        "umbriel",
         "ydotool",
         "wtype",
         "xdotool",
         "dms",
+        "noctalia",
         "fuzzel",
         "adb",
         "pacat",
@@ -1384,6 +1402,7 @@ mod tests {
             (Compositor::Sway, "Sway (Wayland)"),
             (Compositor::Hyprland, "Hyprland (Wayland)"),
             (Compositor::Niri, "Niri (Wayland)"),
+            (Compositor::Umbriel, "Umbriel (Wayland)"),
             (Compositor::GnomeWayland, "GNOME (Wayland)"),
             (Compositor::KdeWayland, "KDE Plasma (Wayland)"),
             (Compositor::GenericWayland, "Wayland (generic)"),
@@ -1837,6 +1856,18 @@ mod tests {
         assert_eq!(
             missing_tool_severity(Compositor::Niri, "niri"),
             ProbeSeverity::Warn
+        );
+        assert_eq!(
+            missing_tool_severity(Compositor::Umbriel, "umbriel"),
+            ProbeSeverity::Warn
+        );
+        assert_eq!(
+            missing_tool_severity(Compositor::Umbriel, "grim"),
+            ProbeSeverity::Warn
+        );
+        assert_eq!(
+            missing_tool_severity(Compositor::Umbriel, "noctalia"),
+            ProbeSeverity::Info
         );
         assert_eq!(
             missing_tool_severity(Compositor::X11, "xdotool"),

@@ -168,9 +168,11 @@ impl Backend {
             Mode::Linux => {
                 let compositor = current_compositor();
                 let monitors = opts.monitors();
-                if !monitors.is_primary_or_focused() && compositor != Compositor::Hyprland {
+                if !monitors.is_primary_or_focused()
+                    && !matches!(compositor, Compositor::Hyprland | Compositor::Umbriel)
+                {
                     eprintln!(
-                        "[LINUX] --monitors {monitors} is only supported on Hyprland; sharing one monitor"
+                        "[LINUX] --monitors {monitors} is only supported on Hyprland and Umbriel; sharing one monitor"
                     );
                 }
                 #[cfg(target_os = "linux")]

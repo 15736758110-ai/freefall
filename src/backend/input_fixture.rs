@@ -13,7 +13,7 @@ pub fn isolated_on(
     if env::var_os("FREEFALL_INPUT_FIXTURE").is_some() {
         assert_eq!(env::var("FREEFALL_INPUT_FIXTURE")?, env::var("PATH")?);
         fs::write("started", test)?;
-        let _listeners = if socket == "NIRI_SOCKET" {
+        let _listeners = if matches!(socket, "NIRI_SOCKET" | "UMBRIEL_SOCKET") {
             use std::os::unix::net::UnixListener;
             Some((UnixListener::bind("test")?, UnixListener::bind("fixture")?))
         } else {
@@ -25,7 +25,9 @@ pub fn isolated_on(
             .block_on(fixture);
     }
     let dir = tempfile::tempdir()?;
-    for name in ["hyprctl", "niri", "grim", "dms", "wtype", "ydotool", "adb"] {
+    for name in [
+        "hyprctl", "niri", "umbriel", "grim", "dms", "noctalia", "wtype", "ydotool", "adb",
+    ] {
         let exe = dir.path().join(name);
         fs::write(
             &exe,
@@ -43,6 +45,12 @@ case "$*" in
         if test -f outputs; then exec "$CAT" outputs; fi
         echo '{"DP-1":{"name":"DP-1","logical":null},"DP-2":{"name":"DP-2","logical":{"x":-2560,"y":0,"width":2560,"height":1440,"transform":"Flipped180"}}}' ;;
     'msg -j focused-window') echo '{"app_id":"editor","title":"Document"}' ;;
+    'outputs --json')
+        if test -f outputs; then exec "$CAT" outputs; fi
+        echo '[{"name":"DP-1","enabled":false,"focused":false,"position":{"x":0,"y":0},"logical_size":{"width":0,"height":0},"transform":"normal"},{"name":"DP-2","enabled":true,"focused":true,"position":{"x":1920,"y":0},"logical_size":{"width":2560,"height":1440},"transform":"normal"}]' ;;
+    'focused-window --json') echo '{"app_id":"org.xfce.mousepad","title":"Untitled"}' ;;
+    'msg panel-open launcher')
+        if test -f fail-noctalia; then exit 1; fi ;;
     '-c -t jpeg -q 75 -o DP-3 -s 0.375 -') exec "$CAT" portrait.jpg ;;
     '-c -t jpeg -q 75 -o DP-2 -s 0.5 -') exec "$CAT" screen.jpg ;;
     'mousemove -w -- '*) if test -f fail-scroll; then exit 1; fi ;;

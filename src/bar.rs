@@ -5024,7 +5024,11 @@ impl BarApp {
         #[cfg(target_os = "linux")]
         if !is_windows_mode {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Hyprland monitors").size(12.0).color(p.muted));
+                ui.label(
+                    RichText::new("Hyprland/Umbriel monitors")
+                        .size(12.0)
+                        .color(p.muted),
+                );
                 for (mode, label, hint) in [
                     (
                         Monitors::Focused,

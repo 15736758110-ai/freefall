@@ -100,7 +100,7 @@ impl Mode {
     }
 }
 
-/// Which monitor(s) a desktop session shares (Hyprland on Linux, or Windows).
+/// Which monitor(s) a desktop session shares (Hyprland/Umbriel on Linux, or Windows).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Monitors {
     /// The monitor focused when the session starts (primary monitor on Windows).
@@ -325,7 +325,7 @@ pub struct Options {
     /// Portal input transport on GNOME and KDE Wayland (default: auto).
     #[arg(long, value_enum, value_name = "TRANSPORT")]
     portal_input: Option<PortalInputMode>,
-    /// Monitors to share on Hyprland or Windows: `focused`, `primary`, `all`, or a monitor name/index.
+    /// Monitors to share on Hyprland, Umbriel, or Windows: `focused`, `primary`, `all`, or a monitor name/index.
     #[arg(long, value_name = "WHICH")]
     monitors: Option<Monitors>,
     /// Read settings from TOML or JSON instead of $XDG_CONFIG_HOME/freefall/config.toml (fallback: session.json).

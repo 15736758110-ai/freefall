@@ -40,6 +40,7 @@ pub enum Compositor {
     Hyprland,
     Sway,
     Niri,
+    Umbriel,
     GnomeWayland,
     KdeWayland,
     GenericWayland,
@@ -55,6 +56,7 @@ impl Compositor {
             Self::Hyprland
                 | Self::Sway
                 | Self::Niri
+                | Self::Umbriel
                 | Self::GnomeWayland
                 | Self::KdeWayland
                 | Self::GenericWayland
@@ -85,6 +87,8 @@ struct DisplayEnv<'a> {
     has_hyprctl: bool,
     has_niri_socket: bool,
     has_niri: bool,
+    has_umbriel_socket: bool,
+    has_umbriel: bool,
     has_wayland_display: bool,
     has_x11_display: bool,
     xdg_current_desktop: Option<&'a str>,
@@ -156,24 +160,79 @@ fn niri_socket_present() -> Option<bool> {
     }
 }
 
-pub(crate) fn current_compositor() -> Compositor {
-    display_info().0
+fn umbriel_socket_present() -> Option<bool> {
+    let explicit = env::var_os("UMBRIEL_SOCKET").filter(|path| !path.is_empty());
+    #[cfg(target_os = "linux")]
+    {
+        use std::path::PathBuf;
+        let Some(display_os) = env::var_os("WAYLAND_DISPLAY").filter(|d| !d.is_empty()) else {
+            return explicit.map(|_| false);
+        };
+        if env::var_os("WAYLAND_SOCKET").is_some() {
+            return explicit.map(|_| false);
+        }
+        let mut display = PathBuf::from(&display_os);
+        let dir = env::var_os("XDG_RUNTIME_DIR").filter(|d| !d.is_empty());
+        if !display.is_absolute() {
+            let Some(ref dir) = dir else {
+                return explicit.map(|_| false);
+            };
+            display = PathBuf::from(dir).join(display);
+        }
+        let path = if let Some(path) = explicit {
+            PathBuf::from(path)
+        } else {
+            let dir = dir?;
+            let display_str = display_os.to_str()?;
+            if display_str.contains('/') {
+                return None;
+            }
+            let derived = PathBuf::from(dir).join(format!("umbriel-{display_str}.sock"));
+            if !derived.exists() {
+                return None;
+            }
+            derived
+        };
+        Some(matching_sockets(&display, &path).unwrap_or(false))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        explicit.map(|_| false)
+    }
 }
 
-pub(crate) fn display_info() -> (Compositor, Option<bool>) {
-    let socket = niri_socket_present();
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) struct DisplayInfo {
+    pub compositor: Compositor,
+    pub niri_socket: Option<bool>,
+    pub umbriel_socket: Option<bool>,
+}
+
+pub(crate) fn current_compositor() -> Compositor {
+    display_info().compositor
+}
+
+pub(crate) fn display_info() -> DisplayInfo {
+    let niri_socket = niri_socket_present();
+    let umbriel_socket = umbriel_socket_present();
     let compositor = detect_compositor(DisplayEnv {
         has_swaysock: env_non_empty("SWAYSOCK"),
         has_hyprland_sig: env_non_empty("HYPRLAND_INSTANCE_SIGNATURE"),
         has_hyprctl: executable("hyprctl").is_some(),
-        has_niri_socket: socket == Some(true),
+        has_niri_socket: niri_socket == Some(true),
         has_niri: executable("niri").is_some(),
+        has_umbriel_socket: umbriel_socket == Some(true),
+        has_umbriel: executable("umbriel").is_some(),
         has_wayland_display: env_non_empty("WAYLAND_DISPLAY"),
         has_x11_display: env_non_empty("DISPLAY"),
         xdg_current_desktop: env_string("XDG_CURRENT_DESKTOP").as_deref(),
         desktop_session: env_string("DESKTOP_SESSION").as_deref(),
     });
-    (compositor, socket)
+    DisplayInfo {
+        compositor,
+        niri_socket,
+        umbriel_socket,
+    }
 }
 
 fn desktop_matches(value: Option<&str>, needle: &str) -> bool {
@@ -198,6 +257,8 @@ fn detect_compositor(env: DisplayEnv<'_>) -> Compositor {
         Compositor::Hyprland
     } else if env.has_wayland_display && env.has_niri_socket && env.has_niri {
         Compositor::Niri
+    } else if env.has_wayland_display && env.has_umbriel_socket && env.has_umbriel {
+        Compositor::Umbriel
     } else if env.has_wayland_display {
         if desktop("gnome") {
             Compositor::GnomeWayland
@@ -552,6 +613,10 @@ impl Monitor {
                 }
                 let data = run("niri", &["msg", "-j", "outputs"]).await?;
                 Self::niri_outputs(&data)
+            }
+            Compositor::Umbriel => {
+                let data = run("umbriel", &["outputs", "--json"]).await?;
+                Self::umbriel(&serde_json::from_str(&data)?, monitors)
             }
             Compositor::X11 => {
                 tokio::task::spawn_blocking(move || Self::detect_xcap_sync(Compositor::X11))
@@ -916,6 +981,124 @@ impl Monitor {
                 };
                 Ok(Self::grim_output(GrimOutput {
                     compositor: Compositor::Hyprland,
+                    name: picked_name,
+                    offset: (*px, *py),
+                    dimensions: (*pw, *ph),
+                    screen: scale_screen(*pw, *ph)?,
+                    transform: OutputTransform::Normal,
+                }))
+            }
+        }
+    }
+
+    fn umbriel_rect(target: &Value) -> Result<Option<(&str, Rect, bool)>> {
+        if target["enabled"] == false {
+            return Ok(None);
+        }
+        let name = target["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .context("Missing Umbriel output name")?;
+        let logical = target
+            .get("logical_size")
+            .and_then(Value::as_object)
+            .context("Missing Umbriel output logical_size")?;
+        let w = logical
+            .get("width")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .context("Missing Umbriel output width")?;
+        let h = logical
+            .get("height")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .context("Missing Umbriel output height")?;
+        if w == 0 || h == 0 {
+            return Ok(None);
+        }
+        ensure!(
+            (1..=65536).contains(&w) && (1..=65536).contains(&h),
+            "Invalid Umbriel monitor size"
+        );
+        let pos = target.get("position").and_then(Value::as_object);
+        let x = pos
+            .and_then(|p| p.get("x"))
+            .and_then(Value::as_i64)
+            .map(|v| i32::try_from(v).context("Invalid Umbriel monitor position"))
+            .transpose()?
+            .unwrap_or(0);
+        let y = pos
+            .and_then(|p| p.get("y"))
+            .and_then(Value::as_i64)
+            .map(|v| i32::try_from(v).context("Invalid Umbriel monitor position"))
+            .transpose()?
+            .unwrap_or(0);
+        let focused = target["focused"] == true;
+        Ok(Some((name, (x, y, w, h), focused)))
+    }
+
+    fn umbriel(list: &Value, monitors: &Monitors) -> Result<Self> {
+        let raw = list.as_array().context("No Umbriel outputs")?;
+        let mut active: Vec<(&str, Rect, bool)> = Vec::new();
+        for entry in raw {
+            if let Some(parsed) = Self::umbriel_rect(entry)? {
+                active.push(parsed);
+            }
+        }
+        let (focused_name, (fx, fy, fw, fh), _) = active
+            .iter()
+            .find(|(_, _, focused)| *focused)
+            .or_else(|| active.first())
+            .copied()
+            .context("No enabled Umbriel output")?;
+        match monitors {
+            Monitors::Focused | Monitors::Primary => Ok(Self::grim_output(GrimOutput {
+                compositor: Compositor::Umbriel,
+                name: focused_name,
+                offset: (fx, fy),
+                dimensions: (fw, fh),
+                screen: scale_screen(fw, fh)?,
+                transform: OutputTransform::Normal,
+            })),
+            Monitors::All => {
+                if active.len() < 2 {
+                    return Ok(Self::grim_output(GrimOutput {
+                        compositor: Compositor::Umbriel,
+                        name: focused_name,
+                        offset: (fx, fy),
+                        dimensions: (fw, fh),
+                        screen: scale_screen(fw, fh)?,
+                        transform: OutputTransform::Normal,
+                    }));
+                }
+                let shown: Vec<(&str, Rect)> = active
+                    .iter()
+                    .map(|(name, rect, _)| (*name, *rect))
+                    .collect();
+                Self::layout(Compositor::Umbriel, &shown, focused_name)
+            }
+            Monitors::Select(selector) => {
+                let trimmed = selector.trim();
+                let picked = active
+                    .iter()
+                    .find(|(out_name, _, _)| out_name.eq_ignore_ascii_case(trimmed))
+                    .or_else(|| {
+                        trimmed
+                            .chars()
+                            .all(|c| c.is_ascii_digit())
+                            .then(|| trimmed.parse::<usize>().ok())
+                            .flatten()
+                            .and_then(|idx| idx.checked_sub(1).and_then(|i| active.get(i)))
+                    });
+                let Some((picked_name, (px, py, pw, ph), _)) = picked else {
+                    let names: Vec<_> = active.iter().map(|(n, _, _)| *n).collect();
+                    bail!(
+                        "Umbriel monitor {trimmed:?} not found; available monitors: {}",
+                        names.join(", ")
+                    );
+                };
+                Ok(Self::grim_output(GrimOutput {
+                    compositor: Compositor::Umbriel,
                     name: picked_name,
                     offset: (*px, *py),
                     dimensions: (*pw, *ph),
@@ -1547,7 +1730,10 @@ impl Source {
                     Compositor::None => {
                         bail!("Wayland display required (or X11 DISPLAY) for Linux capture");
                     }
-                    Compositor::Sway | Compositor::Hyprland | Compositor::Niri => {
+                    Compositor::Sway
+                    | Compositor::Hyprland
+                    | Compositor::Niri
+                    | Compositor::Umbriel => {
                         return capture_grim(monitor, banner, stale, encoding).await;
                     }
                     Compositor::GnomeWayland | Compositor::KdeWayland => {
@@ -2527,6 +2713,30 @@ mod tests {
             Compositor::X11
         );
         assert_eq!(detect_compositor(niri), Compositor::Niri);
+        let umbriel = DisplayEnv {
+            has_umbriel: true,
+            has_umbriel_socket: true,
+            ..wayland
+        };
+        assert_eq!(detect_compositor(umbriel), Compositor::Umbriel);
+        assert_eq!(
+            detect_compositor(DisplayEnv {
+                has_umbriel: false,
+                has_umbriel_socket: true,
+                xdg_current_desktop: Some("umbriel"),
+                ..wayland
+            }),
+            Compositor::GenericWayland
+        );
+        assert_eq!(
+            detect_compositor(DisplayEnv {
+                has_umbriel: true,
+                has_umbriel_socket: false,
+                xdg_current_desktop: Some("umbriel"),
+                ..wayland
+            }),
+            Compositor::GenericWayland
+        );
         for (xdg_current_desktop, desktop_session) in [(Some("niri"), None), (None, Some("Niri"))] {
             let desktop = DisplayEnv {
                 xdg_current_desktop,
@@ -2588,6 +2798,8 @@ mod tests {
         assert_eq!(detect_compositor(DisplayEnv::default()), Compositor::None);
         assert!(Compositor::Niri.is_wayland());
         assert!(!Compositor::Niri.uses_portal());
+        assert!(Compositor::Umbriel.is_wayland());
+        assert!(!Compositor::Umbriel.uses_portal());
         assert!(Compositor::Sway.is_wayland());
         assert!(Compositor::Hyprland.is_wayland());
         assert!(Compositor::GnomeWayland.is_wayland());
@@ -2601,12 +2813,125 @@ mod tests {
         assert!(Compositor::Hyprland.uses_wayland_layer_shell());
         assert!(Compositor::Sway.uses_wayland_layer_shell());
         assert!(Compositor::Niri.uses_wayland_layer_shell());
+        assert!(Compositor::Umbriel.uses_wayland_layer_shell());
         assert!(Compositor::KdeWayland.uses_wayland_layer_shell());
         assert!(Compositor::GenericWayland.uses_wayland_layer_shell());
         assert!(!Compositor::GnomeWayland.uses_wayland_layer_shell());
         assert!(!Compositor::X11.uses_wayland_layer_shell());
         assert!(!Compositor::Windows.uses_wayland_layer_shell());
         assert!(!Compositor::None.uses_wayland_layer_shell());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn umbriel_requires_distinct_live_sockets_from_the_same_process() -> Result<()> {
+        use std::{
+            os::unix::{fs::symlink, net::UnixListener},
+            process::Command,
+        };
+
+        if let Ok(mode) = env::var("FREEFALL_UMBRIEL_SOCKET_TEST") {
+            let _display = UnixListener::bind("wayland-0")?;
+            let _ipc = match mode.as_str() {
+                "explicit" | "inherited" => Some(UnixListener::bind("ipc")?),
+                "derived" => Some(UnixListener::bind("umbriel-wayland-0.sock")?),
+                _ => None,
+            };
+            let expected = match mode.as_str() {
+                "explicit" | "derived" => Compositor::Umbriel,
+                _ => Compositor::GenericWayland,
+            };
+            assert_eq!(current_compositor(), expected);
+            return Ok(());
+        }
+
+        for mode in ["explicit", "derived", "foreign", "inherited"] {
+            let dir = tempfile::tempdir()?;
+            let exe = env::current_exe()?;
+            symlink(&exe, dir.path().join("umbriel"))?;
+            let mut child = Command::new(exe);
+            child
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .current_dir(dir.path())
+                .env_clear()
+                .env("FREEFALL_UMBRIEL_SOCKET_TEST", mode)
+                .env("PATH", dir.path())
+                .env("XDG_RUNTIME_DIR", dir.path())
+                .env("XDG_CURRENT_DESKTOP", "umbriel")
+                .env("WAYLAND_DISPLAY", "wayland-0");
+            if matches!(mode, "explicit" | "foreign" | "inherited") {
+                child.env("UMBRIEL_SOCKET", dir.path().join("ipc"));
+            }
+            if mode == "inherited" {
+                child.env("WAYLAND_SOCKET", "");
+            }
+            let _foreign = (mode == "foreign")
+                .then(|| UnixListener::bind(dir.path().join("ipc")))
+                .transpose()?;
+            assert!(child.status()?.success(), "mode {mode} failed");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn umbriel_outputs_select_focused_all_named_and_skip_disabled() -> Result<()> {
+        let outputs = json!([
+            {
+                "name": "HDMI-A-1",
+                "enabled": false,
+                "focused": false,
+                "position": {"x": 0, "y": 0},
+                "logical_size": {"width": 0, "height": 0},
+                "transform": "normal"
+            },
+            {
+                "name": "DP-1",
+                "enabled": true,
+                "focused": false,
+                "position": {"x": 0, "y": 0},
+                "logical_size": {"width": 1920, "height": 1080},
+                "transform": "normal"
+            },
+            {
+                "name": "DP-2",
+                "enabled": true,
+                "focused": true,
+                "position": {"x": 1920, "y": 0},
+                "logical_size": {"width": 2560, "height": 1440},
+                "transform": "90"
+            }
+        ]);
+
+        let focused = Monitor::umbriel(&outputs, &Monitors::Focused)?;
+        assert_eq!(focused.compositor, Compositor::Umbriel);
+        assert_eq!(focused.output.as_deref(), Some("DP-2"));
+        assert_eq!(focused.offset, (1920, 0));
+        assert_eq!(*focused.dimensions.read().unwrap(), (2560, 1440));
+        assert_eq!(focused.screen.width, 1280);
+        assert_eq!(focused.screen.height, 720);
+        assert_eq!(focused.transform, OutputTransform::Normal);
+
+        let all = Monitor::umbriel(&outputs, &Monitors::All)?;
+        assert_eq!(all.compositor, Compositor::Umbriel);
+        assert_eq!(all.output, None);
+        assert_eq!(all.offset, (0, 0));
+        assert_eq!(*all.dimensions.read().unwrap(), (4480, 1440));
+        assert_eq!(all.outputs.len(), 2);
+        assert_eq!(all.outputs[0].name, "DP-1");
+        assert!(!all.outputs[0].focused);
+        assert_eq!(all.outputs[1].name, "DP-2");
+        assert!(all.outputs[1].focused);
+
+        let by_name = Monitor::umbriel(&outputs, &Monitors::Select("dp-1".into()))?;
+        assert_eq!(by_name.output.as_deref(), Some("DP-1"));
+        assert_eq!(*by_name.dimensions.read().unwrap(), (1920, 1080));
+
+        let by_index = Monitor::umbriel(&outputs, &Monitors::Select("1".into()))?;
+        assert_eq!(by_index.output.as_deref(), Some("DP-1"));
+
+        assert!(Monitor::umbriel(&outputs, &Monitors::Select("DP-9".into())).is_err());
+        assert!(Monitor::umbriel(&json!([]), &Monitors::Focused).is_err());
+        Ok(())
     }
 
     #[test]

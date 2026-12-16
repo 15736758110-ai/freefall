@@ -405,6 +405,7 @@ mod linux {
                     "DISPLAY",
                     "HYPRLAND_INSTANCE_SIGNATURE",
                     "NIRI_SOCKET",
+                    "UMBRIEL_SOCKET",
                     "WAYLAND_SOCKET"
                 ]
                 .into_iter()
@@ -2135,6 +2136,7 @@ mod linux {
             "WAYLAND_SOCKET",
             "HYPRLAND_INSTANCE_SIGNATURE",
             "NIRI_SOCKET",
+            "UMBRIEL_SOCKET",
             "SWAYSOCK",
             "DBUS_SESSION_BUS_ADDRESS",
             "CODEX_HOME",

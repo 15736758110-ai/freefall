@@ -64,6 +64,7 @@ pub(crate) enum InputBackend {
     Sway,
     Niri,
     Hyprland,
+    Umbriel,
     Portal,
     X11Enigo,
     GenericWaylandYdotool,
@@ -80,6 +81,7 @@ pub(crate) fn select_input_backend(
         Compositor::Sway => InputBackend::Sway,
         Compositor::Niri => InputBackend::Niri,
         Compositor::Hyprland => InputBackend::Hyprland,
+        Compositor::Umbriel => InputBackend::Umbriel,
         Compositor::X11 => InputBackend::X11Enigo,
         Compositor::GnomeWayland | Compositor::KdeWayland => {
             if has_portal {
@@ -246,7 +248,10 @@ impl Linux {
     }
 
     fn requires_virtual_input(&self) -> bool {
-        matches!(self.monitor.compositor, Compositor::Sway | Compositor::Niri)
+        matches!(
+            self.monitor.compositor,
+            Compositor::Sway | Compositor::Niri | Compositor::Umbriel
+        )
     }
 
     pub(super) fn check_input(&self) -> Result<()> {
@@ -270,6 +275,9 @@ impl Linux {
     }
     fn hyprland(&self) -> bool {
         self.monitor.compositor == Compositor::Hyprland
+    }
+    fn umbriel(&self) -> bool {
+        self.monitor.compositor == Compositor::Umbriel
     }
     fn gnome(&self) -> bool {
         self.monitor.compositor == Compositor::GnomeWayland
@@ -354,7 +362,7 @@ impl Linux {
     fn generic_wayland_unavailable_error() -> anyhow::Error {
         anyhow!(
             "Wayland input on this compositor requires ydotool with a running ydotoold daemon \
-             (start ydotoold or set YDOTOOL_SOCKET), or run under X11 (enigo), Sway, Niri, or Hyprland"
+             (start ydotoold or set YDOTOOL_SOCKET), or run under X11 (enigo), Sway, Niri, Hyprland, or Umbriel"
         )
     }
 
@@ -541,6 +549,11 @@ impl Linux {
                         .as_deref()
                         .context("Missing Niri output name")?,
                 ])
+            } else if self.umbriel() {
+                self.monitor
+                    .output
+                    .as_deref()
+                    .map(|name| ["--output", name])
             } else {
                 None
             };
@@ -1127,6 +1140,15 @@ impl Linux {
             self.dms = true;
             return self.wait_for_launcher(false).await;
         }
+        if !self.x11()
+            && executable("noctalia").is_some()
+            && run("noctalia", &["msg", "panel-open", "launcher"])
+                .await
+                .is_ok()
+        {
+            sleep(Duration::from_millis(180)).await;
+            return Ok(());
+        }
         let candidates: &[(&str, &[&str])] = if self.x11() {
             &[
                 ("rofi", &["-show", "drun"]),
@@ -1180,6 +1202,10 @@ impl Linux {
                     )
                     .await
                 }
+                "show_desktop" if self.umbriel() => {
+                    run("umbriel", &["msg", "workspace-toggle-show-desktop"]).await?;
+                    Ok(())
+                }
                 "show_desktop" if self.gnome() => self.press("d", &["super".into()]).await,
                 "show_desktop" if self.kde() => {
                     if dbus_call_bool("org.kde.KWin", "/KWin", "org.kde.KWin", "showDesktop", true)
@@ -1205,6 +1231,15 @@ impl Linux {
                         "focus-workspace-down"
                     };
                     run("niri", &["msg", "action", action]).await?;
+                    Ok(())
+                }
+                key @ ("space_left" | "space_right") if self.umbriel() => {
+                    let action = if key == "space_left" {
+                        "workspace-previous"
+                    } else {
+                        "workspace-next"
+                    };
+                    run("umbriel", &["msg", action]).await?;
                     Ok(())
                 }
                 key @ ("space_left" | "space_right") if self.gnome() => {
@@ -1366,6 +1401,10 @@ impl Linux {
             Compositor::Hyprland => (run("hyprctl", &["activewindow", "-j"]).await, "class"),
             Compositor::Niri => (
                 run("niri", &["msg", "-j", "focused-window"]).await,
+                "app_id",
+            ),
+            Compositor::Umbriel => (
+                run("umbriel", &["focused-window", "--json"]).await,
                 "app_id",
             ),
             _ => return description,
@@ -2112,6 +2151,12 @@ mod tests {
             select_input_backend(Compositor::Hyprland, false, true, true),
             InputBackend::Hyprland
         );
+        for available in [true, false] {
+            assert_eq!(
+                select_input_backend(Compositor::Umbriel, available, available, available),
+                InputBackend::Umbriel
+            );
+        }
         assert_eq!(
             select_input_backend(Compositor::X11, false, false, false),
             InputBackend::X11Enigo
@@ -2160,7 +2205,7 @@ mod tests {
 
     #[tokio::test]
     async fn wayland_devices_refuse_global_ydotool_and_x11_init_is_lazy() -> Result<()> {
-        for compositor in [Compositor::Sway, Compositor::Niri] {
+        for compositor in [Compositor::Sway, Compositor::Niri, Compositor::Umbriel] {
             let (linux, _) = Linux::new(Monitor::default_for(compositor), None, false);
             let err = linux.ydotool(&["--help"]).await.unwrap_err();
             assert_eq!(
