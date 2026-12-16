@@ -3238,34 +3238,6 @@ fn load_png(png: &[u8]) -> Result<egui::ColorImage> {
     ))
 }
 
-#[cfg(windows)]
-fn configure_korean_font(ctx: &egui::Context) {
-    let Some(windows_dir) = std::env::var_os("WINDIR") else {
-        return;
-    };
-    let path = std::path::PathBuf::from(windows_dir)
-        .join("Fonts")
-        .join("malgun.ttf");
-    let Ok(font) = std::fs::read(path) else {
-        return;
-    };
-
-    let mut fonts = egui::FontDefinitions::default();
-    let family_name = "Malgun Gothic".to_owned();
-    fonts.font_data.insert(
-        family_name.clone(),
-        Arc::new(egui::FontData::from_owned(font)),
-    );
-    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts
-            .families
-            .entry(family)
-            .or_default()
-            .push(family_name.clone());
-    }
-    ctx.set_fonts(fonts);
-}
-
 pub fn run(opts: Options, runtime: Handle) -> Result<()> {
     let icon = eframe::icon_data::from_png_bytes(brand::ICON)?;
     let wordmark_light = load_wordmark(BarTheme::Light)?;
@@ -3308,8 +3280,7 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         native_options,
         Box::new(move |cc| {
             configure_visuals(&cc.egui_ctx, &palette);
-            #[cfg(windows)]
-            configure_korean_font(&cc.egui_ctx);
+            crate::fonts::install(&cc.egui_ctx);
             let wordmark_light = cc.egui_ctx.load_texture(
                 "freefall-wordmark-light",
                 wordmark_light,

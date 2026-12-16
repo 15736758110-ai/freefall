@@ -32,6 +32,10 @@ pub(crate) fn prepare_fonts() {
     text_engine();
 }
 
+pub(crate) fn with_font_system<R>(f: impl FnOnce(&mut FontSystem) -> R) -> R {
+    f(&mut text_engine().lock().unwrap().font_system)
+}
+
 fn text_engine() -> &'static Mutex<TextEngine> {
     static ENGINE: OnceLock<Mutex<TextEngine>> = OnceLock::new();
     ENGINE.get_or_init(|| {
