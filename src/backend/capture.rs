@@ -1,14 +1,14 @@
 use std::{
     env,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicU8, Ordering},
     },
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use image::{ImageFormat, RgbaImage, codecs::jpeg::JpegEncoder, imageops::FilterType};
+use image::{ImageFormat, RgbImage, RgbaImage, codecs::jpeg::JpegEncoder, imageops::FilterType};
 use serde_json::Value;
 use tokio::sync::watch;
 
@@ -16,7 +16,7 @@ use tokio::sync::watch;
 use super::portal::{PortalCapture, PortalOpenResult};
 use crate::{
     cursor::Cursor,
-    ink::Ink,
+    ink::LabelChip,
     options::executable,
     process::{command, output, run},
     protocol::Screen,
@@ -399,36 +399,150 @@ pub(crate) enum Source {
     Android(Screen, Dimensions),
 }
 
+pub(crate) const MAX_BANNER_CHARS: usize = 576;
+
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+pub(crate) fn sanitize_banner_text(raw: &str) -> String {
+    let mut out = String::new();
+    for word in raw
+        .split(|c: char| c.is_whitespace() || c.is_control() || is_bidi_control(c))
+        .filter(|s| !s.is_empty())
+    {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+fn bound_banner_text(raw: &str) -> Option<String> {
+    let clean = sanitize_banner_text(raw);
+    if clean.is_empty() {
+        return None;
+    }
+    let mut chars = clean.chars();
+    let bounded: String = chars.by_ref().take(MAX_BANNER_CHARS).collect();
+    if chars.next().is_some() {
+        Some(format!("{bounded}…"))
+    } else {
+        Some(bounded)
+    }
+}
+
+struct CachedChip {
+    canvas: (u32, u32),
+    chip: Option<LabelChip>,
+}
+
+struct ActionBannerInner {
+    text: String,
+    color: &'static str,
+    cached: Mutex<Option<CachedChip>>,
+    #[cfg(test)]
+    renders: std::sync::atomic::AtomicUsize,
+}
+
 #[derive(Clone)]
-pub(crate) struct ActionBanner(Arc<Value>);
+pub(crate) struct ActionBanner(Arc<ActionBannerInner>);
 
 impl ActionBanner {
-    pub(crate) fn new(text: String, color: &str) -> Self {
-        Self(Arc::new(serde_json::json!({
-            "type":"annotations.label", "x":36, "y":94, "size":28, "color":color, "text":text
+    pub(crate) fn new(text: &str, color: &'static str) -> Option<Self> {
+        let text = bound_banner_text(text)?;
+        Some(Self(Arc::new(ActionBannerInner {
+            text,
+            color,
+            cached: Mutex::new(None),
+            #[cfg(test)]
+            renders: std::sync::atomic::AtomicUsize::new(0),
         })))
     }
 
-    fn composite(self, jpeg: Vec<u8>) -> Result<Vec<u8>> {
-        let rgba = image::load_from_memory_with_format(&jpeg, ImageFormat::Jpeg)?.into_rgba8();
-        let (w, h) = rgba.dimensions();
-        let mut frame = tiny_skia::Pixmap::from_vec(
-            rgba.into_raw(),
-            tiny_skia::IntSize::from_wh(w, h).context("Empty capture")?,
-        )
-        .context("Invalid capture pixels")?;
-        Ink::new(w, h).draw_shape(&mut frame, tiny_skia::Transform::identity(), &self.0)?;
-        let rgba = RgbaImage::from_raw(w, h, frame.take()).context("Invalid banner pixels")?;
+    pub(crate) fn text(&self) -> &str {
+        &self.0.text
+    }
+
+    #[cfg(test)]
+    fn render_count(&self) -> usize {
+        self.0.renders.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn blend_rgb(&self, target: &mut RgbImage) {
+        let canvas = target.dimensions();
+        if canvas.0 == 0 || canvas.1 == 0 {
+            return;
+        }
+        let mut guard = self.0.cached.lock().unwrap();
+        let need_render = guard.as_ref().is_none_or(|c| c.canvas != canvas);
+        if need_render {
+            #[cfg(test)]
+            self.0.renders.fetch_add(1, Ordering::Relaxed);
+            let chip = match crate::ink::render_label_chip(
+                canvas.0,
+                canvas.1,
+                (36.0, 94.0),
+                &self.0.text,
+                28.0,
+                self.0.color,
+            ) {
+                Ok(chip) => chip,
+                Err(e) => {
+                    eprintln!("[ACTION] Could not render action banner: {e:#}");
+                    None
+                }
+            };
+            *guard = Some(CachedChip { canvas, chip });
+        }
+        if let Some(chip) = guard.as_ref().and_then(|c| c.chip.as_ref()) {
+            chip.blend_rgb(target);
+        }
+    }
+
+    fn composite_jpeg(&self, jpeg: Vec<u8>) -> Result<Vec<u8>> {
+        let mut rgb = image::load_from_memory_with_format(&jpeg, ImageFormat::Jpeg)?.into_rgb8();
+        self.blend_rgb(&mut rgb);
         let mut encoded = Vec::new();
-        JpegEncoder::new_with_quality(&mut encoded, 80).encode_image(&rgba)?;
+        JpegEncoder::new_with_quality(&mut encoded, 80).encode_image(&rgb)?;
         Ok(encoded)
+    }
+}
+
+type BannerState = (u64, Option<ActionBanner>);
+
+#[derive(Clone, Copy)]
+struct StaleCheck<'a> {
+    banner: &'a watch::Sender<BannerState>,
+    expected: u64,
+}
+
+impl StaleCheck<'_> {
+    fn is_stale(self) -> bool {
+        self.banner.borrow().0 != self.expected
+    }
+}
+
+pub(crate) struct BannerWatch(watch::Receiver<BannerState>);
+
+impl BannerWatch {
+    pub(crate) fn revision(&mut self) -> u64 {
+        self.0.borrow_and_update().0
+    }
+
+    pub(crate) async fn changed(&mut self) -> Result<()> {
+        self.0.changed().await.context("Banner unavailable")
     }
 }
 
 #[derive(Clone)]
 pub struct Capture {
     source: Source,
-    banner: watch::Sender<(u64, Option<ActionBanner>)>,
+    banner: watch::Sender<BannerState>,
 }
 
 impl Capture {
@@ -453,7 +567,11 @@ impl Capture {
         self.banner.borrow().1.is_some()
     }
 
-    pub(crate) fn set_banner_if_unchanged(&self, expected: u64, banner: ActionBanner) {
+    pub(crate) fn banner_text(&self) -> Option<String> {
+        self.banner.borrow().1.as_ref().map(|b| b.text().to_owned())
+    }
+
+    pub(crate) fn set_banner_if_unchanged(&self, expected: u64, banner: ActionBanner) -> bool {
         self.banner.send_if_modified(|(revision, current)| {
             if *revision != expected {
                 return false;
@@ -461,11 +579,11 @@ impl Capture {
             *revision += 1;
             *current = Some(banner);
             true
-        });
+        })
     }
 
-    pub(crate) fn watch_banner(&self) -> watch::Receiver<(u64, Option<ActionBanner>)> {
-        self.banner.subscribe()
+    pub(crate) fn watch_banner(&self) -> BannerWatch {
+        BannerWatch(self.banner.subscribe())
     }
 
     pub(crate) fn banner_revision(&self) -> u64 {
@@ -473,67 +591,114 @@ impl Capture {
     }
 
     pub async fn jpeg(&self) -> Result<Vec<u8>> {
-        let jpeg = self.source.jpeg().await?;
-        let Some(banner) = self.banner.borrow().1.clone() else {
-            return Ok(jpeg);
-        };
-        tokio::task::spawn_blocking(move || banner.composite(jpeg)).await?
+        let banner = self.banner.borrow().1.clone();
+        self.source.jpeg(banner, None).await?.context("Empty frame")
+    }
+
+    pub(crate) async fn jpeg_for_revision(&self, expected: u64) -> Result<Option<Vec<u8>>> {
+        let banner = self.banner.borrow().1.clone();
+        self.source
+            .jpeg(
+                banner,
+                Some(StaleCheck {
+                    banner: &self.banner,
+                    expected,
+                }),
+            )
+            .await
     }
 }
 
 impl Source {
-    async fn jpeg(&self) -> Result<Vec<u8>> {
+    async fn jpeg(
+        &self,
+        banner: Option<ActionBanner>,
+        stale: Option<StaleCheck<'_>>,
+    ) -> Result<Option<Vec<u8>>> {
+        let is_stale = || stale.is_some_and(StaleCheck::is_stale);
         let (data, format, screen, dimensions) = match self {
             #[cfg(test)]
             Self::Unavailable(attempts) => {
                 attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 anyhow::bail!("No display")
             }
-            Self::Sandbox(renderer) => return renderer.frame().await,
+            Self::Sandbox(renderer) => {
+                let jpeg = renderer.frame().await?;
+                if is_stale() {
+                    return Ok(None);
+                }
+                let Some(banner) = banner else {
+                    return Ok(Some(jpeg));
+                };
+                return Ok(Some(
+                    tokio::task::spawn_blocking(move || banner.composite_jpeg(jpeg)).await??,
+                ));
+            }
             Self::Linux(monitor) => match monitor.compositor {
                 Compositor::None => {
                     bail!("Wayland display required (or X11 DISPLAY) for Linux capture");
                 }
-                Compositor::Sway | Compositor::Hyprland => return capture_grim(monitor).await,
+                Compositor::Sway | Compositor::Hyprland => {
+                    return capture_grim(monitor, banner, stale).await;
+                }
                 Compositor::GnomeWayland | Compositor::KdeWayland => {
                     #[cfg(target_os = "linux")]
                     {
                         let portal = monitor.portal.as_ref().context(
                             "XDG Desktop Portal PipeWire capture session not initialized",
                         )?;
-                        return portal
-                            .jpeg(monitor.screen, monitor.dimensions.clone())
-                            .await;
+                        let frame = portal
+                            .jpeg(monitor.screen, monitor.dimensions.clone(), banner)
+                            .await?;
+                        return Ok((!is_stale()).then_some(frame));
                     }
                     #[cfg(not(target_os = "linux"))]
                     bail!("Wayland portal capture is only supported on Linux");
                 }
-                Compositor::X11 | Compositor::Windows => return capture_xcap(monitor).await,
+                Compositor::X11 | Compositor::Windows => {
+                    let frame = capture_xcap(monitor, banner).await?;
+                    return Ok((!is_stale()).then_some(frame));
+                }
                 Compositor::GenericWayland => {
                     #[cfg(target_os = "linux")]
                     if let Some(portal) = &monitor.portal {
-                        return portal
-                            .jpeg(monitor.screen, monitor.dimensions.clone())
-                            .await;
+                        let frame = portal
+                            .jpeg(monitor.screen, monitor.dimensions.clone(), banner)
+                            .await?;
+                        return Ok((!is_stale()).then_some(frame));
                     }
-                    return capture_generic_wayland(monitor).await;
+                    return capture_generic_wayland(monitor, banner, stale).await;
                 }
             },
-            Self::Windows(monitor) => return capture_xcap(monitor).await,
+            Self::Windows(monitor) => {
+                let frame = capture_xcap(monitor, banner).await?;
+                return Ok((!is_stale()).then_some(frame));
+            }
             Self::Android(screen, dimensions) => {
                 let bytes = output(
                     command("adb").args(["exec-out", "screencap", "-p"]),
                     Duration::from_secs(3),
                 )
                 .await?;
+                if is_stale() {
+                    return Ok(None);
+                }
                 (bytes, ImageFormat::Png, *screen, Some(dimensions.clone()))
             }
         };
-        tokio::task::spawn_blocking(move || convert(data, format, screen, dimensions)).await?
+        let frame = tokio::task::spawn_blocking(move || {
+            convert(data, format, screen, dimensions, banner.as_ref())
+        })
+        .await??;
+        Ok((!is_stale()).then_some(frame))
     }
 }
 
-async fn capture_grim(monitor: &Monitor) -> Result<Vec<u8>> {
+async fn capture_grim(
+    monitor: &Monitor,
+    banner: Option<ActionBanner>,
+    stale: Option<StaleCheck<'_>>,
+) -> Result<Option<Vec<u8>>> {
     ensure!(
         env_non_empty("WAYLAND_DISPLAY"),
         "Wayland display required for Linux capture"
@@ -545,13 +710,25 @@ async fn capture_grim(monitor: &Monitor) -> Result<Vec<u8>> {
         cmd.arg("-o").arg(output).arg("-s").arg(scale.to_string());
     }
     let bytes = output(cmd.arg("-"), Duration::from_millis(1500)).await?;
+    if stale.is_some_and(StaleCheck::is_stale) {
+        return Ok(None);
+    }
     let screen = monitor.screen;
     let dimensions = monitor.output.is_none().then(|| monitor.dimensions.clone());
-    tokio::task::spawn_blocking(move || convert(bytes, ImageFormat::Jpeg, screen, dimensions))
-        .await?
+    let frame = tokio::task::spawn_blocking(move || {
+        convert(
+            bytes,
+            ImageFormat::Jpeg,
+            screen,
+            dimensions,
+            banner.as_ref(),
+        )
+    })
+    .await??;
+    Ok(Some(frame))
 }
 
-async fn capture_xcap(monitor: &Monitor) -> Result<Vec<u8>> {
+async fn capture_xcap(monitor: &Monitor, banner: Option<ActionBanner>) -> Result<Vec<u8>> {
     let screen = monitor.screen;
     let dimensions = monitor.dimensions.clone();
     #[cfg(not(windows))]
@@ -564,7 +741,7 @@ async fn capture_xcap(monitor: &Monitor) -> Result<Vec<u8>> {
             let image = xcap_monitor
                 .capture_image()
                 .context("xcap monitor capture failed")?;
-            encode_rgba(image, screen, Some(dimensions))
+            encode_rgba(image, screen, Some(dimensions), banner.as_ref())
         })
         .await?
     }
@@ -589,23 +766,31 @@ async fn capture_xcap(monitor: &Monitor) -> Result<Vec<u8>> {
             let image = xcap_monitor
                 .capture_image()
                 .context("xcap monitor capture failed")?;
-            encode_rgba(image, screen, Some(dimensions))
+            encode_rgba(image, screen, Some(dimensions), banner.as_ref())
         })
         .await?
     }
 }
 
-async fn capture_generic_wayland(monitor: &Monitor) -> Result<Vec<u8>> {
+async fn capture_generic_wayland(
+    monitor: &Monitor,
+    banner: Option<ActionBanner>,
+    stale: Option<StaleCheck<'_>>,
+) -> Result<Option<Vec<u8>>> {
     ensure!(
         env_non_empty("WAYLAND_DISPLAY"),
         "Wayland display required for Linux capture"
     );
+    let is_stale = || stale.is_some_and(StaleCheck::is_stale);
     match monitor.wayland_capture.load(Ordering::Relaxed) {
-        WAYLAND_CAPTURE_GRIM => capture_grim(monitor).await,
-        WAYLAND_CAPTURE_XCAP => capture_xcap(monitor).await,
+        WAYLAND_CAPTURE_GRIM => capture_grim(monitor, banner, stale).await,
+        WAYLAND_CAPTURE_XCAP => {
+            let frame = capture_xcap(monitor, banner).await?;
+            Ok((!is_stale()).then_some(frame))
+        }
         _ => {
             if executable("grim").is_some() {
-                match capture_grim(monitor).await {
+                match capture_grim(monitor, banner.clone(), stale).await {
                     Ok(frame) => {
                         monitor
                             .wayland_capture
@@ -614,12 +799,12 @@ async fn capture_generic_wayland(monitor: &Monitor) -> Result<Vec<u8>> {
                     }
                     Err(grim_err) => {
                         if monitor.has_xcap() {
-                            match capture_xcap(monitor).await {
+                            match capture_xcap(monitor, banner).await {
                                 Ok(frame) => {
                                     monitor
                                         .wayland_capture
                                         .store(WAYLAND_CAPTURE_XCAP, Ordering::Relaxed);
-                                    return Ok(frame);
+                                    return Ok((!is_stale()).then_some(frame));
                                 }
                                 Err(xcap_err) => {
                                     bail!(
@@ -633,11 +818,11 @@ async fn capture_generic_wayland(monitor: &Monitor) -> Result<Vec<u8>> {
                 }
             }
             if monitor.has_xcap() {
-                let frame = capture_xcap(monitor).await?;
+                let frame = capture_xcap(monitor, banner).await?;
                 monitor
                     .wayland_capture
                     .store(WAYLAND_CAPTURE_XCAP, Ordering::Relaxed);
-                Ok(frame)
+                Ok((!is_stale()).then_some(frame))
             } else {
                 bail!(
                     "Wayland capture unavailable: install grim (wlroots) or run with XDG Desktop Portal / xcap support"
@@ -651,6 +836,7 @@ pub(crate) fn encode_rgba(
     image: RgbaImage,
     screen: Screen,
     dimensions: Option<Dimensions>,
+    banner: Option<&ActionBanner>,
 ) -> Result<Vec<u8>> {
     let source = image.dimensions();
     ensure!(
@@ -660,13 +846,16 @@ pub(crate) fn encode_rgba(
         "Invalid capture dimensions"
     );
     let dynamic = image::DynamicImage::ImageRgba8(image);
-    let rgb = if source == (screen.width, screen.height) {
+    let mut rgb = if source == (screen.width, screen.height) {
         dynamic.into_rgb8()
     } else {
         dynamic
             .resize_exact(screen.width, screen.height, FilterType::Triangle)
             .into_rgb8()
     };
+    if let Some(banner) = banner {
+        banner.blend_rgb(&mut rgb);
+    }
     let mut jpeg = Vec::new();
     JpegEncoder::new_with_quality(&mut jpeg, 80).encode_image(&rgb)?;
     if let Some(size) = dimensions {
@@ -680,6 +869,7 @@ fn convert(
     format: ImageFormat,
     screen: Screen,
     dimensions: Option<Dimensions>,
+    banner: Option<&ActionBanner>,
 ) -> Result<Vec<u8>> {
     let source =
         image::ImageReader::with_format(std::io::Cursor::new(&data), format).into_dimensions()?;
@@ -689,18 +879,26 @@ fn convert(
             && u64::from(source.0) * u64::from(source.1) <= 64 * 1024 * 1024,
         "Invalid capture dimensions"
     );
-    let frame = if format == ImageFormat::Jpeg
+    let frame = if banner.is_none()
+        && format == ImageFormat::Jpeg
         && source == (screen.width, screen.height)
         && data.ends_with(&[0xff, 0xd9])
     {
         data
     } else {
         let image = image::load_from_memory_with_format(&data, format)?;
-        let scaled = image
-            .resize_exact(screen.width, screen.height, FilterType::Triangle)
-            .into_rgb8();
+        let mut rgb = if source == (screen.width, screen.height) {
+            image.into_rgb8()
+        } else {
+            image
+                .resize_exact(screen.width, screen.height, FilterType::Triangle)
+                .into_rgb8()
+        };
+        if let Some(banner) = banner {
+            banner.blend_rgb(&mut rgb);
+        }
         let mut jpeg = Vec::new();
-        JpegEncoder::new_with_quality(&mut jpeg, 80).encode_image(&scaled)?;
+        JpegEncoder::new_with_quality(&mut jpeg, 80).encode_image(&rgb)?;
         jpeg
     };
     if let Some(size) = dimensions {
@@ -775,6 +973,97 @@ mod tests {
     }
 
     #[test]
+    fn banner_sanitizes_control_bidi_and_maliciously_long_text() -> Result<()> {
+        for empty in ["", "   \n\t  ", "\0\x07\x1b", "\u{202E}\u{2066}\u{200F}"] {
+            assert!(ActionBanner::new(empty, "cyan").is_none());
+        }
+        let malicious = format!("\0\u{202E}@ff evil\x07\n{}\0tail", "X".repeat(100 * 1024));
+        let banner = ActionBanner::new(&malicious, "orange").context("expected banner")?;
+        assert!(
+            !banner
+                .text()
+                .chars()
+                .any(|c| c.is_control() || is_bidi_control(c))
+        );
+        assert_eq!(banner.text().chars().count(), MAX_BANNER_CHARS + 1);
+        assert!(banner.text().ends_with('…'));
+        let screen = scale_screen(1280, 720)?;
+        let image = RgbaImage::from_pixel(1280, 720, image::Rgba([20, 24, 32, 255]));
+        let jpeg = encode_rgba(image, screen, None, Some(&banner))?;
+        assert!(jpeg.starts_with(&[0xff, 0xd8]));
+        Ok(())
+    }
+
+    #[test]
+    fn banner_chip_is_cached_and_blended_before_encoding() -> Result<()> {
+        let banner = ActionBanner::new("@ff os • Linux x86_64", "cyan").context("banner")?;
+        let screen = scale_screen(1280, 720)?;
+        let plain_rgba = RgbaImage::from_pixel(1280, 720, image::Rgba([16, 20, 28, 255]));
+        let plain_jpeg = encode_rgba(plain_rgba.clone(), screen, None, None)?;
+
+        let mut last = Vec::new();
+        for _ in 0..3 {
+            last = encode_rgba(plain_rgba.clone(), screen, None, Some(&banner))?;
+        }
+        assert_eq!(banner.render_count(), 1);
+        assert!(last != plain_jpeg);
+        let decoded = image::load_from_memory(&last)?.into_rgb8();
+        assert!(
+            image::imageops::crop_imm(&decoded, 36, 94, 240, 65)
+                .to_image()
+                .pixels()
+                .any(|p| p[1] > 145 && p[2] > 145 && p[0] < 100)
+        );
+
+        // Changing canvas dimensions invalidates the cached chip once.
+        let small = Screen {
+            width: 640,
+            height: 360,
+            ink: true,
+        };
+        let _ = encode_rgba(plain_rgba, small, None, Some(&banner))?;
+        assert_eq!(banner.render_count(), 2);
+
+        // `convert` preserves exact JPEG bytes when no banner is active and blends when set.
+        assert_eq!(
+            convert(plain_jpeg.clone(), ImageFormat::Jpeg, screen, None, None)?,
+            plain_jpeg
+        );
+        let with_banner = convert(
+            plain_jpeg.clone(),
+            ImageFormat::Jpeg,
+            screen,
+            None,
+            Some(&banner),
+        )?;
+        assert!(with_banner != plain_jpeg);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_overlay_rejects_local_actions_without_setting_banner() -> Result<()> {
+        let mut desktop = action_desktop().await?;
+        desktop.renderer = None;
+        desktop.screen.ink = false;
+        let dir = tempfile::tempdir()?;
+        let marker = dir.path().join("ran");
+        desktop.actions = serde_json::from_value(json!({
+            "touch": {"description":"Touch marker", "argv":["sh","-c",r#"touch "$1"; echo hi"#, "touch", marker]}
+        }))?;
+        let plain = desktop.capture.jpeg().await?;
+        let err = desktop
+            .execute(&json!({"type":"computer.text","text":"@ff touch"}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("overlay"));
+        assert!(!marker.exists());
+        assert!(!desktop.capture.has_banner());
+        assert!(desktop.capture.jpeg().await? == plain);
+        Ok(())
+    }
+
+    #[test]
     fn monitor_coordinates_use_focused_output_scale_and_signed_offsets() -> Result<()> {
         let monitor = Monitor::hyprland(
             &json!([{"name":"other"},{"focused":true,"name":"DP-2","width":4300,"height":1800,"scale":1.25,"x":-3440,"y":-120}]),
@@ -801,13 +1090,14 @@ mod tests {
             ImageFormat::Png,
             screen,
             Some(dims.clone()),
+            None,
         )?;
         assert_eq!(*dims.read().unwrap(), (108, 240));
         assert_eq!(
             image::load_from_memory(&jpeg)?.to_rgb8().dimensions(),
             (54, 120)
         );
-        assert!(convert(vec![], ImageFormat::Png, screen, Some(dims)).is_err());
+        assert!(convert(vec![], ImageFormat::Png, screen, Some(dims), None).is_err());
         Ok(())
     }
 
@@ -909,7 +1199,7 @@ mod tests {
         let dims = Arc::new(RwLock::new((0, 0)));
         let screen = scale_screen(1920, 1080)?;
         let image = RgbaImage::from_pixel(320, 180, image::Rgba([40, 160, 220, 255]));
-        let jpeg = encode_rgba(image, screen, Some(dims.clone()))?;
+        let jpeg = encode_rgba(image, screen, Some(dims.clone()), None)?;
         assert_eq!(*dims.read().unwrap(), (320, 180));
         let decoded = image::load_from_memory(&jpeg)?.to_rgb8();
         assert_eq!(decoded.dimensions(), (1280, 720));

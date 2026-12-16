@@ -12,7 +12,7 @@ use tokio::{
 };
 
 use crate::{
-    backend::capture::{ActionBanner, Capture},
+    backend::capture::{ActionBanner, Capture, sanitize_banner_text},
     process::{command, isolate_process_group},
 };
 
@@ -92,12 +92,35 @@ impl Actions {
         capture: &Capture,
         rev: u64,
     ) -> Result<()> {
-        let banner = match &result {
-            Ok(output) if output.is_empty() => return Ok(()),
-            Ok(output) => ActionBanner::new(format!("@ff {name}   •   {output}"), "cyan"),
-            Err(e) => ActionBanner::new(format!("@ff   •   {e}"), "orange"),
-        };
-        capture.set_banner_if_unchanged(rev, banner);
+        match &result {
+            Ok(output) => {
+                let clean = sanitize_banner_text(output);
+                if clean.is_empty() {
+                    println!("[ACTION] @ff {name} (no output)");
+                    return Ok(());
+                }
+                if let Some(banner) = ActionBanner::new(&format!("@ff {name} • {clean}"), "cyan")
+                {
+                    let shown = capture.set_banner_if_unchanged(rev, banner.clone());
+                    if shown {
+                        println!("[ACTION] {}", banner.text());
+                    } else {
+                        println!("[ACTION] {} (cleared before display)", banner.text());
+                    }
+                }
+            }
+            Err(e) => {
+                let detail = sanitize_banner_text(&e.to_string());
+                let detail = if detail.is_empty() {
+                    "Local action failed"
+                } else {
+                    &detail
+                };
+                if let Some(banner) = ActionBanner::new(&format!("@ff • {detail}"), "orange") {
+                    capture.set_banner_if_unchanged(rev, banner);
+                }
+            }
+        }
         result.map(|_| ())
     }
 }
@@ -237,11 +260,14 @@ impl Action {
             const LIMIT: usize = 512;
             loop {
                 let chunk = stdout.fill_buf().await?;
-                let spaces = chunk.len() - chunk.trim_ascii_start().len();
-                if spaces == 0 {
+                let skip = chunk
+                    .iter()
+                    .take_while(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                    .count();
+                if skip == 0 {
                     break;
                 }
-                stdout.consume(spaces);
+                stdout.consume(skip);
             }
             let mut data = Vec::new();
             (&mut stdout)
@@ -251,13 +277,13 @@ impl Action {
             let truncated = data.len() > LIMIT;
             if truncated {
                 data.truncate(LIMIT);
+                trim_incomplete_utf8(&mut data);
                 tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
             }
             let status = child.child.wait().await?;
             ensure!(status.success(), "Local action failed ({status})");
             let raw = String::from_utf8_lossy(&data);
-            let mut text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-            text.retain(|c| !c.is_control());
+            let mut text = sanitize_banner_text(&raw);
             if truncated && !text.is_empty() {
                 text.push('…');
             }
@@ -265,6 +291,15 @@ impl Action {
         })
         .await
         .context("Local action timed out")?
+    }
+}
+
+fn trim_incomplete_utf8(data: &mut Vec<u8>) {
+    if let Some(start) = data.iter().rposition(|&b| (b & 0b1100_0000) != 0b1000_0000)
+        && data.len() - start <= 3
+        && std::str::from_utf8(&data[start..]).is_err_and(|e| e.error_len().is_none())
+    {
+        data.truncate(start);
     }
 }
 
@@ -373,6 +408,56 @@ mod tests {
         };
         let output = action.run().await?;
         assert_eq!(output, format!("{}…", "0".repeat(512)));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn leading_control_bytes_utf8_boundaries_and_invalid_errors_are_sanitized() -> Result<()>
+    {
+        let leading_nuls = Action {
+            description: "Leading control bytes".into(),
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                r#"head -c 1000 /dev/zero; printf '\007\n  ok\0world\n'"#.into(),
+            ],
+        };
+        assert_eq!(leading_nuls.run().await?, "ok world");
+
+        let utf8_boundary = Action {
+            description: "UTF-8 boundary".into(),
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                r#"head -c 510 /dev/zero | tr '\0' 'a'; printf '\344\270\255'"#.into(),
+            ],
+        };
+        let bounded = utf8_boundary.run().await?;
+        assert_eq!(bounded, format!("{}…", "a".repeat(510)));
+        assert!(!bounded.contains('\u{FFFD}'));
+
+        let bidi = Action {
+            description: "BiDi control".into(),
+            argv: vec![
+                "sh".into(),
+                "-c".into(),
+                r#"printf '\342\200\256safe\n'"#.into(),
+            ],
+        };
+        assert_eq!(bidi.run().await?, "safe");
+
+        let renderer = Renderer::sandbox(false)?;
+        let capture = Capture::new(Source::Sandbox(renderer));
+        let rev = capture.clear_banner();
+        let huge_error = format!("bad\0error\n{}", "E".repeat(80 * 1024));
+        assert!(
+            Actions::show_result("bad", Err(anyhow::anyhow!(huge_error)), &capture, rev).is_err()
+        );
+        let text = capture.banner_text().context("expected error banner")?;
+        assert!(!text.contains('\0'));
+        assert!(text.ends_with('…'));
+        assert!(capture.jpeg().await?.starts_with(&[0xff, 0xd8]));
         Ok(())
     }
 

@@ -541,12 +541,7 @@ impl Ink {
         Ok(())
     }
 
-    pub(crate) fn draw_shape(
-        &self,
-        pixmap: &mut Pixmap,
-        transform: Transform,
-        cmd: &Value,
-    ) -> Result<()> {
+    fn draw_shape(&self, pixmap: &mut Pixmap, transform: Transform, cmd: &Value) -> Result<()> {
         let short = cmd["type"]
             .as_str()
             .unwrap_or_default()
@@ -684,20 +679,78 @@ impl Ink {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_label(
-    pixmap: &mut Pixmap,
-    transform: Transform,
+pub(crate) struct LabelChip {
+    x: i32,
+    y: i32,
+    pixmap: Pixmap,
+}
+
+impl LabelChip {
+    pub(crate) fn blend_rgb(&self, target: &mut image::RgbImage) {
+        let (tw, th) = target.dimensions();
+        let cw = self.pixmap.width() as i32;
+        let ch = self.pixmap.height() as i32;
+        let src = self.pixmap.data();
+        let dst = target.as_mut();
+        let x0 = self.x.max(0);
+        let y0 = self.y.max(0);
+        let x1 = self.x.saturating_add(cw).min(tw as i32);
+        let y1 = self.y.saturating_add(ch).min(th as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        for py in y0..y1 {
+            let sy = (py - self.y) as usize;
+            let dy = py as usize;
+            for px in x0..x1 {
+                let sx = (px - self.x) as usize;
+                let si = (sy * cw as usize + sx) * 4;
+                let sa = src[si + 3];
+                if sa == 0 {
+                    continue;
+                }
+                let di = (dy * tw as usize + px as usize) * 3;
+                if sa == 255 {
+                    dst[di] = src[si];
+                    dst[di + 1] = src[si + 1];
+                    dst[di + 2] = src[si + 2];
+                } else {
+                    let inv = 255 - u32::from(sa);
+                    dst[di] = (u32::from(src[si]) + (u32::from(dst[di]) * inv + 127) / 255).min(255)
+                        as u8;
+                    dst[di + 1] = (u32::from(src[si + 1])
+                        + (u32::from(dst[di + 1]) * inv + 127) / 255)
+                        .min(255) as u8;
+                    dst[di + 2] = (u32::from(src[si + 2])
+                        + (u32::from(dst[di + 2]) * inv + 127) / 255)
+                        .min(255) as u8;
+                }
+            }
+        }
+    }
+}
+
+struct PlacedLabelChip {
+    x: f64,
+    y: f64,
+    scale: f64,
+    width: f64,
+    height: f64,
+    pixmap: Pixmap,
+}
+
+fn layout_label_chip(
     canvas_w: i32,
     canvas_h: i32,
     (px, py): Point,
     text: &str,
     size: f64,
     color: Color,
-) -> Result<()> {
+) -> Result<Option<PlacedLabelChip>> {
     ensure!(!text.trim().is_empty(), "Empty ink text");
+    ensure!(canvas_w > 0 && canvas_h > 0, "Invalid label canvas size");
     let (w, h) = (f64::from(canvas_w), f64::from(canvas_h));
-    let size = size.min(h / 2.0).min(w / 2.0);
+    let size = size.min(h / 2.0).min(w / 2.0).max(1.0);
     let pad = (size * 0.23).round().max(3.0);
     let mut block = TextBlock::new(text, size, canvas_w - 2 * pad as i32)?;
     let (width, height) = (
@@ -717,7 +770,7 @@ fn draw_label(
     let bw = width.ceil().max(1.0) as u32;
     let bh = height.ceil().max(1.0) as u32;
     let Some(mut chip) = Pixmap::new(bw, bh) else {
-        return Ok(());
+        return Ok(None);
     };
     if let Some(bg) = rounded_rect_path(
         0.0,
@@ -736,16 +789,88 @@ fn draw_label(
         chip.fill_path(&bg, &fill, FillRule::Winding, Transform::identity(), None);
     }
     block.draw(&mut chip, pad.round() as i32, 0, color);
+    Ok(Some(PlacedLabelChip {
+        x,
+        y,
+        scale,
+        width,
+        height,
+        pixmap: chip,
+    }))
+}
 
+pub(crate) fn render_label_chip(
+    canvas_w: u32,
+    canvas_h: u32,
+    anchor: Point,
+    text: &str,
+    size: f64,
+    color: &str,
+) -> Result<Option<LabelChip>> {
+    let cw = i32::try_from(canvas_w).context("Label canvas too wide")?;
+    let ch = i32::try_from(canvas_h).context("Label canvas too tall")?;
+    let Some(placed) = layout_label_chip(cw, ch, anchor, text, size, Color::parse(color))? else {
+        return Ok(None);
+    };
+    let pixmap = if (placed.scale - 1.0).abs() < f64::EPSILON {
+        placed.pixmap
+    } else {
+        let sw = (placed.width * placed.scale)
+            .ceil()
+            .max(1.0)
+            .min(f64::from(canvas_w)) as u32;
+        let sh = (placed.height * placed.scale)
+            .ceil()
+            .max(1.0)
+            .min(f64::from(canvas_h)) as u32;
+        let Some(mut scaled) = Pixmap::new(sw, sh) else {
+            return Ok(None);
+        };
+        let paint = PixmapPaint {
+            opacity: 1.0,
+            blend_mode: BlendMode::SourceOver,
+            quality: FilterQuality::Bilinear,
+        };
+        scaled.draw_pixmap(
+            0,
+            0,
+            placed.pixmap.as_ref(),
+            &paint,
+            Transform::from_scale(placed.scale as f32, placed.scale as f32),
+            None,
+        );
+        scaled
+    };
+    Ok(Some(LabelChip {
+        x: placed.x.round() as i32,
+        y: placed.y.round() as i32,
+        pixmap,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_label(
+    pixmap: &mut Pixmap,
+    transform: Transform,
+    canvas_w: i32,
+    canvas_h: i32,
+    anchor: Point,
+    text: &str,
+    size: f64,
+    color: Color,
+) -> Result<()> {
+    let Some(placed) = layout_label_chip(canvas_w, canvas_h, anchor, text, size, color)? else {
+        return Ok(());
+    };
     let paint = PixmapPaint {
         opacity: 1.0,
         blend_mode: BlendMode::SourceOver,
         quality: FilterQuality::Bilinear,
     };
-    let placed = transform
-        .pre_translate(x as f32, y as f32)
-        .pre_scale(scale as f32, scale as f32);
-    pixmap.draw_pixmap(0, 0, chip.as_ref(), &paint, placed, None);
+    let placed_transform = transform
+        .pre_translate(placed.x as f32, placed.y as f32)
+        .pre_scale(placed.scale as f32, placed.scale as f32);
+    pixmap.draw_pixmap(0, 0, placed.pixmap.as_ref(), &paint, placed_transform, None);
     Ok(())
 }
 

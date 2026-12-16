@@ -14,7 +14,7 @@ use tokio::{
 };
 
 use crate::{
-    backend::{Backend, Capture, capture::ActionBanner},
+    backend::{Backend, Capture},
     demo,
     ink::Tone,
     options::{Options, Transport},
@@ -49,16 +49,17 @@ pub enum SessionEvent {
 }
 
 pub struct Delivery {
-    banner: watch::Receiver<(u64, Option<ActionBanner>)>,
+    capture: Capture,
+    banner_rev: u64,
     last_frame: watch::Sender<Option<Instant>>,
     completed: oneshot::Sender<()>,
 }
 
 impl Delivery {
     pub async fn transmit<E>(self, send: impl Future<Output = Result<(), E>>) -> Result<(), E> {
-        if matches!(self.banner.has_changed(), Ok(false)) {
+        if self.capture.banner_revision() == self.banner_rev {
             send.await?;
-            if matches!(self.banner.has_changed(), Ok(false)) {
+            if self.capture.banner_revision() == self.banner_rev {
                 self.last_frame.send_replace(Some(Instant::now()));
             }
         }
@@ -167,9 +168,13 @@ impl Session<'_> {
         let mut failures = 0;
         loop {
             let start = Instant::now();
-            let revision = banner.borrow_and_update().0;
-            let frame = match capture.jpeg().await {
-                Ok(bytes) => bytes,
+            let revision = banner.revision();
+            let frame = match capture.jpeg_for_revision(revision).await {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    failures = 0;
+                    continue;
+                }
                 Err(e) => {
                     self.last_frame.send_replace(None);
                     failures += 1;
@@ -193,7 +198,8 @@ impl Session<'_> {
             permit.send(Packet::Frame(
                 frame,
                 Delivery {
-                    banner: banner.clone(),
+                    capture: capture.clone(),
+                    banner_rev: revision,
                     last_frame: self.last_frame.clone(),
                     completed,
                 },
@@ -203,7 +209,7 @@ impl Session<'_> {
                 .await
                 .context("Frame delivery stalled")?;
             tokio::select! {
-                changed = banner.changed() => changed.context("Banner unavailable")?,
+                changed = banner.changed() => changed?,
                 _ = sleep(period.saturating_sub(start.elapsed())) => {}
             }
         }
@@ -389,6 +395,21 @@ impl Session<'_> {
                             if self.opts.transport() == Transport::Chrome {
                                 self.send(json!({"kind":"failed","message":message}))
                                     .await?;
+                            }
+                        } else if let Some(action) = backend.action_request(cmd) {
+                            let banner = backend.capture.banner_text();
+                            self.trace
+                                .record("action", &json!({"name": action, "output": banner}));
+                            let summary = match &banner {
+                                Some(text) => format!("Sent to Skydive: {text}"),
+                                None => format!("Ran @ff {action} (no output)"),
+                            };
+                            self.notify(SessionEvent::Log(summary.clone()));
+                            if self.opts.transport() == Transport::Chrome {
+                                self.send(
+                                    json!({"kind":"log","message":format!("[ACTION] {summary}")}),
+                                )
+                                .await?;
                             }
                         } else if kind == "computer.ink" && cmd["tool"] == "text1" {
                             let text = cmd["text"].as_str().unwrap_or_default();
@@ -872,6 +893,150 @@ mod tests {
         assert!(saw_connected);
         assert!(saw_reply);
         assert!(saw_cleared);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn action_audit_logs_and_local_clears_work_on_native_and_chrome() -> Result<()> {
+        let make_desktop = async |args: &[&str]| -> Result<(Options, Backend)> {
+            let mut opts = Options::parse_from(args);
+            opts.actions = serde_json::from_value(json!({
+                "echo": {"description":"Echo", "argv":["sh","-c","echo hello"]}
+            }))?;
+            opts.actions.validate()?;
+            let mut backend = Backend::open(&opts).await?;
+            backend.use_desktop_input_for_tests();
+            Ok((opts, backend))
+        };
+
+        // Native transport with observer (--bar) + ControlCommand::ClearOverlay.
+        {
+            let (opts, mut backend) = make_desktop(&["freefall", "--bar"]).await?;
+            let trace = Trace::default();
+            let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+            let (ctrl_tx, ctrl_rx) = mpsc::channel(8);
+            let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
+            let session = session.with_observer(obs_tx);
+            let capture = backend.capture.clone();
+            let plain = capture.jpeg().await?;
+            let driver = async {
+                receive(&peer, json!({"type":"session.created"})).await?;
+                let Packet::Frame(_, sent) = peer.outgoing.recv().await.unwrap() else {
+                    panic!()
+                };
+                sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+                receive(
+                    &peer,
+                    json!({"type":"computer.commands","updates":[
+                        {"op":"ready","command_id":"a1","command":{"type":"computer.text","text":"@ff echo"}}
+                    ]}),
+                )
+                .await?;
+                loop {
+                    match peer.outgoing.recv().await.context("No ack")? {
+                        Packet::Frame(_, sent) => {
+                            sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+                        }
+                        Packet::Json(msg) if msg["event"]["type"] == "computer.command.results" => {
+                            break;
+                        }
+                        Packet::Json(_) => {}
+                    }
+                }
+                assert_eq!(capture.banner_text().as_deref(), Some("@ff echo • hello"));
+                assert!(capture.jpeg().await? != plain);
+                ctrl_tx.send(ControlCommand::ClearOverlay).await?;
+                timeout(Duration::from_secs(1), async {
+                    while capture.banner_text().is_some() {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await?;
+                assert!(capture.jpeg().await? == plain);
+                ctrl_tx.send(ControlCommand::Disconnect).await?;
+                Ok::<(), anyhow::Error>(())
+            };
+            timeout(Duration::from_secs(5), async {
+                tokio::try_join!(
+                    session.run_with_control(&mut backend, events, Some(ctrl_rx)),
+                    driver
+                )
+            })
+            .await??;
+            let mut saw_action_log = false;
+            let mut saw_cleared = false;
+            while let Ok(ev) = obs_rx.try_recv() {
+                match ev {
+                    SessionEvent::Log(msg) if msg == "Sent to Skydive: @ff echo • hello" => {
+                        saw_action_log = true;
+                    }
+                    SessionEvent::Cleared => saw_cleared = true,
+                    _ => {}
+                }
+            }
+            assert!(saw_action_log);
+            assert!(saw_cleared);
+        }
+
+        // Chrome transport emits local log packet and clears banner on clear_overlay.
+        {
+            let (opts, mut backend) =
+                make_desktop(&["freefall", "--ui", "--transport", "chrome"]).await?;
+            let trace = Trace::default();
+            let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
+            let capture = backend.capture.clone();
+            let plain = capture.jpeg().await?;
+            let driver = async {
+                receive(&peer, json!({"type":"session.created"})).await?;
+                let Packet::Frame(_, sent) = peer.outgoing.recv().await.unwrap() else {
+                    panic!()
+                };
+                sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+                receive(
+                    &peer,
+                    json!({"type":"computer.commands","updates":[
+                        {"op":"ready","command_id":"a1","command":{"type":"computer.text","text":"@ff echo"}}
+                    ]}),
+                )
+                .await?;
+                let mut saw_log = false;
+                loop {
+                    match peer.outgoing.recv().await.context("No ack")? {
+                        Packet::Frame(_, sent) => {
+                            sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+                        }
+                        Packet::Json(msg) if msg["kind"] == "log" => {
+                            assert_eq!(
+                                msg["message"].as_str(),
+                                Some("[ACTION] Sent to Skydive: @ff echo • hello")
+                            );
+                            saw_log = true;
+                        }
+                        Packet::Json(msg) if msg["event"]["type"] == "computer.command.results" => {
+                            break;
+                        }
+                        Packet::Json(_) => {}
+                    }
+                }
+                assert!(saw_log);
+                assert!(capture.jpeg().await? != plain);
+                peer.incoming.send(json!({"kind":"clear_overlay"})).await?;
+                timeout(Duration::from_secs(1), async {
+                    while capture.banner_text().is_some() {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await?;
+                assert!(capture.jpeg().await? == plain);
+                peer.incoming.send(json!({"kind":"dc_closed"})).await?;
+                Ok::<(), anyhow::Error>(())
+            };
+            timeout(Duration::from_secs(5), async {
+                tokio::try_join!(session.run(&mut backend, events), driver)
+            })
+            .await??;
+        }
         Ok(())
     }
 }

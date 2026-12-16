@@ -217,13 +217,23 @@ impl Backend {
         }
     }
 
+    pub(crate) fn action_request<'a>(&self, cmd: &'a Value) -> Option<&'a str> {
+        (matches!(self.input, Input::Linux(_) | Input::Windows(_))
+            && cmd["type"].as_str() == Some("computer.text"))
+        .then(|| cmd["text"].as_str().and_then(|t| self.actions.request(t)))
+        .flatten()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn use_desktop_input_for_tests(&mut self) {
+        self.input = Input::Windows(Box::new(Windows::new(Monitor::default_for(
+            Compositor::Windows,
+        ))));
+    }
+
     pub async fn execute(&mut self, cmd: &Value) -> Result<()> {
         let kind = cmd["type"].as_str().context("Missing command type")?;
-        if matches!(self.input, Input::Linux(_) | Input::Windows(_))
-            && kind == "computer.text"
-            && let Some(text) = cmd["text"].as_str()
-            && let Some(name) = self.actions.request(text)
-        {
+        if let Some(name) = self.action_request(cmd) {
             self.renderer
                 .as_ref()
                 .context("Local actions require an overlay")?;

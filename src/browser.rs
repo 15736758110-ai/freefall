@@ -184,6 +184,9 @@ async fn overlay(app: Shared, test: bool) -> Response {
 }
 
 async fn update_overlay(app: &App, test: bool) -> Result<Option<Vec<u8>>> {
+    if !test {
+        app.capture.clear_banner();
+    }
     let renderer = app.renderer.as_ref().context("Overlay unavailable")?;
     if test {
         let (x, y) = (app.screen.width as i32 / 2, app.screen.height as i32 / 2);
@@ -206,7 +209,6 @@ async fn update_overlay(app: &App, test: bool) -> Result<Option<Vec<u8>>> {
             }))
             .await?;
     } else {
-        app.capture.clear_banner();
         renderer.apply(&json!({"type":"annotations.clear"})).await?;
         renderer.status("", Tone::Info).await?;
     }
@@ -485,5 +487,40 @@ mod tests {
         let opts = Options::parse_from(["freefall", "--transport", "chrome"]);
         let html = page(&opts, crate::sandbox::SCREEN);
         assert!(html.contains("AUTO_CONNECT = true") && html.contains("USE_MIC = false"));
+    }
+
+    #[tokio::test]
+    async fn browser_clear_overlay_clears_capture_banner() -> Result<()> {
+        use crate::backend::capture::ActionBanner;
+
+        let opts = Options::parse_from(["freefall", "--ui"]);
+        let backend = Backend::open(&opts).await?;
+        let capture = backend.capture.clone();
+        let plain = capture.jpeg().await?;
+        let rev = capture.clear_banner();
+        capture.set_banner_if_unchanged(
+            rev,
+            ActionBanner::new("@ff os • Linux", "cyan").context("banner")?,
+        );
+        assert!(capture.jpeg().await? != plain);
+
+        let (finished, _rx) = mpsc::channel(1);
+        let app = App {
+            opts,
+            trace: Trace::default(),
+            port: 0,
+            finished,
+            screen: backend.screen,
+            renderer: backend.renderer.clone(),
+            capture: backend.capture.clone(),
+            backend: Arc::new(AsyncMutex::new(backend)),
+            active: Mutex::new(None),
+            stop: CancellationToken::new(),
+        };
+        let frame = update_overlay(&app, false).await?;
+        assert!(frame.is_some());
+        assert!(capture.banner_text().is_none());
+        assert!(capture.jpeg().await? == plain);
+        Ok(())
     }
 }
