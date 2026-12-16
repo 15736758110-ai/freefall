@@ -217,6 +217,39 @@ pub fn clamp_bar_position(
     ))
 }
 
+fn initial_window_level(x11: bool) -> egui::WindowLevel {
+    if x11 {
+        egui::WindowLevel::Normal
+    } else {
+        egui::WindowLevel::AlwaysOnTop
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn supports_above() -> Result<bool> {
+    use x11rb::{
+        connection::Connection,
+        protocol::xproto::{AtomEnum, ConnectionExt},
+        rust_connection::RustConnection,
+    };
+    let (conn, index) = RustConnection::connect(None)?;
+    let root = conn.setup().roots[index].root;
+    let supported = conn.intern_atom(true, b"_NET_SUPPORTED")?.reply()?.atom;
+    let above = conn
+        .intern_atom(true, b"_NET_WM_STATE_ABOVE")?
+        .reply()?
+        .atom;
+    if supported == 0 || above == 0 {
+        return Ok(false);
+    }
+    let props = conn
+        .get_property(false, root, supported, AtomEnum::ATOM, 0, 4096)?
+        .reply()?;
+    Ok(props
+        .value32()
+        .is_some_and(|mut atoms| atoms.any(|a| a == above)))
+}
+
 fn is_wayland_window_session() -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -1273,6 +1306,21 @@ impl BarState {
     }
 
     /// True when the active desktop backend supports Wayland layer-shell animations.
+    /// Promote only the controls the user explicitly chose to remember.
+    fn save_bar_defaults(&mut self) -> Option<ConfigFile> {
+        let s = &mut self.settings;
+        let previous = (s.mic, s.wake_enabled, s.overlay, s.monitors.clone());
+        s.mic = self.mic;
+        s.wake_enabled = self.wake_word;
+        s.overlay = self.overlay;
+        s.monitors = self.monitors.clone();
+        let saved = s.save_now();
+        if saved.is_none() {
+            (s.mic, s.wake_enabled, s.overlay, s.monitors) = previous;
+        }
+        saved
+    }
+
     fn typewriter_supported(&self) -> bool {
         typewriter_supported_for(self.base_opts.mode, self.compositor) && self.layer_shell_available
     }
@@ -3268,6 +3316,7 @@ struct BarApp {
     position_tracker: PositionTracker,
     tray: TrayHandle,
     last_tray_state: Option<TrayState>,
+    keep_on_top: Option<bool>,
     quitting: bool,
     requested_size: Vec2,
     prompt_open: bool,
@@ -3297,10 +3346,18 @@ impl BarApp {
         if let Some(action) = state.initial_action() {
             let _ = actions.send(action);
         }
+        #[cfg(target_os = "linux")]
+        let keep_on_top = (state.compositor == Compositor::X11
+            && !is_wayland_window_session()
+            && supports_above().unwrap_or(false))
+        .then_some(false);
+        #[cfg(not(target_os = "linux"))]
+        let keep_on_top = None;
         let initial_tray = state.tray_state();
         tray.update(initial_tray);
         Self {
             palette,
+            keep_on_top,
             state,
             wordmark_light,
             wordmark_dark,
@@ -4856,6 +4913,40 @@ impl BarApp {
         let typewriter_supported = self.state.typewriter_supported();
         let is_windows_mode = self.state.base_opts.mode == Mode::Windows;
         let windows_monitors = self.state.windows_monitors.clone();
+        if self.state.compositor == Compositor::X11 {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(on_top) = &mut self.keep_on_top
+                    && toggle_chip(ui, p, on_top, "Keep on top", true, false)
+                        .on_hover_text("Keep the bar above other windows until you quit")
+                        .clicked()
+                {
+                    let level = if *on_top {
+                        egui::WindowLevel::AlwaysOnTop
+                    } else {
+                        egui::WindowLevel::Normal
+                    };
+                    ui.ctx()
+                        .send_viewport_cmd(ViewportCommand::WindowLevel(level));
+                }
+                if button(
+                    ui,
+                    "Save bar defaults",
+                    p.off_tint(),
+                    Lead::None,
+                    !self.state.is_active(),
+                    ButtonSpec::CHIP,
+                )
+                .on_hover_text(
+                    "Remember the current monitor selection, Mic, Wake and Overlay for future runs",
+                )
+                .on_disabled_hover_text("Disconnect before saving the current bar controls")
+                .clicked()
+                    && let Some(cfg) = self.state.save_bar_defaults()
+                {
+                    self.apply_saved_config(ui.ctx(), &cfg);
+                }
+            });
+        }
         let s = &mut self.state.settings;
 
         // Theme + Reasoning effort
@@ -7017,7 +7108,9 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         .with_decorations(false)
         .with_transparent(true)
         .with_resizable(false)
-        .with_always_on_top();
+        .with_window_level(initial_window_level(
+            cfg!(target_os = "linux") && !is_wayland_window_session(),
+        ));
     if let Some(pos) = restored_position {
         viewport = viewport.with_position(pos);
     }
@@ -8103,6 +8196,35 @@ mod tests {
         assert!(next.overlay());
         assert!(!next.wake_word_enabled());
         assert_eq!(next.actions.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn x11_bar_defaults_round_trip_without_persisting_pin_or_other_overrides() -> Result<()> {
+        assert_eq!(initial_window_level(true), egui::WindowLevel::Normal);
+        assert_eq!(initial_window_level(false), egui::WindowLevel::AlwaysOnTop);
+        let dir = tempfile::tempdir()?;
+        let make_options = || -> Result<Options> {
+            let mut opts = Options::parse_from(["freefall", "--bar", "--mode", "linux"]);
+            opts.load_session_config_in(Some(dir.path()))?;
+            Ok(opts)
+        };
+        let mut state = BarState::with_compositor(make_options()?, Compositor::X11);
+        state.mic = false;
+        state.overlay = false;
+        state.wake_word = true;
+        state.monitors = Monitors::All;
+        state.system_audio = true;
+        state.save_bar_defaults().expect("save bar controls");
+        let mut restored = BarState::with_compositor(make_options()?, Compositor::X11);
+        assert!(!restored.mic && restored.wake_word && !restored.overlay);
+        assert_eq!(restored.monitors, Monitors::All);
+        assert!(!restored.system_audio);
+        restored.settings.path = None;
+        restored.mic = true;
+        restored.wake_word = false;
+        assert!(restored.save_bar_defaults().is_none());
+        assert!(!restored.settings.mic && restored.settings.wake_enabled);
         Ok(())
     }
 
