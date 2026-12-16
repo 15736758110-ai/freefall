@@ -2,6 +2,12 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.6.0]
+
+### Added
+- Native Umbriel Wayland compositor support: peercred-verified `UMBRIEL_SOCKET` detection, `umbriel outputs --json` monitor discovery with `--monitors` support (`focused`, `all`, or output selector), `freefall-wayland` virtual pointer/keyboard input, `grim` capture, `wlr-layer-shell` click-through ink overlay, `umbriel focused-window --json` inspection, and workspace/`show_desktop` hotkeys.
+- Noctalia desktop shell launcher support (`noctalia msg panel-open launcher`) for `spotlight` hotkeys on Wayland, plus `UMBRIEL_SOCKET`, `umbriel`, and `noctalia` diagnostics in `--probe`.
+
 ## [0.5.0]
 
 ### Added

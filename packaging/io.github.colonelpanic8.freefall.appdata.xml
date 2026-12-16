@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.6.0" date="2026-12-16">
+      <description>
+        <p>Added native Umbriel Wayland compositor support (output discovery, multi-monitor sharing, virtual pointer/keyboard input, overlay, window inspection, and workspace hotkeys) and Noctalia launcher integration.</p>
+      </description>
+    </release>
     <release version="0.5.0" date="2026-12-15">
       <description>
         <p>Added a parent planner that directs Skydive from a dedicated session pane, and fixed ordering of wake-word microphone recovery events on Linux.</p>
