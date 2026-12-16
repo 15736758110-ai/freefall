@@ -31,6 +31,18 @@
   #notice:empty { display:none; }
   #notice.warn { color:#fd6; }
   #notice.error { color:#f99; }
+  #confirmBanner {
+    margin:10px 0; padding:12px 14px; border-radius:8px;
+    background:#34220a; border:1.5px solid #f2a33a;
+    display:flex; flex-direction:column; gap:6px;
+  }
+  #confirmBanner[hidden] { display:none; }
+  .confirm-label { font-size:11px; font-weight:bold; letter-spacing:0.06em; text-transform:uppercase; color:#f2a33a; }
+  #confirmTitle { font-size:15px; font-weight:bold; color:#fff; overflow-wrap:anywhere; }
+  #confirmDetail { font-size:13px; color:#d8dfeb; white-space:pre-wrap; overflow-wrap:anywhere; }
+  #confirmDetail:empty { display:none; }
+  .confirm-actions { display:flex; gap:8px; margin-top:4px; }
+  button.danger { background:#c32f36; }
   #audioStats { font-size:12px; color:#aaa; }
   #controls { margin:12px 0; display:flex; gap:8px; }
   #promptInput { flex:1; min-width:0; padding:10px; background:#1c2430; color:#fff; border:1px solid #54637b; border-radius:5px; }
@@ -58,6 +70,15 @@
   <span id="audioStats">idle</span>
 </div>
 <div id="notice" role="status"></div>
+<div id="confirmBanner" role="alertdialog" aria-labelledby="confirmTitle" hidden>
+  <div class="confirm-label">Confirmation Required</div>
+  <div id="confirmTitle"></div>
+  <div id="confirmDetail"></div>
+  <div class="confirm-actions">
+    <button id="confirmAllowBtn">Allow</button>
+    <button id="confirmDenyBtn" class="danger">Deny</button>
+  </div>
+</div>
 <div id="reply" role="status" aria-live="polite"></div>
 <canvas id="screen" width="@WIDTH@" height="@HEIGHT@" @PREVIEW@></canvas>
 <div id="controls">
@@ -115,9 +136,35 @@ function updateControls() {
   el('sendBtn').disabled = !ready;
 }
 
+function showConfirm(s, msg) {
+  if (!s || current !== s || !msg?.command_id) return;
+  s.pendingConfirm = msg.command_id;
+  el('confirmTitle').textContent = msg.title || 'Action confirmation requested';
+  el('confirmDetail').textContent = msg.detail || '';
+  el('confirmBanner').hidden = false;
+  uiLog('[CONFIRM] ' + el('confirmTitle').textContent);
+}
+
+function clearConfirm(s, commandId = null) {
+  if (s && commandId && s.pendingConfirm && s.pendingConfirm !== commandId) return;
+  if (s) s.pendingConfirm = null;
+  el('confirmBanner').hidden = true;
+  el('confirmTitle').textContent = '';
+  el('confirmDetail').textContent = '';
+}
+
+function respondConfirm(approved) {
+  if (!current || !current.pendingConfirm || current.ws.readyState !== WebSocket.OPEN) return;
+  const command_id = current.pendingConfirm;
+  current.ws.send(JSON.stringify({kind:'confirm_response', command_id, approved}));
+  clearConfirm(current, command_id);
+  uiLog(approved ? '[CONFIRM] Allowed' : '[CONFIRM] Denied');
+}
+
 function closeSession(s, reason, tone = '') {
   if (!s || current !== s) return;
   current = null;
+  clearConfirm(s);
   s.abort.abort();
   for (const timer of s.timers) clearInterval(timer);
   for (const track of s.tracks) track.stop();
@@ -165,7 +212,7 @@ function receive(s, data) {
   } else if (event.type === 'computer.commands') {
     for (const update of event.updates) {
       const c = update.command;
-      if (update.op !== 'ready' || !c || c.type === 'computer.text') continue;
+      if (update.op !== 'ready' || !c || c.type === 'computer.text' || c.type === 'computer.confirm' || c.type === 'computer.confirm.cancel') continue;
       if (c.type.endsWith('.clear')) el('reply').textContent = '';
       displayText(c.text || c.label || c.label_text || c.title);
     }
@@ -278,6 +325,10 @@ async function connect(s) {
     const msg = JSON.parse(ev.data);
     if (msg.kind === 'dc_send' && s.dc?.readyState === 'open') {
       s.dc.send(JSON.stringify(msg.event));
+    } else if (msg.kind === 'confirm_request') {
+      showConfirm(s, msg);
+    } else if (msg.kind === 'confirm_clear') {
+      clearConfirm(s, msg.command_id || null);
     } else if (msg.kind === 'failed') {
       status(msg.message, 'error');
       uiLog('[COMMAND FAILED] ' + msg.message);
@@ -422,6 +473,8 @@ el('muteMicBtn').onclick = () => {
   updateControls();
 };
 el('clearAudioBtn').onclick = () => send(current, {type:'audio_clear'});
+el('confirmAllowBtn').onclick = () => respondConfirm(true);
+el('confirmDenyBtn').onclick = () => respondConfirm(false);
 el('testOverlayBtn').onclick = () => overlay('test');
 el('clearOverlayBtn').onclick = () => overlay('clear');
 function updatePreview() {

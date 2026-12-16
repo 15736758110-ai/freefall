@@ -96,6 +96,7 @@ freefall logs failure details locally. The service rejected unsupported result f
 - `computer.hold`, `computer.press`, `computer.text` and `computer.release` handle keyboard actions. The Linux backend maps the `spotlight` hotkey to a launcher and the `cmd` modifier to Super, and the context reserves Ctrl for app shortcuts.
 - On Linux, `{"type":"computer.hold","character":"w"}` keeps the physical W key down across commands. Release it with `{"type":"computer.release","character":"w"}` or release all held inputs with `{"type":"computer.release"}`. Only modifiers appear in `held_modifiers`.
 - `computer.safety.started`, `computer.safety.finished` and `computer.label.updated` supply status information. `computer.hangup` is acknowledged before disconnecting.
+- `computer.confirm` requests human confirmation before proceeding and `computer.confirm.cancel` clears an in-flight prompt. In interactive frontends (`--bar`, `--interactive`, and Chrome `--ui`), Freefall shows an Allow / Deny prompt (and overlay warning status when available), returning `status: "succeeded"` only when explicitly approved and `status: "failed"` (`code: "execution_failed"`) on denial, cancellation, or timeout while keeping incoming channel events and video frames flowing. Non-interactive and headless runs fail closed immediately.
 - `--trace` records the start, negotiated directions, channel events, command results, audio statistics and shutdown. It can contain private text. Keep traces outside the checkout.
 
 ## Local actions

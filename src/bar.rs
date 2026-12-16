@@ -33,7 +33,7 @@ use crate::{
     options::{BarTheme, Mode, Monitors, Options, PortalInputMode, WakeConfig},
     protocol::{Screen, Trace},
     renderer::Renderer,
-    session::{ConnectionState, ControlCommand, SessionEvent},
+    session::{ConfirmRequest, ConnectionState, ControlCommand, SessionEvent},
     wake::{Chime, WakeEvent, WakeHandle, WakeKind, WakePhase, play_chime},
 };
 
@@ -128,6 +128,10 @@ pub enum BarAction {
         hyprland_bindings: bool,
     },
     SendText(String),
+    ConfirmResponse {
+        command_id: String,
+        approved: bool,
+    },
     SetMic(bool),
     Disconnect,
     EmergencyStop,
@@ -609,6 +613,7 @@ pub struct BarState {
     pub hyprland_bindings: bool,
     pub status_line: String,
     pub status_tone: Tone,
+    pub pending_confirm: Option<ConfirmRequest>,
     pub log_open: bool,
     pub settings_open: bool,
     pub settings: SettingsEditor,
@@ -652,6 +657,7 @@ impl BarState {
             hyprland_bindings,
             status_line,
             status_tone: Tone::Info,
+            pending_confirm: None,
             log_open: false,
             settings_open: false,
             settings,
@@ -851,11 +857,64 @@ impl BarState {
 
     fn mark_stopped(&mut self, reason: &str, tone: Tone) {
         self.double_escape.reset();
+        self.pending_confirm = None;
         self.connection = ConnectionState::Disconnected;
         self.apply_event(SessionEvent::Status {
             text: reason.to_owned(),
             tone,
         });
+    }
+
+    pub fn respond_confirm(&mut self, approved: bool) -> Option<BarAction> {
+        let req = self.pending_confirm.take()?;
+        let (tone, kind, status) = if approved {
+            (
+                Tone::Info,
+                LogKind::Status,
+                format!("Allowed: {}", req.title),
+            )
+        } else {
+            (
+                Tone::Warning,
+                LogKind::Warning,
+                format!("Denied: {}", req.title),
+            )
+        };
+        self.status_line = status.clone();
+        self.status_tone = tone;
+        self.push_log(kind, status);
+        Some(BarAction::ConfirmResponse {
+            command_id: req.command_id,
+            approved,
+        })
+    }
+
+    /// Handle confirmation keyboard shortcuts while a prompt is active.
+    /// `Alt+A` / `Alt+Y` allow and `Alt+D` / `Alt+N` deny anywhere in the bar;
+    /// bare `Y` / `N` apply only when no text field holds keyboard focus.
+    /// `Escape` is never intercepted so `Esc Esc` emergency stop remains active.
+    pub fn handle_confirm_key(
+        &mut self,
+        key: Key,
+        alt: bool,
+        typing_in_text_field: bool,
+    ) -> Option<BarAction> {
+        self.pending_confirm.as_ref()?;
+        if alt {
+            match key {
+                Key::A | Key::Y => self.respond_confirm(true),
+                Key::D | Key::N => self.respond_confirm(false),
+                _ => None,
+            }
+        } else if !typing_in_text_field {
+            match key {
+                Key::Y => self.respond_confirm(true),
+                Key::N => self.respond_confirm(false),
+                _ => None,
+            }
+        } else {
+            None
+        }
     }
 
     pub fn trigger_emergency_stop(&mut self, reason: &str) -> BarAction {
@@ -879,6 +938,7 @@ impl BarState {
                 self.connection = state;
                 if state == ConnectionState::Disconnected {
                     self.live_mic = None;
+                    self.pending_confirm = None;
                 }
                 match state {
                     ConnectionState::Connecting => {
@@ -923,6 +983,27 @@ impl BarState {
                     self.push_log(kind, text);
                 }
             }
+            SessionEvent::ConfirmPrompt(prompt) => match prompt {
+                Some(req) => {
+                    let log_msg = match &req.detail {
+                        Some(detail) => format!("Confirmation requested: {} — {detail}", req.title),
+                        None => format!("Confirmation requested: {}", req.title),
+                    };
+                    self.status_line = format!("Confirm: {}", req.title);
+                    self.status_tone = Tone::Warning;
+                    self.pending_confirm = Some(req);
+                    self.push_log(LogKind::Warning, log_msg);
+                }
+                None => {
+                    self.pending_confirm = None;
+                    if self.status_line.starts_with("Confirm: ")
+                        && self.connection == ConnectionState::Connected
+                    {
+                        self.status_line = "Connected to Skydive".into();
+                        self.status_tone = Tone::Info;
+                    }
+                }
+            },
             SessionEvent::Reply(text) => {
                 self.status_line = text.clone();
                 self.status_tone = Tone::Info;
@@ -1361,6 +1442,23 @@ fn spawn_driver(
                                 );
                             }
                         }
+                        BarAction::ConfirmResponse {
+                            command_id,
+                            approved,
+                        } => {
+                            if let Some(session) = &active
+                                && session
+                                    .control
+                                    .send(ControlCommand::ConfirmResponse {
+                                        command_id,
+                                        approved,
+                                    })
+                                    .await
+                                    .is_err()
+                            {
+                                emit_session(&events, &repaint, SessionEvent::ConfirmPrompt(None));
+                            }
+                        }
                         BarAction::SetMic(enabled) => {
                             if let Some(session) = &active
                                 && session.has_mic
@@ -1595,6 +1693,7 @@ struct BarApp {
     repaint: Arc<Mutex<Option<egui::Context>>>,
     requested_size: Vec2,
     prompt_open: bool,
+    last_confirm_id: Option<String>,
 }
 
 impl BarApp {
@@ -1624,6 +1723,7 @@ impl BarApp {
             repaint,
             requested_size: Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL),
             prompt_open: false,
+            last_confirm_id: None,
         }
     }
 
@@ -1770,6 +1870,80 @@ impl BarApp {
         input
     }
 
+    fn confirm_banner_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(req) = self.state.pending_confirm.clone() else {
+            return;
+        };
+        let p = self.palette;
+        let mut decision: Option<bool> = None;
+        Frame::new()
+            .fill(p.warn_bg)
+            .stroke(Stroke::new(1.5, p.amber))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 5.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("CONFIRMATION REQUIRED")
+                            .size(10.5)
+                            .strong()
+                            .color(p.amber),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("Y Allow · N Deny · Esc×2 Stop")
+                                .size(10.5)
+                                .color(p.muted),
+                        );
+                    });
+                });
+                ui.add(
+                    egui::Label::new(RichText::new(&req.title).size(13.0).strong().color(p.text))
+                        .wrap(),
+                );
+                if let Some(detail) = &req.detail {
+                    ui.add(
+                        egui::Label::new(RichText::new(detail).size(12.0).color(p.muted)).wrap(),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let allow = action_button(
+                            ui,
+                            &p,
+                            "Allow",
+                            p.primary_tint(),
+                            true,
+                            ButtonSpec::ACTION,
+                        )
+                        .on_hover_text("Allow this action (Y or Alt+A)");
+                        if allow.clicked() {
+                            decision = Some(true);
+                        }
+                        let deny = action_button(
+                            ui,
+                            &p,
+                            "Deny",
+                            p.danger_tint(),
+                            true,
+                            ButtonSpec::ACTION,
+                        )
+                        .on_hover_text("Deny this action (N or Alt+D)");
+                        if deny.clicked() {
+                            decision = Some(false);
+                        }
+                    });
+                });
+            });
+        if let Some(approved) = decision
+            && let Some(action) = self.state.respond_confirm(approved)
+        {
+            self.dispatch(action);
+        }
+    }
+
     fn collapsed_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, now: Instant) {
         ui.horizontal(|ui| {
             ui.set_min_height(ButtonSpec::SEND.height);
@@ -1794,7 +1968,14 @@ impl BarApp {
                     !self.state.prompt_draft.is_empty() || (input.has_focus() && window_focused);
             });
         });
-        if let Some(status) = self.status_text(now) {
+        if self.state.pending_confirm.is_some() {
+            self.confirm_banner_ui(ui);
+            if self.state.double_escape.armed_at(now)
+                && let Some(status) = self.status_text(now)
+            {
+                ui.add(egui::Label::new(status).truncate());
+            }
+        } else if let Some(status) = self.status_text(now) {
             ui.add(egui::Label::new(status).truncate());
         }
     }
@@ -1819,6 +2000,10 @@ impl BarApp {
         let drag_handle = ui.interact(drag_rect, ui.scope_id().with("drag_handle"), Sense::drag());
         if drag_handle.drag_started() {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+
+        if self.state.pending_confirm.is_some() {
+            self.confirm_banner_ui(ui);
         }
 
         ui.horizontal(|ui| {
@@ -3284,6 +3469,35 @@ impl eframe::App for BarApp {
         {
             self.dispatch(action);
         }
+        let current_confirm_id = self
+            .state
+            .pending_confirm
+            .as_ref()
+            .map(|req| req.command_id.clone());
+        if current_confirm_id != self.last_confirm_id {
+            if current_confirm_id.is_some() {
+                ctx.send_viewport_cmd(ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
+            }
+            self.last_confirm_id = current_confirm_id;
+        }
+        if self.state.pending_confirm.is_some() {
+            let typing = ctx.egui_wants_keyboard_input();
+            let pressed = ctx.input(|i| {
+                let alt = i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.command;
+                let plain = !i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.command;
+                [Key::A, Key::Y, Key::D, Key::N]
+                    .into_iter()
+                    .find(|&key| (alt || plain) && i.key_pressed(key))
+                    .map(|key| (key, alt))
+            });
+            if let Some((key, alt)) = pressed
+                && let Some(action) = self.state.handle_confirm_key(key, alt, typing)
+            {
+                self.dispatch(action);
+            }
+        }
         if self.state.double_escape.armed_at(now) {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
@@ -3316,7 +3530,7 @@ impl eframe::App for BarApp {
 
         let width = if expanded {
             expanded_bar_width(self.state.base_opts.mode)
-        } else if self.prompt_open {
+        } else if self.prompt_open || self.state.pending_confirm.is_some() {
             BAR_WIDTH_COLLAPSED
         } else {
             BAR_WIDTH_COMPACT
@@ -4444,5 +4658,98 @@ mod tests {
         assert!(state.overlay);
         assert!(state.session_options(None).overlay());
         Ok(())
+    }
+
+    #[test]
+    fn confirm_prompt_state_machine_buttons_shortcuts_and_cleanup() {
+        let mut state = BarState::new(Options::parse_from(["freefall", "--bar"]));
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+
+        let req = ConfirmRequest {
+            command_id: "cmd_1".into(),
+            title: "Delete file?".into(),
+            detail: Some("Remove /tmp/a.txt".into()),
+        };
+        state.apply_event(SessionEvent::ConfirmPrompt(Some(req.clone())));
+        assert_eq!(state.pending_confirm.as_ref(), Some(&req));
+        assert_eq!(state.status_line, "Confirm: Delete file?");
+        assert!(matches!(state.status_tone, Tone::Warning));
+        assert!(
+            state
+                .logs
+                .back()
+                .is_some_and(|entry| entry.kind == LogKind::Warning
+                    && entry.text.contains("Delete file?")
+                    && entry.text.contains("Remove /tmp/a.txt"))
+        );
+
+        // Bare Y / N are ignored while typing in a text field, but Alt+A / Alt+D still work.
+        assert_eq!(state.handle_confirm_key(Key::Y, false, true), None);
+        assert_eq!(state.handle_confirm_key(Key::N, false, true), None);
+        assert_eq!(state.handle_confirm_key(Key::Escape, false, false), None);
+        assert!(state.pending_confirm.is_some());
+
+        assert_eq!(
+            state.handle_confirm_key(Key::A, true, true),
+            Some(BarAction::ConfirmResponse {
+                command_id: "cmd_1".into(),
+                approved: true,
+            })
+        );
+        assert!(state.pending_confirm.is_none());
+        assert_eq!(state.status_line, "Allowed: Delete file?");
+
+        // Second prompt: deny via bare N when not typing.
+        let req2 = ConfirmRequest {
+            command_id: "cmd_2".into(),
+            title: "Send email?".into(),
+            detail: None,
+        };
+        state.apply_event(SessionEvent::ConfirmPrompt(Some(req2)));
+        assert_eq!(
+            state.handle_confirm_key(Key::N, false, false),
+            Some(BarAction::ConfirmResponse {
+                command_id: "cmd_2".into(),
+                approved: false,
+            })
+        );
+        assert!(state.pending_confirm.is_none());
+        assert_eq!(state.status_line, "Denied: Send email?");
+
+        // Server cancel clears prompt and restores connected status.
+        state.apply_event(SessionEvent::ConfirmPrompt(Some(ConfirmRequest {
+            command_id: "cmd_3".into(),
+            title: "Cancel me".into(),
+            detail: None,
+        })));
+        state.apply_event(SessionEvent::ConfirmPrompt(None));
+        assert!(state.pending_confirm.is_none());
+        assert_eq!(state.status_line, "Connected to Skydive");
+
+        // Esc Esc emergency stop clears pending prompt and stops session.
+        state.apply_event(SessionEvent::ConfirmPrompt(Some(ConfirmRequest {
+            command_id: "cmd_4".into(),
+            title: "Emergency stop".into(),
+            detail: None,
+        })));
+        let t0 = Instant::now();
+        assert_eq!(state.handle_escape(t0), None);
+        assert!(state.pending_confirm.is_some());
+        assert_eq!(
+            state.handle_escape(t0 + Duration::from_millis(100)),
+            Some(BarAction::EmergencyStop)
+        );
+        assert!(state.pending_confirm.is_none());
+        assert_eq!(state.connection, ConnectionState::Disconnected);
+
+        // Disconnect event also clears any pending prompt.
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        state.apply_event(SessionEvent::ConfirmPrompt(Some(ConfirmRequest {
+            command_id: "cmd_5".into(),
+            title: "Disconnect cleanup".into(),
+            detail: None,
+        })));
+        state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+        assert!(state.pending_confirm.is_none());
     }
 }
