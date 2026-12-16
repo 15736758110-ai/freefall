@@ -77,13 +77,8 @@ impl Actions {
         }
     }
 
-    pub async fn run(&self, name: &str, capture: &Capture) -> Result<()> {
-        let rev = capture.clear_banner();
-        let result = match self.0.get(name) {
-            Some(action) => action.run().await,
-            None => Err(anyhow::anyhow!("Unknown Freefall action")),
-        };
-        Self::show_result(name, result, capture, rev)
+    pub fn run(&self, name: &str) -> Option<impl Future<Output = Result<String>> + '_> {
+        Some(self.0.get(name)?.run())
     }
 
     pub fn show_result(
@@ -92,34 +87,21 @@ impl Actions {
         capture: &Capture,
         rev: u64,
     ) -> Result<()> {
-        match &result {
-            Ok(output) => {
-                let clean = sanitize_banner_text(output);
-                if clean.is_empty() {
-                    println!("[ACTION] @ff {name} (no output)");
-                    return Ok(());
-                }
-                if let Some(banner) = ActionBanner::new(&format!("@ff {name} • {clean}"), "cyan")
-                {
-                    let shown = capture.set_banner_if_unchanged(rev, banner.clone());
-                    if shown {
-                        println!("[ACTION] {}", banner.text());
-                    } else {
-                        println!("[ACTION] {} (cleared before display)", banner.text());
-                    }
-                }
-            }
-            Err(e) => {
-                let detail = sanitize_banner_text(&e.to_string());
+        let banner = match &result {
+            Ok(output) if output.is_empty() => None,
+            Ok(output) => ActionBanner::new(&format!("@ff {name} • {output}"), "cyan"),
+            Err(error) => {
+                let detail = sanitize_banner_text(&error.to_string());
                 let detail = if detail.is_empty() {
                     "Local action failed"
                 } else {
                     &detail
                 };
-                if let Some(banner) = ActionBanner::new(&format!("@ff • {detail}"), "orange") {
-                    capture.set_banner_if_unchanged(rev, banner);
-                }
+                ActionBanner::new(&format!("@ff • {detail}"), "orange")
             }
+        };
+        if let Some(banner) = banner {
+            capture.set_banner_if_unchanged(rev, banner);
         }
         result.map(|_| ())
     }
@@ -228,6 +210,7 @@ impl Action {
             "WAYLAND_DISPLAY",
             "DISPLAY",
             "SWAYSOCK",
+            "NIRI_SOCKET",
             "HYPRLAND_INSTANCE_SIGNATURE",
             "DBUS_SESSION_BUS_ADDRESS",
         ];

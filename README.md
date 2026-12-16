@@ -21,6 +21,7 @@
 |---|---|---|---|---|
 | **Linux — Hyprland** *(Wayland)* | `grim` (focused output) | `wlr-layer-shell` + fractional scaling | `hyprctl`, `freefall-wayland`, `wtype`/`ydotool`, launcher (`dms`/`fuzzel`/`rofi`/`wofi`), auto Super shortcut discovery | PulseAudio / PipeWire-Pulse (`pacat`) |
 | **Linux — Sway** *(Wayland)* | `grim` | `wlr-layer-shell` + fractional scaling | Compositor-scoped `freefall-wayland` + `wtype` | PulseAudio / PipeWire-Pulse (`pacat`) |
+| **Linux — Niri** *(Wayland)* | `grim` (focused output) | `wlr-layer-shell` + fractional scaling | Output-scoped pointer via `freefall-wayland`, virtual keyboard, `wtype`, `niri msg` workspace hotkeys | PulseAudio / PipeWire-Pulse (`pacat`) |
 | **Linux — KDE Plasma** *(Wayland)* | XDG Desktop Portal `ScreenCast` + PipeWire (`restore_token`) | `wlr-layer-shell` (`xdg-output` monitor matching + fractional scaling) | Combined `RemoteDesktop` + `libei` (EIS) with D-Bus fallback; KRunner & KWin hotkeys | PulseAudio / PipeWire-Pulse (`pacat`) |
 | **Linux — GNOME** *(Wayland)* | XDG Desktop Portal `ScreenCast` + PipeWire (`restore_token`) | Optional GNOME Shell 45–51 extension (`freefall --install-gnome-extension`) | Combined `RemoteDesktop` + `libei` (EIS) with D-Bus fallback; GNOME Overview & workspace hotkeys | PulseAudio / PipeWire-Pulse (`pacat`) |
 | **Linux — X11** | `xcap` (primary monitor) | X SHAPE 1.1 with a transparent, input-free window | XTest (`enigo`) | PulseAudio / PipeWire-Pulse (`pacat`) |
@@ -30,9 +31,11 @@
 
 ### Platform notes
 
+- **Niri** requires `WAYLAND_DISPLAY`, a live `NIRI_SOCKET` served by the same process, and the `niri` CLI on `PATH`. Check these with `freefall --doctor`. Capture, ink and pointer input target the output focused at startup, including rotated and flipped outputs. If the focused output is absent or disabled, Freefall selects the first enabled output by name. IPC errors stop setup. Multiple outputs require virtual pointer protocol v2. After each configured `@ff` action Freefall checks the focused output again. For example, map `monitor next` to `["niri", "msg", "action", "focus-monitor-next"]` to switch capture, pointer and ink together. Switching clears ink and keeps the original video dimensions. Mouse focus alone leaves the capture unchanged.
+- On **Niri**, the virtual keyboard sends keys to the focused app. Use `Ctrl` for app shortcuts, `hotkey spotlight` for the launcher and configured local actions for workspace changes. Virtual Super chords do not trigger Niri bindings.
 - **GNOME Wayland overlay:** GNOME Mutter does not implement `wlr-layer-shell`. Run `freefall --install-gnome-extension` to install or update the click-through ink overlay. The installer reports whether GNOME Shell activated it. If Shell has not discovered it yet, log out and back in, then run `gnome-extensions enable freefall-overlay@freefall.local`. An active extension keeps its old code until the next login. Without the extension, freefall runs cleanly with capture, voice, and input.
 - **KDE Plasma & GNOME permissions:** Portal sessions save a single-use `restore_token` under `$XDG_STATE_HOME/freefall/` (mode `0600`) so subsequent connections skip repeating the share dialog.
-- **Linux modifiers:** Skydive's `cmd` maps to `Super` on Linux (window manager shortcuts), while `Ctrl` remains the application shortcut modifier.
+- **Linux modifiers:** Skydive's `cmd` maps to `Super` on Linux, while `Ctrl` remains the application shortcut modifier.
 - **Android:** Verified on a fresh Android 16 emulator (Settings search, scrolling, drag gestures); physical devices remain untested. Set `ANDROID_SERIAL` to the intended device from `adb devices` before running:
   ```sh
   ANDROID_SERIAL=emulator-5554 freefall --mode android --interactive --timeout 60
@@ -176,7 +179,7 @@ This produces `target/release/freefall`, `target/release/freefall-rtc`, and `tar
 
 On Hyprland, Freefall uses `hyprctl` to position the cursor and prefers the bundled `freefall-wayland` helper for clicks, scrolling and shortcuts. If the helper cannot initialize, clicks and scrolling fall back to `ydotool`, which requires a running `ydotoold`. Super shortcuts still require the helper. Install `wtype` for text entry.
 
-Optional runtime tools on `PATH`: `pacat` (`pulseaudio-utils` / `pipewire-pulse`) for `--mic` and audio playback; `espeak-ng` for `--speak-labels`; `grim`, `wtype`, and a launcher (`fuzzel`, `rofi`, `wofi`, or `dms`) for Hyprland/Sway. GNOME and KDE Plasma Wayland use XDG Desktop Portals and PipeWire directly.
+Optional runtime tools on `PATH`: `pacat` (`pulseaudio-utils` / `pipewire-pulse`) for `--mic` and audio playback; `espeak-ng` for `--speak-labels`; `grim`, `wtype`, and a launcher (`fuzzel`, `rofi`, or `wofi`) for Hyprland, Sway, and Niri. Hyprland also supports `dms`. GNOME and KDE Plasma Wayland use XDG Desktop Portals and PipeWire directly.
 
 #### Windows
 
@@ -251,7 +254,7 @@ freefall --mode linux --session-config examples/hyprland.json --print-context
 freefall --mode linux --bar --session-config examples/hyprland.json
 ```
 
-Each action maps an exact name and short description to a fixed `argv` array. When Skydive sends `@ff os` as a single typing command, freefall runs that exact command (never accepting extra arguments), logs the result locally, and composites up to 512 bytes of stdout or an error only into the video sent to Skydive. The desktop overlay stays unchanged. Commands time out after 3 seconds, and `@ff` actions stay disabled under `--no-overlay`.
+Each action maps an exact name and short description to a fixed `argv` array. When Skydive sends `@ff os` as a single typing command, freefall runs that exact command (never accepting extra arguments), logs the action name locally, and composites up to 512 bytes of stdout or an error only into the video sent to Skydive. The desktop overlay stays unchanged. Commands time out after 3 seconds, and `@ff` actions stay disabled under `--no-overlay`.
 
 > **Security note:** Configured actions run automatically as your user and their stdout is sent to Skydive in outbound video even though it does not appear on your desktop. Only add commands you trust to run repeatedly, and keep sensitive information out of descriptions and command output.
 

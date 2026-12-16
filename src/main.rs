@@ -41,7 +41,7 @@ fn run(mut opts: Options) -> Result<()> {
         .build()?;
     if opts.print_context {
         let backend = runtime.block_on(Backend::open(&opts))?;
-        let session = runtime.block_on(backend.screen.prepare_session(&opts));
+        let session = runtime.block_on(backend.screen.prepare_session(&opts, &backend.capture))?;
         println!("{}", session["context"].as_str().unwrap_or_default());
         Ok(())
     } else if opts.bar {

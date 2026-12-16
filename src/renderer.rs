@@ -17,6 +17,8 @@ pub(crate) enum Request {
     Apply(Value, oneshot::Sender<Result<u8>>),
     Status(String, Tone, oneshot::Sender<Result<()>>),
     Reset(oneshot::Sender<Result<()>>),
+    #[cfg(target_os = "linux")]
+    Retarget(String, oneshot::Sender<Result<()>>),
     Frame(oneshot::Sender<Result<Vec<u8>>>),
 }
 
@@ -27,6 +29,10 @@ impl Renderer {
     pub(crate) fn channel() -> (Self, mpsc::Receiver<Request>) {
         let (send, requests) = mpsc::channel(8);
         (Self(send), requests)
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.is_closed()
     }
 
     pub fn sandbox(demo: bool) -> Result<Self> {
@@ -47,6 +53,11 @@ impl Renderer {
                             sandbox.ink.set_status(text, tone);
                             let _ = reply.send(Ok(()));
                         }
+                        #[cfg(target_os = "linux")]
+                        Request::Retarget(_, reply) => {
+                            let _ =
+                                reply.send(Err(anyhow::anyhow!("Sandbox has no Wayland output")));
+                        }
                         Request::Reset(reply) => {
                             sandbox = Sandbox::new(demo);
                             let _ = reply.send(Ok(()));
@@ -62,7 +73,7 @@ impl Renderer {
         use crate::{ink::Ink, x11_overlay::X11Overlay};
         use tiny_skia::Pixmap;
 
-        let (send, mut requests) = mpsc::channel(8);
+        let (renderer, mut requests) = Self::channel();
         let (started, ready) = oneshot::channel();
         thread::Builder::new()
             .name("x11-overlay".into())
@@ -94,6 +105,11 @@ impl Renderer {
                             ink.set_status(text, tone);
                             let _ = reply.send(redraw(&mut overlay, &ink));
                         }
+                        Request::Retarget(_, reply) => {
+                            let _ = reply.send(Err(anyhow::anyhow!(
+                                "Cannot move an X11 overlay to a Wayland output"
+                            )));
+                        }
                         Request::Reset(reply) => {
                             ink.reset();
                             let _ = reply.send(overlay.hide());
@@ -108,7 +124,7 @@ impl Renderer {
         timeout(Duration::from_secs(4), ready)
             .await
             .context("X11 overlay startup timed out")???;
-        Ok(Self(send))
+        Ok(renderer)
     }
 
     #[cfg(target_os = "linux")]
@@ -122,7 +138,7 @@ impl Renderer {
                 move || match crate::overlay::Overlay::open(screen, target.as_ref()) {
                     Ok(overlay) => {
                         if started.send(Ok(())).is_ok()
-                            && let Err(e) = runtime.block_on(overlay.run(requests))
+                            && let Err(e) = runtime.block_on(overlay.run(screen, requests))
                         {
                             eprintln!("[OVERLAY] {e:#}");
                         }
@@ -242,6 +258,15 @@ impl Renderer {
 
     pub async fn frame(&self) -> Result<Vec<u8>> {
         self.request(Request::Frame).await
+    }
+
+    pub(crate) async fn retarget(&self, output: &str) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        return self
+            .request(|reply| Request::Retarget(output.to_owned(), reply))
+            .await;
+        #[cfg(not(target_os = "linux"))]
+        bail!("Wayland output {output} is only supported on Linux")
     }
 
     pub async fn reset(&self) -> Result<()> {

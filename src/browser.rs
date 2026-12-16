@@ -81,13 +81,42 @@ struct App {
     opts: Options,
     trace: Trace,
     screen: Screen,
-    renderer: Option<Renderer>,
     capture: Capture,
+    renderer: Mutex<Option<Renderer>>,
     backend: Arc<AsyncMutex<Backend>>,
     active: Mutex<Option<OfferSlot>>,
     stop: CancellationToken,
     finished: mpsc::Sender<Result<()>>,
     port: u16,
+}
+
+impl App {
+    fn new(
+        opts: Options,
+        backend: Backend,
+        trace: Trace,
+        port: u16,
+        finished: mpsc::Sender<Result<()>>,
+    ) -> Self {
+        Self {
+            opts,
+            trace,
+            port,
+            finished,
+            screen: backend.screen,
+            capture: backend.capture.clone(),
+            renderer: Mutex::new(backend.renderer.clone()),
+            backend: Arc::new(AsyncMutex::new(backend)),
+            active: Mutex::new(None),
+            stop: CancellationToken::new(),
+        }
+    }
+
+    async fn restore_display(&self, backend: &mut Backend) -> Result<()> {
+        let result = backend.restore_display().await;
+        *self.renderer.lock().unwrap() = backend.renderer.clone();
+        result
+    }
 }
 
 type Shared = Arc<App>;
@@ -154,7 +183,7 @@ async fn offer(State(app): State<Shared>, Json(body): Json<Offer>) -> Result<Res
     let reply = tokio::select! {
         biased;
         _ = cancel.cancelled()=>return Err(StatusCode::GONE),
-        result = protocol::signal(&app.opts,app.screen,&app.trace,&body.sdp)=>result,
+        result = protocol::signal(&app.opts,app.screen,&app.capture,&app.trace,&body.sdp)=>result,
     };
     match reply {
         Ok((status, sdp)) if status.is_success() => {
@@ -187,7 +216,30 @@ async fn update_overlay(app: &App, test: bool) -> Result<Option<Vec<u8>>> {
     if !test {
         app.capture.clear_banner();
     }
-    let renderer = app.renderer.as_ref().context("Overlay unavailable")?;
+    let closed = app
+        .renderer
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(Renderer::is_closed);
+    // Keep admission out until the control has reached the restored layer.
+    let _backend_guard = if (closed || app.capture.current_epoch().is_none())
+        && app.active.lock().unwrap().is_none()
+    {
+        let mut backend = timeout(Duration::from_secs(1), app.backend.lock())
+            .await
+            .context("Display busy")?;
+        app.restore_display(&mut backend).await?;
+        Some(backend)
+    } else {
+        None
+    };
+    let renderer = app
+        .renderer
+        .lock()
+        .unwrap()
+        .clone()
+        .context("Overlay unavailable")?;
     if test {
         let (x, y) = (app.screen.width as i32 / 2, app.screen.height as i32 / 2);
         let points = [
@@ -218,7 +270,7 @@ async fn update_overlay(app: &App, test: bool) -> Result<Option<Vec<u8>>> {
     Ok(None)
 }
 
-async fn read(mut stream: SplitStream<WebSocket>, incoming: mpsc::Sender<Value>) -> Result<()> {
+async fn read(mut stream: SplitStream<WebSocket>, incoming: session::Incoming) -> Result<()> {
     while let Some(frame) = timeout(Duration::from_secs(25), stream.next())
         .await
         .context("Browser heartbeat expired")?
@@ -269,16 +321,30 @@ async fn connection(
             std::future::pending::<()>().await;
         }
     };
-    let result = tokio::select! {
-        _ = app.stop.cancelled()=>Ok(()),
-        _ = limit=>{
-            reason = "Session time limit reached";
-            println!("[TIMEOUT] {reason}");
-            Ok(())
+    let result = {
+        let writer = write(&mut sink, peer.outgoing);
+        tokio::pin!(writer);
+        tokio::select! {
+            _ = app.stop.cancelled()=>Ok(()),
+            _ = limit=>{
+                reason = "Session time limit reached";
+                println!("[TIMEOUT] {reason}");
+                Ok(())
+            }
+            result = session.run(&mut backend,events)=>{
+                // A failed switch queues its command results just before ending the session.
+                if app.capture.current_epoch().is_none() || backend.check_input().is_err() {
+                    match timeout(Duration::from_millis(500), writer).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => eprintln!("[SESSION] Sending final results: {e:#}"),
+                        Err(_) => eprintln!("[SESSION] Timed out sending final results"),
+                    }
+                }
+                result
+            }
+            result = read(stream,peer.incoming)=>result,
+            result = &mut writer=>result,
         }
-        result = session.run(&mut backend,events)=>result,
-        result = read(stream,peer.incoming)=>result,
-        result = write(&mut sink,peer.outgoing)=>result,
     };
     drop(lease);
     if let Err(e) = &result {
@@ -291,10 +357,13 @@ async fn connection(
         code,
         reason: reason.into(),
     })));
-    let _ = tokio::join!(timeout(Duration::from_millis(500), close), backend.reset());
+    let (_, reset) = tokio::join!(timeout(Duration::from_millis(500), close), backend.reset());
+    if let Err(error) = &reset {
+        eprintln!("[SESSION] Reset failed: {error:#}");
+    }
     drop(backend);
     if !app.opts.ui {
-        let outcome = result.and_then(|_| {
+        let outcome = reset.and(result).and_then(|_| {
             ensure!(
                 *peer.ready.borrow(),
                 "Connection closed before the session started"
@@ -317,13 +386,17 @@ async fn upgrade(
 ) -> Result<Response, StatusCode> {
     let id = Uuid::parse_str(&query.id).map_err(|_| StatusCode::BAD_REQUEST)?;
     // The next upgrade can arrive before the previous socket's close frame.
-    let backend = tokio::select! {
+    let mut backend = tokio::select! {
         biased;
         _ = app.stop.cancelled() => return Err(StatusCode::GONE),
         result = timeout(Duration::from_secs(1), app.backend.clone().lock_owned()) => {
             result.map_err(|_| StatusCode::CONFLICT)?
         }
     };
+    app.restore_display(&mut backend).await.map_err(|e| {
+        eprintln!("[DISPLAY] Cannot restore display: {e:#}");
+        StatusCode::SERVICE_UNAVAILABLE
+    })?;
     *app.active.lock().unwrap() = Some(OfferSlot {
         id,
         cancel: app.stop.child_token(),
@@ -388,18 +461,7 @@ pub async fn run(opts: Options, backend: Backend, trace: Trace) -> Result<()> {
     let port = listener.local_addr()?.port();
     let url = format!("http://127.0.0.1:{port}/");
     let (finished, outcome) = mpsc::channel(1);
-    let app = Arc::new(App {
-        opts,
-        trace,
-        port,
-        finished,
-        screen: backend.screen,
-        renderer: backend.renderer.clone(),
-        capture: backend.capture.clone(),
-        backend: Arc::new(AsyncMutex::new(backend)),
-        active: Mutex::new(None),
-        stop: CancellationToken::new(),
-    });
+    let app = Arc::new(App::new(opts, backend, trace, port, finished));
     let server = axum::serve(listener, routes(app.clone()))
         .with_graceful_shutdown(app.stop.clone().cancelled_owned());
     let mut server = tokio::spawn(async move { server.await });
@@ -440,6 +502,105 @@ pub async fn run(opts: Options, backend: Backend, trace: Trace) -> Result<()> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn offline_overlay_recovers_after_a_failed_niri_retarget() -> Result<()> {
+        use crate::{input_fixture::*, renderer::Request};
+        use std::fs;
+
+        isolated_on(
+            "browser::tests::offline_overlay_recovers_after_a_failed_niri_retarget",
+            "NIRI_SOCKET",
+            async {
+                let opts = niri_action_options()?;
+                let mut backend = Backend::open(&opts).await?;
+                let (renderer, mut requests) = Renderer::channel();
+                backend.renderer = Some(renderer);
+                let app = App::new(opts, backend, Trace::default(), 0, mpsc::channel(1).0);
+                let mut backend = app.backend.lock().await;
+                let dp3 = json!({"name":"DP-3","logical":{"x":0,"y":0,"width":1920,"height":1080,"transform":"Normal"}});
+                fs::write("focus", dp3.to_string())?;
+                let action = json!({"type":"computer.text","text":"@ff next"});
+                let fail = async move {
+                    let Some(Request::Retarget(output, reply)) = requests.recv().await else {
+                        panic!()
+                    };
+                    assert_eq!(output, "DP-3");
+                    reply
+                        .send(Err(anyhow::anyhow!("Output disappeared")))
+                        .unwrap();
+                };
+                let (result, ()) = tokio::join!(backend.execute(&action), fail);
+                assert_eq!(result.unwrap_err().to_string(), "Output disappeared");
+                assert_eq!(app.capture.current_epoch(), None);
+                assert!(app.renderer.lock().unwrap().as_ref().unwrap().is_closed());
+                fs::write("focus", "null")?;
+
+                *app.active.lock().unwrap() = Some(OfferSlot {
+                    id: Uuid::new_v4(),
+                    cancel: CancellationToken::new(),
+                    used: false,
+                });
+                assert!(matches!(
+                    futures_util::poll!(Box::pin(update_overlay(&app, false))),
+                    std::task::Poll::Ready(Err(_))
+                ));
+                *app.active.lock().unwrap() = None;
+
+                // Stand in for Wayland with a replacement channel, keeping the browser's closed clone.
+                let (replacement, mut requests) = Renderer::channel();
+                backend.renderer = Some(replacement);
+                drop(backend);
+                let mut overlay = async |expected: &str| {
+                    let Some(Request::Retarget(output, reply)) = requests.recv().await else {
+                        panic!("expected Retarget to {expected} before offline drawing")
+                    };
+                    assert_eq!(output, expected);
+                    reply.send(Ok(())).unwrap();
+                    for kind in ["computer.ink", "computer.ink", "annotations.clear"] {
+                        let Some(Request::Apply(cmd, reply)) = requests.recv().await else {
+                            panic!()
+                        };
+                        assert_eq!(cmd["type"], kind);
+                        reply.send(Ok(0)).unwrap();
+                    }
+                    let Some(Request::Status(_, _, reply)) = requests.recv().await else {
+                        panic!()
+                    };
+                    reply.send(Ok(())).unwrap();
+                    Ok::<_, anyhow::Error>(())
+                };
+                let controls = async |expected: &str| {
+                    update_overlay(&app, true).await?;
+                    assert_eq!(app.capture.niri_output()?.as_deref(), Some(expected));
+                    update_overlay(&app, false).await?;
+                    Ok::<_, anyhow::Error>(())
+                };
+                tokio::try_join!(controls("DP-2"), overlay("DP-2"))?;
+
+                // Shutdown fails before Retarget, leaving the old layer reachable.
+                wayland_worker()?;
+                let mut backend = app.backend.lock().await;
+                backend
+                    .execute(&json!({"type":"computer.move","x":41,"y":67}))
+                    .await?;
+                fs::write("focus", dp3.to_string())?;
+                fs::write("outputs", json!({"DP-3":dp3}).to_string())?;
+                fs::write("fail-stop", "")?;
+                let error = backend.execute(&action).await.unwrap_err();
+                assert!(
+                    error.to_string().contains("Wayland worker exited"),
+                    "{error:#}"
+                );
+                assert_eq!(app.capture.current_epoch(), None);
+                assert!(!app.renderer.lock().unwrap().as_ref().unwrap().is_closed());
+                drop(backend);
+                tokio::try_join!(controls("DP-3"), overlay("DP-3"))?;
+                Ok(())
+            },
+        )
+    }
 
     #[test]
     fn local_actions_are_visible_only_when_available() -> Result<()> {
@@ -488,7 +649,6 @@ mod tests {
         let html = page(&opts, crate::sandbox::SCREEN);
         assert!(html.contains("AUTO_CONNECT = true") && html.contains("USE_MIC = false"));
     }
-
     #[tokio::test]
     async fn browser_clear_overlay_clears_capture_banner() -> Result<()> {
         use crate::backend::capture::ActionBanner;
@@ -505,18 +665,7 @@ mod tests {
         assert!(capture.jpeg().await? != plain);
 
         let (finished, _rx) = mpsc::channel(1);
-        let app = App {
-            opts,
-            trace: Trace::default(),
-            port: 0,
-            finished,
-            screen: backend.screen,
-            renderer: backend.renderer.clone(),
-            capture: backend.capture.clone(),
-            backend: Arc::new(AsyncMutex::new(backend)),
-            active: Mutex::new(None),
-            stop: CancellationToken::new(),
-        };
+        let app = App::new(opts, backend, Trace::default(), 0, finished);
         let frame = update_overlay(&app, false).await?;
         assert!(frame.is_some());
         assert!(capture.banner_text().is_none());

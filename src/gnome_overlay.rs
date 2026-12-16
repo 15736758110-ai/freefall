@@ -346,6 +346,9 @@ impl GnomeOverlay {
                     self.ink.set_status(text, tone);
                     let _ = reply.send(self.redraw().await);
                 }
+                Request::Retarget(_, reply) => {
+                    let _ = reply.send(Err(anyhow!("Cannot move a GNOME overlay to Niri")));
+                }
                 Request::Reset(reply) => {
                     self.ink.reset();
                     let _ = reply.send(self.clear_remote().await);

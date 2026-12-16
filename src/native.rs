@@ -38,7 +38,7 @@ async fn write(mut writer: ChildStdin, mut packets: mpsc::Receiver<Packet>) -> R
 
 async fn read(
     reader: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
-    incoming: mpsc::Sender<Value>,
+    incoming: session::Incoming,
 ) -> Result<()> {
     while let Some(line) = reader.next_line().await? {
         let event: Value = serde_json::from_str(&line)?;
@@ -46,7 +46,7 @@ async fn read(
         if event["kind"] == "fatal" {
             bail!("{}", event["message"].as_str().unwrap_or("Media error"));
         }
-        incoming.send(event).await.context("Session closed")?;
+        incoming.send(event).await?;
     }
     bail!("Media worker closed unexpectedly")
 }
@@ -70,7 +70,8 @@ async fn handshake(
     let offer: Value = serde_json::from_str(&line)?;
     ensure!(offer["kind"] == "offer", "Expected a WebRTC offer");
     let sdp = offer["sdp"].as_str().context("Missing offer SDP")?;
-    let (status, answer) = protocol::signal(opts, backend.screen, trace, sdp).await?;
+    let (status, answer) =
+        protocol::signal(opts, backend.screen, &backend.capture, trace, sdp).await?;
     ensure!(status.is_success(), "Skydive offer failed (HTTP {status})");
     send(
         worker.stdin()?,
@@ -104,7 +105,7 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
             }
         }
     }
-    let mut worker = Worker::start("freefall-rtc")?;
+    let mut worker = Worker::start("freefall-rtc", [])?;
     let (session, events, peer) = session::pair(opts, &trace, &backend.capture);
     let ready = peer.ready;
     let mut writer = None;
@@ -149,7 +150,13 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
         }
         drained.context("Timed out stopping freefall-rtc")?
     };
-    let (closed, ()) = tokio::join!(close, backend.reset());
+    let (closed, reset) = tokio::join!(close, backend.reset());
+    if let Err(e) = &result
+        && reset.is_err()
+    {
+        eprintln!("[SESSION] {e:#}");
+    }
+    reset?;
     result?;
     if !interrupted {
         closed?;
@@ -189,26 +196,37 @@ pub async fn run_controlled(
         let checked = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                backend.reset().await;
+                let reset = backend.reset().await;
+                if let Err(e) = &reset {
+                    let _ = observer.send(SessionEvent::Log(format!("Reset error: {e:#}")));
+                }
                 let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
-                return Ok(());
+                return reset;
             }
             frame = capture_check => frame,
         };
         if let Err(e) = checked {
-            backend.reset().await;
+            let reset = backend.reset().await;
             let _ = observer.send(SessionEvent::Log(format!("Capture error: {e:#}")));
+            if let Err(reset_err) = &reset {
+                let _ = observer.send(SessionEvent::Log(format!("Reset error: {reset_err:#}")));
+            }
             let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
+            reset?;
             return Err(e);
         }
     }
 
-    let mut worker = match Worker::start("freefall-rtc") {
+    let mut worker = match Worker::start("freefall-rtc", []) {
         Ok(worker) => worker,
         Err(e) => {
-            backend.reset().await;
+            let reset = backend.reset().await;
             let _ = observer.send(SessionEvent::Log(format!("Media worker error: {e:#}")));
+            if let Err(reset_err) = &reset {
+                let _ = observer.send(SessionEvent::Log(format!("Reset error: {reset_err:#}")));
+            }
             let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
+            reset?;
             return Err(e);
         }
     };
@@ -270,13 +288,17 @@ pub async fn run_controlled(
         }
         drained.context("Timed out stopping freefall-rtc")?
     };
-    let (closed, ()) = tokio::join!(close, backend.reset());
+    let (closed, reset) = tokio::join!(close, backend.reset());
 
     if let Err(e) = &result {
         let _ = observer.send(SessionEvent::Log(format!("Session error: {e:#}")));
     }
+    if let Err(e) = &reset {
+        let _ = observer.send(SessionEvent::Log(format!("Reset error: {e:#}")));
+    }
     let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
 
+    reset?;
     result?;
     if !cancelled {
         closed?;
@@ -286,10 +308,15 @@ pub async fn run_controlled(
 
 #[tokio::test]
 async fn worker_exit_preserves_the_fatal_diagnostic() {
+    use clap::Parser;
     use tokio::io::AsyncBufReadExt;
     let output = b"{\"kind\":\"fatal\",\"message\":\"Audio negotiation failed\"}\n";
-    let (incoming, _rx) = mpsc::channel(1);
-    let error = read(&mut output.as_slice().lines(), incoming)
+    let opts = Options::parse_from(["freefall"]);
+    let capture = crate::backend::Capture::new(crate::backend::capture::Source::Unavailable(
+        Default::default(),
+    ));
+    let (_, _rx, peer) = session::pair(&opts, &Trace::default(), &capture);
+    let error = read(&mut output.as_slice().lines(), peer.incoming)
         .await
         .unwrap_err();
     assert_eq!(error.to_string(), "Audio negotiation failed");
