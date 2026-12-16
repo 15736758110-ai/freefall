@@ -135,7 +135,7 @@ impl Color {
     }
 }
 
-#[cfg(any(target_os = "linux", windows, test))]
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn pixmap_to_bgra_in_place(pixmap: &mut Pixmap) {
     for px in pixmap.data_mut().as_chunks_mut::<4>().0 {
         px.swap(0, 2);

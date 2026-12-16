@@ -16,6 +16,8 @@ use tokio::sync::watch;
 
 #[cfg(target_os = "linux")]
 use super::portal::{PortalCapture, PortalOpenResult};
+#[cfg(windows)]
+use super::win_capture::{MonitorTarget, WinCapturer};
 use crate::{
     cursor::Cursor,
     ink::{LabelChip, View},
@@ -476,6 +478,8 @@ pub struct Monitor {
     pub(crate) windows_targets: Vec<WindowsCaptureTarget>,
     #[cfg(not(windows))]
     xcap: Option<xcap::Monitor>,
+    #[cfg(windows)]
+    win_capturer: Option<Arc<Mutex<WinCapturer>>>,
     #[cfg(target_os = "linux")]
     portal: Option<PortalCapture>,
     wayland_capture: Arc<AtomicU8>,
@@ -500,6 +504,8 @@ impl Monitor {
             windows_targets: Vec::new(),
             #[cfg(not(windows))]
             xcap: None,
+            #[cfg(windows)]
+            win_capturer: None,
             #[cfg(target_os = "linux")]
             portal: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
@@ -651,6 +657,12 @@ impl Monitor {
                 }],
                 #[cfg(not(windows))]
                 xcap: None,
+                #[cfg(windows)]
+                win_capturer: Some(Arc::new(Mutex::new(WinCapturer::new(MonitorTarget {
+                    id: target.id,
+                    offset: (x, y),
+                    dimensions: (w, h),
+                })))),
                 #[cfg(target_os = "linux")]
                 portal: None,
                 wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
@@ -710,6 +722,8 @@ impl Monitor {
             windows_targets,
             #[cfg(not(windows))]
             xcap: None,
+            #[cfg(windows)]
+            win_capturer: None,
             #[cfg(target_os = "linux")]
             portal: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
@@ -790,6 +804,12 @@ impl Monitor {
         } else {
             Vec::new()
         };
+        #[cfg(windows)]
+        let win_capturer = Some(Arc::new(Mutex::new(WinCapturer::new(MonitorTarget {
+            id: target.id().unwrap_or(0),
+            offset,
+            dimensions: (w, h),
+        }))));
         Ok(Self {
             compositor,
             output: None,
@@ -804,6 +824,8 @@ impl Monitor {
             windows_targets,
             #[cfg(not(windows))]
             xcap: Some(target),
+            #[cfg(windows)]
+            win_capturer,
             #[cfg(target_os = "linux")]
             portal: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
@@ -1115,6 +1137,8 @@ impl Monitor {
             windows_targets: Vec::new(),
             #[cfg(not(windows))]
             xcap: None,
+            #[cfg(windows)]
+            win_capturer: None,
             #[cfg(target_os = "linux")]
             portal: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_GRIM)),
@@ -1128,7 +1152,7 @@ impl Monitor {
         }
         #[cfg(windows)]
         {
-            !self.windows_targets.is_empty()
+            !self.windows_targets.is_empty() || self.win_capturer.is_some()
         }
     }
 
@@ -1776,11 +1800,22 @@ async fn capture_xcap(monitor: &Monitor, banner: Option<ActionBanner>) -> Result
             })
             .await?;
         }
+        if let Some(capturer) = monitor.win_capturer.clone() {
+            return tokio::task::spawn_blocking(move || {
+                let mut guard = capturer
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Windows capture lock poisoned"))?;
+                let (jpeg, source_dims) = guard.capture_jpeg(screen, banner.as_ref())?;
+                *dimensions.write().unwrap() = source_dims;
+                Ok(jpeg)
+            })
+            .await?;
+        }
         let target = monitor
             .windows_targets
             .first()
             .cloned()
-            .context("No xcap monitor available for screen capture")?;
+            .context("No Windows monitor available for screen capture")?;
         let live_offset = monitor.windows_offset.clone();
         tokio::task::spawn_blocking(move || {
             let xcap_monitor = resolve_windows_xcap_monitor(&target, None, true)
