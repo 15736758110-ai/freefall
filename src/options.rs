@@ -101,6 +101,7 @@ enum WakeWordSetting {
 struct SessionConfig {
     context: Option<String>,
     hyprland_bindings: Option<bool>,
+    portal_input: Option<PortalInputMode>,
     wake_word: Option<WakeWordSetting>,
     actions: Actions,
 }
@@ -125,6 +126,19 @@ impl Mode {
 pub enum Transport {
     Rust,
     Chrome,
+}
+
+/// Input transport for GNOME and KDE XDG Desktop Portal sessions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum PortalInputMode {
+    /// Prefer EIS (libei) and reopen the portal session for D-Bus if EIS is unusable.
+    #[default]
+    Auto,
+    /// Require EIS (libei).
+    Eis,
+    /// Use RemoteDesktop D-Bus Notify* calls without connecting to EIS.
+    Dbus,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -228,6 +242,11 @@ pub struct Options {
     pub no_hyprland_bindings: bool,
     #[arg(skip)]
     config_hyprland_bindings: Option<bool>,
+    /// Portal input transport on GNOME and KDE Wayland (default: auto).
+    #[arg(long, value_enum, value_name = "TRANSPORT")]
+    portal_input: Option<PortalInputMode>,
+    #[arg(skip)]
+    config_portal_input: Option<PortalInputMode>,
     /// Read session settings from JSON instead of $XDG_CONFIG_HOME/freefall/session.json.
     #[arg(long, value_name = "FILE")]
     pub session_config: Option<PathBuf>,
@@ -279,6 +298,12 @@ impl Options {
     pub fn set_share_hyprland_bindings(&mut self, enabled: bool) {
         self.hyprland_bindings = enabled;
         self.no_hyprland_bindings = !enabled;
+    }
+
+    pub fn portal_input(&self) -> PortalInputMode {
+        self.portal_input
+            .or(self.config_portal_input)
+            .unwrap_or_default()
     }
 
     pub fn wake_word_enabled(&self) -> bool {
@@ -350,6 +375,7 @@ impl Options {
         self.actions = config.actions;
         self.context = self.context.take().or(config.context);
         self.config_hyprland_bindings = config.hyprland_bindings;
+        self.config_portal_input = config.portal_input;
         if let Some(setting) = config.wake_word {
             let mut wake = WakeConfig::default();
             match setting {
@@ -699,6 +725,21 @@ mod tests {
         ]);
         forced_off.load_session_config()?;
         assert!(!forced_off.share_hyprland_bindings());
+
+        assert_eq!(opts.portal_input(), PortalInputMode::Auto);
+        std::fs::write(&path, r#"{"portal_input":"dbus"}"#)?;
+        let mut dbus = parse();
+        dbus.load_session_config()?;
+        assert_eq!(dbus.portal_input(), PortalInputMode::Dbus);
+        let mut eis = Options::parse_from([
+            "freefall",
+            "--session-config",
+            path.to_str().unwrap(),
+            "--portal-input",
+            "eis",
+        ]);
+        eis.load_session_config()?;
+        assert_eq!(eis.portal_input(), PortalInputMode::Eis);
 
         opts.context = Some("Override".into());
         opts.load_session_config()?;
