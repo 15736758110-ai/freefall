@@ -10,13 +10,13 @@ use std::process::ExitCode;
 
 async fn run_async(opts: Options) -> Result<()> {
     if opts.login {
-        return auth::login().await;
+        return auth::login_for(&opts.accounts).await;
     }
     if opts.install_gnome_extension {
         return freefall::gnome_overlay::install_extension().await;
     }
     if opts.probe {
-        return protocol::probe().await;
+        return protocol::probe_for(&opts.accounts).await;
     }
     if opts.demo {
         return freefall::demo::run(&opts).await;
@@ -39,6 +39,9 @@ fn run(mut opts: Options) -> Result<()> {
     }
     opts.load_session_config()?;
     opts.validate()?;
+    if !(opts.demo || opts.print_context || opts.install_gnome_extension) {
+        opts.accounts = auth::Accounts::load(opts.account.as_deref(), opts.login)?;
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(3)
         .enable_all()

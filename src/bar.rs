@@ -47,6 +47,7 @@ use crate::{
     wake::{Chime, WakeEvent, WakeHandle, WakeKind, WakePhase, play_chime},
 };
 
+mod accounts;
 mod planner;
 #[cfg(target_os = "linux")]
 mod x11;
@@ -597,6 +598,7 @@ pub enum BarAction {
     StartSignIn(SignInMethod),
     CancelSignIn,
     SignOut,
+    EditAccount(auth::AccountEdit),
     RefreshAuth,
     Shutdown,
 }
@@ -1189,6 +1191,7 @@ enum BarEvent {
     DiagnosticsReport(Box<ProbeReport>),
     AudioDevices(AudioDeviceList),
     AuthStatus(AuthStatus),
+    AccountsChanged(Result<auth::Accounts, String>),
     SignInProgress(SignInProgress),
     SignInSucceeded(AccountSummary),
     SignInFailed(String),
@@ -1217,6 +1220,7 @@ pub struct BarState {
     layer_shell_available: bool,
     pub connection: ConnectionState,
     pub auth_status: AuthStatus,
+    account_editor: accounts::Editor,
     pub sign_in: SignInUiState,
     pub bar_visible: bool,
     pub close_to_tray: bool,
@@ -1281,6 +1285,7 @@ impl BarState {
             base_opts: opts,
             connection: ConnectionState::Disconnected,
             auth_status: AuthStatus::Unknown,
+            account_editor: accounts::Editor::default(),
             sign_in: SignInUiState::Idle,
             bar_visible: true,
             close_to_tray,
@@ -2248,6 +2253,7 @@ impl BarState {
                 self.status_tone = Tone::Error;
                 self.push_log(LogKind::Error, msg);
             }
+            BarEvent::AccountsChanged(result) => self.accounts_changed(result),
             BarEvent::AuthStatus(status) => {
                 let signed_out = status.is_signed_out();
                 let expired = status.summary().is_some_and(|s| s.expired);
@@ -2574,14 +2580,24 @@ async fn stop_sign_in(active: &mut Option<ActiveSignIn>) {
     }
 }
 
+async fn cancel_auth_probe(probe: &mut Option<tokio::task::JoinHandle<()>>) {
+    if let Some(task) = probe.take() {
+        task.abort();
+        // Drain the previous probe before emitting a change of account.
+        let _ = task.await;
+    }
+}
+
 fn spawn_auth_probe(
+    accounts: &auth::Accounts,
     events: &mpsc::UnboundedSender<BarEvent>,
     repaint: &Arc<Mutex<Option<egui::Context>>>,
 ) -> tokio::task::JoinHandle<()> {
+    let accounts = accounts.clone();
     let events = events.clone();
     let repaint = repaint.clone();
     tokio::spawn(async move {
-        let status = auth::inspect_status().await;
+        let status = auth::inspect_status_for(&accounts).await;
         emit(&events, &repaint, BarEvent::AuthStatus(status));
     })
 }
@@ -2598,7 +2614,7 @@ fn spawn_driver(
         let mut active: Option<ActiveSession> = None;
         let mut active_sign_in: Option<ActiveSignIn> = None;
         let mut auth_probe: Option<tokio::task::JoinHandle<()>> =
-            Some(spawn_auth_probe(&events, &repaint));
+            Some(spawn_auth_probe(&base_opts.accounts, &events, &repaint));
         let mut preview: Option<PreviewOverlay> = None;
         let mut wake_cfg = base_opts.wake_config();
         let mut wake: Option<WakeHandle> = None;
@@ -2668,7 +2684,7 @@ fn spawn_driver(
                                 if let Some(probe) = auth_probe.take() {
                                     probe.abort();
                                 }
-                                auth_probe = Some(spawn_auth_probe(&events, &repaint));
+                                auth_probe = Some(spawn_auth_probe(&base_opts.accounts, &events, &repaint));
                             }
                             ConnectionState::Connecting => {
                                 if let Some(w) = &wake {
@@ -3197,12 +3213,13 @@ fn spawn_driver(
                             emit_session(&events, &repaint, SessionEvent::Cleared);
                         }
                         BarAction::RunDiagnostics => {
+                            let accounts = base_opts.accounts.clone();
                             let wake_model_dir = base_opts.wake_config().model_dir;
                             let events = events.clone();
                             let repaint = repaint.clone();
                             tokio::spawn(async move {
-                                let report = crate::protocol::probe_report_with_model_dir(
-                                    wake_model_dir.as_deref(),
+                                let report = crate::protocol::probe_report_for(
+                                    wake_model_dir.as_deref(), Some(&accounts),
                                 )
                                 .await;
                                 emit(
@@ -3213,6 +3230,8 @@ fn spawn_driver(
                             });
                         }
                         BarAction::StartSignIn(method) => {
+                            cancel_auth_probe(&mut auth_probe).await;
+                            let accounts = base_opts.accounts.clone();
                             stop_sign_in(&mut active_sign_in).await;
                             let cancel = CancellationToken::new();
                             let cancel_child = cancel.clone();
@@ -3221,8 +3240,8 @@ fn spawn_driver(
                             let task = tokio::spawn(async move {
                                 let progress_events = events_bg.clone();
                                 let progress_repaint = repaint_bg.clone();
-                                let outcome = auth::sign_in(
-                                    method,
+                                let outcome = auth::sign_in_for(
+                                    &accounts, method,
                                     cancel_child.clone(),
                                     move |progress| {
                                         emit(
@@ -3250,7 +3269,7 @@ fn spawn_driver(
                                             &repaint_bg,
                                             BarEvent::SignInFailed(format!("{e:#}")),
                                         );
-                                        let status = auth::inspect_status().await;
+                                        let status = auth::inspect_status_for(&accounts).await;
                                         emit(&events_bg, &repaint_bg, BarEvent::AuthStatus(status));
                                     }
                                 }
@@ -3263,7 +3282,7 @@ fn spawn_driver(
                         }
                         BarAction::SignOut => {
                             stop_sign_in(&mut active_sign_in).await;
-                            match auth::sign_out() {
+                            match auth::sign_out_for(&base_opts.accounts) {
                                 Ok(removed) => {
                                     if removed {
                                         emit_session(
@@ -3284,16 +3303,26 @@ fn spawn_driver(
                                     );
                                 }
                             }
-                            if let Some(probe) = auth_probe.take() {
-                                probe.abort();
-                            }
-                            auth_probe = Some(spawn_auth_probe(&events, &repaint));
+                            cancel_auth_probe(&mut auth_probe).await;
+                            auth_probe = Some(spawn_auth_probe(&base_opts.accounts, &events, &repaint));
                         }
-                        BarAction::RefreshAuth => {
-                            if let Some(probe) = auth_probe.take() {
-                                probe.abort();
+                        action @ (BarAction::RefreshAuth | BarAction::EditAccount(_)) => {
+                            let busy = active.is_some() || active_sign_in.as_ref().is_some_and(|s| !s.task.is_finished());
+                            let result = match action {
+                                BarAction::EditAccount(_) if busy => Err(anyhow::anyhow!("Disconnect or finish signing in before switching accounts.")),
+                                BarAction::EditAccount(edit) => base_opts.accounts.edit(edit).inspect(|_| base_opts.account = None),
+                                _ if busy => Ok(base_opts.accounts.clone()),
+                                _ => auth::Accounts::load(base_opts.account.as_deref(), false),
+                            };
+                            match result {
+                                Ok(accounts) => {
+                                    cancel_auth_probe(&mut auth_probe).await;
+                                    base_opts.accounts = accounts.clone();
+                                    emit(&events, &repaint, BarEvent::AccountsChanged(Ok(accounts)));
+                                    auth_probe = Some(spawn_auth_probe(&base_opts.accounts, &events, &repaint));
+                                }
+                                Err(e) => emit(&events, &repaint, BarEvent::AccountsChanged(Err(format!("{e:#}")))),
                             }
-                            auth_probe = Some(spawn_auth_probe(&events, &repaint));
                         }
                         BarAction::Shutdown => {
                             if let Some(probe) = auth_probe.take() {
@@ -3845,6 +3874,11 @@ impl BarApp {
                 "Click to sign in with ChatGPT".to_owned(),
             ),
             AuthStatus::Unknown => return None,
+        };
+        let hint = if let Some(profile) = &self.state.base_opts.accounts.current {
+            format!("{} · {hint}", profile.name)
+        } else {
+            hint
         };
         let resp = button(ui, &label, tint, lead, true, ButtonSpec::GHOST).on_hover_text(hint);
         if resp.clicked() {
@@ -5327,6 +5361,10 @@ impl BarApp {
     }
 
     fn settings_account_tab(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        self.account_selector(ui, p);
+        if self.state.account_editor.editing() {
+            return;
+        }
         let in_progress = self.state.sign_in.is_in_progress();
         let status = self.state.auth_status.clone();
 
@@ -5450,7 +5488,7 @@ impl BarApp {
                 AuthStatus::SignedIn(summary) => {
                     if summary.source != AuthSource::Env {
                         let primary_label = if summary.can_sign_out {
-                            "Switch account"
+                            "Sign in again"
                         } else {
                             "Sign in with Freefall"
                         };
@@ -5526,7 +5564,7 @@ impl BarApp {
 
         let note = match &status {
             AuthStatus::SignedIn(summary) if summary.source == AuthSource::Env => {
-                "FREEFALL_ACCESS_TOKEN is set in this environment and takes precedence over stored sign-ins."
+                "FREEFALL_ACCESS_TOKEN is set and takes precedence for the Default account."
             }
             AuthStatus::SignedIn(summary) if !summary.can_sign_out => {
                 "Using existing Codex credentials. Signing in or out in Freefall never modifies Codex CLI files."
@@ -9627,6 +9665,32 @@ mod tests {
         })));
         state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
         assert!(state.pending_confirm.is_none());
+    }
+
+    #[test]
+    fn profile_changes_apply_to_new_connections_and_wake_sessions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("auth.json");
+        let mut state = BarState::new(Options::parse_from(["freefall", "--bar"]));
+        let prefs = DriverPrefs::from_options(&state.base_opts);
+        let original = prefs.wake_session_options(&state.base_opts);
+        let accounts = state
+            .base_opts
+            .accounts
+            .edit_at(&path, auth::AccountEdit::Add("Studio".into()))?;
+        state.diagnostics.show_details = true;
+        state.apply_bar_event(BarEvent::AccountsChanged(Ok(accounts.clone())));
+        assert_eq!(state.auth_status, AuthStatus::Unknown);
+        assert!(!state.diagnostics.show_details);
+        assert_eq!(state.session_options(None).accounts, accounts);
+        assert_eq!(
+            prefs.wake_session_options(&state.base_opts).accounts,
+            accounts
+        );
+        assert_eq!(original.accounts.label(), "Default");
+        state.apply_bar_event(BarEvent::AccountsChanged(Err("save failed".into())));
+        assert_eq!(state.session_options(None).accounts, accounts);
+        Ok(())
     }
 
     #[test]

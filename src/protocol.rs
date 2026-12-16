@@ -683,6 +683,13 @@ pub async fn probe_report() -> ProbeReport {
 }
 
 pub async fn probe_report_with_model_dir(wake_model_dir: Option<&Path>) -> ProbeReport {
+    probe_report_for(wake_model_dir, None).await
+}
+
+pub(crate) async fn probe_report_for(
+    wake_model_dir: Option<&Path>,
+    accounts: Option<&auth::Accounts>,
+) -> ProbeReport {
     let mut sections = Vec::new();
     let mut account = AccountUsageSummary::default();
 
@@ -973,7 +980,11 @@ pub async fn probe_report_with_model_dir(wake_model_dir: Option<&Path>) -> Probe
 
     let mut account_checks = Vec::new();
     let mut resolved_creds: Option<Credentials> = None;
-    match auth::resolve().await {
+    let result = match accounts {
+        Some(accounts) => auth::resolve_for(accounts).await,
+        None => auth::resolve().await,
+    };
+    match result {
         Ok(creds) => {
             account_checks.push(ProbeCheck::new(
                 "auth",
@@ -1003,10 +1014,17 @@ pub async fn probe_report_with_model_dir(wake_model_dir: Option<&Path>) -> Probe
             resolved_creds = Some(creds);
         }
         Err(e) => {
-            let hint = format!(
-                "Click Sign in, run `freefall --login` or `codex login`, or set {}.",
-                auth::ENV_ACCESS_TOKEN
-            );
+            let hint = if let Some(profile) = accounts.and_then(|a| a.current.as_ref()) {
+                format!(
+                    "Sign in to '{}' under Settings → Account or use freefall --login --account NAME.",
+                    profile.name
+                )
+            } else {
+                format!(
+                    "Click Sign in, run `freefall --login` or `codex login`, or set {}.",
+                    auth::ENV_ACCESS_TOKEN
+                )
+            };
             let msg = format!("{e:#}");
             let reason = msg
                 .strip_suffix(&format!(" {hint}"))
@@ -1039,7 +1057,11 @@ pub async fn probe_report_with_model_dir(wake_model_dir: Option<&Path>) -> Probe
 }
 
 pub async fn probe() -> Result<()> {
-    let report = probe_report().await;
+    probe_for(&auth::Accounts::load(None, false)?).await
+}
+
+pub async fn probe_for(accounts: &auth::Accounts) -> Result<()> {
+    let report = probe_report_for(None, Some(accounts)).await;
     print!("{}", report.format_text());
     Ok(())
 }
@@ -1096,7 +1118,7 @@ pub(crate) async fn signal_with_planner(
     sdp: &str,
     planner: Option<PlannerClient>,
 ) -> Result<(StatusCode, String)> {
-    let creds = auth::resolve().await?;
+    let creds = auth::resolve_for(&opts.accounts).await?;
     let http = creds.client()?;
     let session = screen.prepare_session(opts, capture).await?;
     trace.record("start", &json!({"mode":opts.mode, "transport":opts.transport(), "prompt":opts.prompt(), "ink":screen.ink}));
