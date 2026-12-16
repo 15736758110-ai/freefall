@@ -1,0 +1,2 @@
+* Added: Named desktop accounts on Linux and Windows using native ChatGPT OAuth (**Settings → Account** and `--account NAME`), preserving single-account `auth.json` compatibility.
+* Added: Opt-in inactivity auto-disconnect for native `--bar` sessions (`--idle-timeout SECONDS`) using local Earshot speech detection on existing RTC streams, bar input, messages, and Skydive actions.

@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.8.0" date="2026-12-16">
+      <description>
+        <p>Added named desktop account profiles for native ChatGPT sign-in on Linux and Windows (--account and Settings → Account) and opt-in inactivity auto-disconnect for native bar sessions (--idle-timeout).</p>
+      </description>
+    </release>
     <release version="0.7.4" date="2026-12-16">
       <description>
         <p>Sped up CI and Release workflows with fixed Cargo/Gradle caching, path filtering, and Ubuntu 22.04 container builds for Linux releases.</p>

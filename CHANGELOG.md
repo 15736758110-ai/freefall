@@ -2,6 +2,12 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.8.0]
+
+### Added
+- Named desktop accounts on Linux and Windows using native ChatGPT OAuth (**Settings → Account** and `--account NAME`), preserving single-account `auth.json` compatibility.
+- Opt-in inactivity auto-disconnect for native `--bar` sessions (`--idle-timeout SECONDS`) using local Earshot speech detection on existing RTC streams, bar input, messages, and Skydive actions.
+
 ## [0.7.4]
 
 ### Changed
