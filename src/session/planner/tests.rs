@@ -185,6 +185,14 @@ async fn notice(log: &mut mpsc::UnboundedReceiver<SessionEvent>, needle: &str) {
     }
 }
 
+async fn next_activity(log: &mut mpsc::UnboundedReceiver<SessionEvent>) -> Value {
+    loop {
+        if let SessionEvent::PlannerActivity(view) = log.recv().await.unwrap() {
+            return json!(view);
+        }
+    }
+}
+
 #[tokio::test]
 async fn parent_directs_and_hears_skydive_without_blocking_commands() -> Result<()> {
     let mut opts = Options::parse_from([
@@ -259,6 +267,10 @@ async fn parent_directs_and_hears_skydive_without_blocking_commands() -> Result<
             ]
         );
         accept(&peer, &event).await?;
+        accept(&peer, &event).await?;
+        let received = next_activity(&mut log).await;
+        assert_eq!(received["directive"]["accepted"], true);
+        assert_eq!(received["reports"], json!([]));
         for label in ["Sorting", "[To Planner] Which queue?", "Waiting"] {
             incoming(
                 &peer,
@@ -274,6 +286,21 @@ async fn parent_directs_and_hears_skydive_without_blocking_commands() -> Result<
         let ack = next_event(&mut peer).await?;
         assert_eq!(ack["type"], "computer.command.results");
         assert_eq!(ack["results"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            next_activity(&mut log).await["reports"][0]["text"],
+            "Which queue?"
+        );
+        assert_eq!(
+            next_activity(&mut log).await,
+            json!({
+                "goal":"Sort the queue","latest_update":null,"directive_number":1,
+                "directive":{"text":"Group by priority","accepted":true},"message":null,
+                "reports":[
+                    {"directive_number":1,"text":"Two queues visible"},
+                    {"directive_number":1,"text":"Which queue?"}
+                ]
+            })
+        );
         answer
             .send(response("wait_for_update", "Checking", ""))
             .unwrap();
@@ -312,6 +339,10 @@ async fn parent_directs_and_hears_skydive_without_blocking_commands() -> Result<
             "[Planner] Message: Use the one on the left"
         );
         accept(&peer, &message).await?;
+        assert_eq!(
+            next_activity(&mut log).await["message"],
+            json!({"text":"Use the one on the left","accepted":true})
+        );
         let (context, _, answer) = next_review(&mut peer, &mut requests).await?;
         assert_eq!(context["task"]["directive"], task["directive"]);
         assert_eq!(context["task"]["progress"]["new_reports"], 0);

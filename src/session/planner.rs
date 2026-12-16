@@ -166,10 +166,13 @@ impl Planner {
         }
     }
 
-    pub(super) fn accepted(&self, event_id: &str) {
-        if let Some(task) = &mut self.state.lock().unwrap().task {
-            task.accept(event_id);
-        }
+    pub(super) fn accepted(&self, event_id: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .task
+            .as_mut()
+            .is_some_and(|task| task.accept(event_id))
     }
 
     pub(super) fn directive_id(&self) -> Option<String> {
@@ -216,14 +219,16 @@ impl Planner {
         stopped
     }
 
-    pub(super) fn label(&self, text: &str) {
+    pub(super) fn label(&self, text: &str) -> bool {
         let mut state = self.state.lock().unwrap();
         if let Some(task) = &mut state.task
             && task.directive.as_ref().is_some_and(|d| d.accepted)
             && task.progress.observe(text, false)
         {
             self.reschedule.notify_one();
+            return true;
         }
+        false
     }
 
     pub(super) fn command(
@@ -232,7 +237,7 @@ impl Planner {
         kind: &str,
         succeeded: bool,
         reply: Option<&str>,
-    ) {
+    ) -> bool {
         let mut state = self.state.lock().unwrap();
         if matches!(kind, "computer.stop" | "computer.hangup") {
             state.paused = true;
@@ -245,7 +250,9 @@ impl Planner {
             && task.progress.command(kind, succeeded, reply)
         {
             self.reschedule.notify_one();
+            return true;
         }
+        false
     }
 
     async fn next_frame(&self) -> (u64, Vec<u8>) {
@@ -454,6 +461,27 @@ impl Session<'_> {
         }
     }
 
+    pub(super) async fn refresh_planner_activity(&self, planner: &Planner) -> Result<()> {
+        if self.observer.is_none() && !self.opts.ui {
+            return Ok(());
+        }
+        let activity = planner
+            .state
+            .lock()
+            .unwrap()
+            .task
+            .as_ref()
+            .map(Task::activity);
+        if let Some(activity) = activity {
+            if self.opts.ui {
+                self.send(json!({"kind":"planner_activity","activity":activity}))
+                    .await?;
+            }
+            self.notify(SessionEvent::PlannerActivity(activity));
+        }
+        Ok(())
+    }
+
     pub(super) async fn planner_notice(&self, message: &str) -> Result<()> {
         let Some(planner) = &self.planner else {
             return Ok(());
@@ -461,6 +489,8 @@ impl Session<'_> {
         let status = {
             let state = planner.state.lock().unwrap();
             PlannerStatus {
+                model: state.config.model.clone(),
+                activity: state.task.as_ref().map(Task::activity),
                 text: marker_text(message),
                 paused: state.paused,
                 interval_seconds: state.config.interval_seconds,

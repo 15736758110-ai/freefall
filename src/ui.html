@@ -31,11 +31,23 @@
   #notice:empty { display:none; }
   #notice.warn { color:#fd6; }
   #notice.error { color:#f99; }
-  #plannerPanel:not([hidden]) { display:flex; align-items:center; flex-wrap:wrap; gap:10px 16px; margin:12px 0; padding:10px 12px; border-radius:8px; background:#172932; }
-  #plannerPanel strong { color:#85dce8; }
+  #plannerPanel { margin:12px 0; padding:10px 12px; border-radius:8px; background:#172932; }
+  .planner-row { display:flex; align-items:center; flex-wrap:wrap; gap:8px 16px; }
+  #plannerExpand { color:#85dce8; background:transparent; padding:8px 4px; }
+  #plannerExpand::after { content:" ▾"; }
+  #plannerExpand[aria-expanded=false]::after { content:" ▸"; }
   #plannerText { flex:1 1 230px; overflow-wrap:anywhere; }
+  #plannerActivity { display:grid; grid-template-columns:minmax(0,auto) minmax(0,1fr); gap:8px 16px; margin:8px 0; max-height:24vh; overflow:auto; overflow-wrap:anywhere; }
+  #plannerActivity dt { color:#85dce8; }
+  #plannerActivity dd { margin:0; white-space:pre-wrap; }
+  #plannerDetails .planner-row { border-top:1px solid #355460; padding-top:10px; }
+  #plannerModel { margin-left:auto; color:#aabfcc; overflow-wrap:anywhere; }
   #plannerInterval { padding:5px; width:5em; background:#121e28; color:inherit; border:1px solid #537181; border-radius:5px; }
-  #plannerSettingError:not(:empty) { flex-basis:100%; color:#f99; }
+  #plannerSettingError { color:#f99; }
+  @media (max-width:540px) {
+    #plannerActivity { grid-template-columns:minmax(0,1fr); gap:4px; }
+    #plannerActivity dd { margin-bottom:6px; }
+  }
   #confirmBanner {
     margin:10px 0; padding:12px 14px; border-radius:8px;
     background:#34220a; border:1.5px solid #f2a33a;
@@ -75,22 +87,30 @@
   <span id="audioStats">idle</span>
 </div>
 <div id="notice" role="status"></div>
-<div id="plannerPanel" hidden>
-  <strong>Planner</strong>
-  <span id="plannerText" role="status" aria-live="polite"></span>
-  <label title="Enter 5–3600 seconds. Timing changes are saved and apply immediately.">Review every
-    <input id="plannerInterval" type="number" min="5" max="3600" step="1" required list="reviewPresets" aria-label="Seconds between planner reviews"> s
-  </label>
-  <datalist id="reviewPresets">
-    <option value="5"></option><option value="15"></option><option value="30"></option>
-    <option value="60">1 minute</option><option value="300">5 minutes</option>
-  </datalist>
-  <label title="Allow reviews as soon as 5 seconds after the previous one. Turn off for a fixed interval.">
-    <input id="plannerReports" type="checkbox"> Earlier on reports
-  </label>
-  <button id="plannerToggle" class="secondary">Pause</button>
-  <span id="plannerSettingError" role="alert"></span>
-</div>
+<section id="plannerPanel" aria-label="Planner" hidden>
+  <div class="planner-row">
+    <button id="plannerExpand" aria-controls="plannerDetails" aria-expanded="true">Planner</button>
+    <span id="plannerText" role="status" aria-live="polite"></span>
+    <button id="plannerToggle" class="secondary">Pause</button>
+  </div>
+  <div id="plannerDetails">
+    <dl id="plannerActivity"></dl>
+    <div class="planner-row">
+      <label title="Enter 5–3600 seconds. Timing changes are saved and apply immediately.">Review every
+        <input id="plannerInterval" type="number" min="5" max="3600" step="1" required list="reviewPresets" aria-label="Seconds between planner reviews"> s
+      </label>
+      <datalist id="reviewPresets">
+        <option value="5"></option><option value="15"></option><option value="30"></option>
+        <option value="60">1 minute</option><option value="300">5 minutes</option>
+      </datalist>
+      <label title="Allow reviews as soon as 5 seconds after the previous one. Turn off for a fixed interval.">
+        <input id="plannerReports" type="checkbox"> Earlier on reports
+      </label>
+      <span id="plannerModel"></span>
+    </div>
+  </div>
+  <div id="plannerSettingError" role="alert"></div>
+</section>
 <div id="confirmBanner" role="alertdialog" aria-labelledby="confirmTitle" hidden>
   <div class="confirm-label">Confirmation Required</div>
   <div id="confirmTitle"></div>
@@ -191,6 +211,10 @@ function closeSession(s, reason, tone = '') {
   clearConfirm(s);
   el('plannerPanel').hidden = true;
   el('plannerText').textContent = '';
+  el('plannerActivity').replaceChildren();
+  el('plannerModel').textContent = '';
+  el('plannerDetails').hidden = false;
+  el('plannerExpand').setAttribute('aria-expanded', 'true');
   el('plannerSettingError').textContent = '';
   if (PLANNER) el('promptInput').placeholder = plannerHint;
   s.abort.abort();
@@ -323,6 +347,41 @@ async function stats(s) {
   if (s.statsTick++ % 5 === 0) uiLog('[STATS] ' + summary);
 }
 
+function showPlannerActivity(s, activity) {
+  const rows = el('plannerActivity');
+  rows.replaceChildren();
+  function row(label, text) {
+    const name = document.createElement('dt'), value = document.createElement('dd');
+    name.textContent = label;
+    value.textContent = text;
+    rows.append(name, value);
+  }
+  function dispatch(label, message) {
+    row(label + (message.accepted ? ' · received' : ' · awaiting receipt'), message.text);
+  }
+  if (activity) {
+    row('Goal', activity.goal);
+    if (activity.latest_update) row('Latest input', activity.latest_update);
+    if (activity.directive) dispatch('Directive #' + activity.directive_number, activity.directive);
+    if (activity.message) dispatch('Message', activity.message);
+    for (const report of activity.reports) row('Skydive · #' + report.directive_number, report.text);
+  }
+  if (activity?.directive) {
+    const latest = activity.message || activity.directive;
+    s.plannerSummary = (activity.message ? 'Message' : 'Directive #' + activity.directive_number)
+      + (latest.accepted ? ' received' : ' awaiting receipt');
+    s.plannerText = latest.text;
+  } else {
+    s.plannerSummary = '';
+  }
+  showPlannerHeader(s);
+}
+
+function showPlannerHeader(s) {
+  el('plannerText').textContent = s.plannerSummary && !el('plannerDetails').hidden
+    ? s.plannerSummary : s.plannerText;
+}
+
 function showReviewTiming(s, timing) {
   if (timing.interval_seconds != null && s.plannerInterval !== timing.interval_seconds) {
     s.plannerInterval = timing.interval_seconds;
@@ -375,10 +434,14 @@ async function connect(s) {
       s.plannerPaused = msg.status.paused;
       showReviewTiming(s, msg.status);
       el('plannerPanel').hidden = false;
-      el('plannerText').textContent = msg.status.text;
+      el('plannerModel').textContent = msg.status.model;
+      s.plannerText = msg.status.text;
+      showPlannerActivity(s, msg.status.activity);
       el('plannerToggle').textContent = s.plannerPaused ? 'Resume' : 'Pause';
       el('promptInput').placeholder = msg.status.awaiting_reply ? 'Answer the planner…' : plannerHint;
       uiLog('[PLANNER] ' + msg.status.text);
+    } else if (msg.kind === 'planner_activity') {
+      showPlannerActivity(s, msg.activity);
     } else if (msg.kind === 'planner_setting') {
       showReviewTiming(s, msg.change);
     } else if (msg.kind === 'planner_setting_error') {
@@ -487,6 +550,12 @@ function submitToPlanner(text) {
 }
 
 el('plannerToggle').onclick = () => submitToPlanner(current?.plannerPaused ? '/planner resume' : '/planner pause');
+el('plannerExpand').onclick = () => {
+  const details = el('plannerDetails');
+  details.hidden = !details.hidden;
+  el('plannerExpand').setAttribute('aria-expanded', String(!details.hidden));
+  if (current) showPlannerHeader(current);
+};
 
 function savePlannerSetting(change) {
   if (!current?.ready || current.ws.readyState !== WebSocket.OPEN) return;

@@ -288,7 +288,31 @@ pub enum ControlCommand {
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
+pub struct PlannerMessage {
+    pub text: String,
+    pub accepted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct PlannerReport {
+    pub directive_number: u64,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct PlannerActivity {
+    pub goal: String,
+    pub latest_update: Option<String>,
+    pub directive_number: u64,
+    pub directive: Option<PlannerMessage>,
+    pub message: Option<PlannerMessage>,
+    pub reports: Vec<PlannerReport>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
 pub struct PlannerStatus {
+    pub model: String,
+    pub activity: Option<Box<PlannerActivity>>,
     pub text: String,
     pub paused: bool,
     pub awaiting_reply: bool,
@@ -303,6 +327,7 @@ pub enum SessionEvent {
     ConfirmPrompt(Option<ConfirmRequest>),
     Reply(String),
     Planner(PlannerStatus),
+    PlannerActivity(Box<PlannerActivity>),
     PlannerReview(ReviewChange),
     Log(String),
     OverlayVisible(bool),
@@ -762,8 +787,9 @@ impl Session<'_> {
                         "input.accepted" => {
                             if let Some(planner) = &self.planner
                                 && let Some(id) = event["client_event_id"].as_str()
+                                && planner.accepted(id)
                             {
-                                planner.accepted(id);
+                                self.refresh_planner_activity(planner).await?;
                             }
                             continue;
                         }
@@ -802,8 +828,10 @@ impl Session<'_> {
                                 .iter()
                                 .find_map(|k| event[*k].as_str())
                                 .unwrap_or_default();
-                            if let Some(planner) = &self.planner {
-                                planner.label(text);
+                            if let Some(planner) = &self.planner
+                                && planner.label(text)
+                            {
+                                self.refresh_planner_activity(planner).await?;
                             }
                             Command::Status {
                                 text: text.to_owned(),
@@ -1097,7 +1125,14 @@ impl Session<'_> {
                         results.push(protocol::result(id, self.start, result.is_ok()));
                         if !superseded && let Some(planner) = &self.planner {
                             let reply_text = if reply { cmd["text"].as_str() } else { None };
-                            planner.command(directive.as_deref(), kind, result.is_ok(), reply_text);
+                            if planner.command(
+                                directive.as_deref(),
+                                kind,
+                                result.is_ok(),
+                                reply_text,
+                            ) {
+                                self.refresh_planner_activity(planner).await?;
+                            }
                         }
                         match (result, action) {
                             (Err(e), _) => {

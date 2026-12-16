@@ -3,6 +3,8 @@ use std::collections::VecDeque;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::session::{PlannerActivity, PlannerMessage, PlannerReport};
+
 #[derive(Serialize)]
 pub(super) struct Dispatch {
     pub text: String,
@@ -25,6 +27,32 @@ pub(super) struct Task {
 }
 
 impl Task {
+    pub fn activity(&self) -> Box<PlannerActivity> {
+        let preview = |text: &String| match text.char_indices().nth(1024) {
+            Some((end, _)) => format!("{}…", &text[..end]),
+            None => text.clone(),
+        };
+        let message = |d: &Dispatch| PlannerMessage {
+            text: d.text.clone(),
+            accepted: d.accepted,
+        };
+        Box::new(PlannerActivity {
+            goal: preview(&self.goal),
+            latest_update: self.updates.back().map(preview),
+            directive_number: self.progress.directive_number,
+            directive: self.directive.as_ref().map(message),
+            message: self.last_message.as_ref().map(message),
+            reports: self
+                .progress
+                .reports
+                .iter()
+                .rev()
+                .take(4)
+                .cloned()
+                .collect(),
+        })
+    }
+
     pub fn update(&mut self, text: &str) {
         self.waiting_for_user = None;
         if self.goal.is_empty() {
@@ -34,15 +62,17 @@ impl Task {
         }
     }
 
-    pub fn accept(&mut self, id: &str) {
+    pub fn accept(&mut self, id: &str) -> bool {
         for dispatch in [&mut self.directive, &mut self.last_message]
             .into_iter()
             .flatten()
         {
-            if dispatch.event_id == id {
+            if dispatch.event_id == id && !dispatch.accepted {
                 dispatch.accepted = true;
+                return true;
             }
         }
+        false
     }
 
     pub fn hold(&mut self) -> bool {
@@ -65,14 +95,8 @@ pub(super) struct Progress {
     failed: u64,
     recent_actions: VecDeque<Action>,
     observations: VecDeque<Observation>,
-    reports: VecDeque<Report>,
+    reports: VecDeque<PlannerReport>,
     pub new_reports: u64,
-}
-
-#[derive(Serialize, PartialEq)]
-struct Report {
-    directive_number: u64,
-    text: String,
 }
 
 #[derive(Serialize)]
@@ -96,7 +120,7 @@ impl Progress {
             return false;
         }
         if let Some(report) = text.strip_prefix("[To Planner]") {
-            let report = Report {
+            let report = PlannerReport {
                 directive_number: self.directive_number,
                 text: report.trim().chars().take(512).collect(),
             };

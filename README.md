@@ -253,7 +253,7 @@ Reply text appears immediately by default. To reveal it progressively on Wayland
 
 ### Advanced · parent-directed sessions (`--planner`)
 
-Give a parent Codex model a goal in the bar, `--interactive` terminal, `--ui` page or `--prompt`. The parent decides what to do next and checks the result. Skydive waits for a directive, chooses individual actions and reports back. Enable this mode in **Settings → Planner** for the next connection or use `--planner` for one run. Each parent turn uses **additional Codex quota**.
+Open **Planner** beside **Context** in the expanded bar and turn on **Direct Skydive** before connecting, or use `--planner` for one run. Type a goal in the bar, `--interactive` terminal, `--ui` page or `--prompt`. A parent Codex model decides what to do next and checks the result. Skydive waits for a directive, chooses individual actions and reports back. Each parent turn uses **additional Codex quota**.
 
 ```sh
 freefall --mode linux --interactive --timeout 1800 --planner \
@@ -261,9 +261,11 @@ freefall --mode linux --interactive --timeout 1800 --planner \
   --planner-instructions 'Keep the queue read-only. Verify each item before summarizing.'
 ```
 
-Type corrections or answer the parent in the same box. A correction puts Skydive on hold until the parent sets a new directive. **Pause** suspends work and queues typed updates for the parent. **Resume** asks it to reassess the screen. You can also type `/planner pause`, `/planner resume` or `/planner status`. The planner panel and log show directives, questions and results. Disconnect to end streaming.
+The **Planner** pane in the bar and Chrome shows the goal, latest correction, active directive, follow-up message and four most recent reports. Reports carry their directive number. **Received** means Skydive acknowledged delivery. Look for a report or the parent's final summary to see what happened. Collapse the pane to keep just the summary and pause control.
 
-**Review timing** is adjustable while connected. Click the interval beside **Pause** in the bar or edit **Review every** in Chrome. Choose a preset or enter 5–3600 seconds. Both interfaces save your preference. The default is 15 seconds. Skydive reports can bring a review forward to five seconds after the last review started. Turn off earlier reviews to keep a fixed interval.
+Type corrections or answer the parent in the same box. A correction puts Skydive on hold until the parent sets a new directive. **Pause** suspends work and queues typed updates for the parent. **Resume** asks it to reassess the screen. You can also type `/planner pause`, `/planner resume` or `/planner status`. Disconnect to end streaming.
+
+Change **Review every** in the pane while connected. Clicking the interval beside **Pause** also opens the pane in the bar. Choose a preset or enter 5–3600 seconds. Both interfaces save your preference. The default is 15 seconds. Skydive reports can bring a review forward to five seconds after the last review started. Turn off earlier reviews to keep a fixed interval.
 
 For a temporary change, type `/planner interval 30` and `/planner reports off` during a session. Use `/planner reports on` to restore earlier reviews. Typed corrections always request an immediate review.
 

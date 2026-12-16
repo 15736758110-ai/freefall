@@ -91,6 +91,8 @@ async function checkStop(reconnected = false) {
       await until(() => !el('plannerPanel').hidden, 'planner controls');
       const field = el('plannerInterval');
       const reports = el('plannerReports');
+      const expand = el('plannerExpand'), details = el('plannerDetails'), activity = el('plannerActivity');
+      check(!details.hidden && !activity.children.length && el('plannerModel').textContent, 'Stale planner pane');
       check(field.valueAsNumber === (reconnected ? 42 : 15), 'Wrong initial review interval');
       check(reports.checked === !reconnected, 'Wrong initial report timing');
       if (!reconnected) {
@@ -104,8 +106,28 @@ async function checkStop(reconnected = false) {
         await until(() => s.plannerReports === false, 'fixed review timing');
         check(!el('plannerSettingError').textContent, 'Unexpected settings error');
       }
+      expand.click();
+      check(details.hidden && expand.getAttribute('aria-expanded') === 'false', 'Planner did not collapse');
+      s.ws.dispatchEvent(new MessageEvent('message', {data:JSON.stringify({
+        kind:'planner_activity', activity:{
+          goal:'Sort the queue', latest_update:'High priority first', directive_number:2,
+          directive:{text:'Read the top row', accepted:true},
+          message:{text:'Use the left pane', accepted:false},
+          reports:[{directive_number:1, text:'<b>Two queues</b>'}]
+        }
+      })}));
+      check(details.hidden && el('plannerText').textContent.includes('Use the left pane'), 'Lost collapsed progress');
+      expand.click();
+      check(!details.hidden && expand.getAttribute('aria-expanded') === 'true', 'Planner did not open');
+      check(activity.textContent.includes('Directive #2 · received') && activity.textContent.includes('Message · awaiting receipt')
+        && activity.textContent.includes('Skydive · #1') && activity.textContent.includes('High priority first')
+        && activity.textContent.includes('<b>Two queues</b>') && !activity.querySelector('b'), 'Incorrect planner exchange');
+      expand.click();
+      check(el('plannerToggle').getClientRects().length > 0, 'Collapsed pane hid pause');
       el('plannerToggle').click();
       await until(() => el('plannerToggle').textContent === 'Resume', 'local planner pause');
+      check(details.hidden && !activity.children.length, 'Pause left a stale directive');
+      expand.click();
       el('plannerToggle').click();
       await until(() => el('plannerToggle').textContent === 'Pause', 'local planner resume');
       el('plannerToggle').click();
@@ -116,6 +138,8 @@ async function checkStop(reconnected = false) {
     if (PLANNER) {
       await until(() => el('plannerText').textContent.includes('queued'), 'queued planner input');
       check(el('plannerText').textContent.includes('/planner resume'), 'Planner status hidden');
+      check(el('plannerActivity').textContent.includes('Check the queue'), 'Missing queued goal');
+      el('plannerExpand').click();
     } else {
       await until(() => messages.length, 'typed input');
       const [message] = messages;
@@ -126,7 +150,7 @@ async function checkStop(reconnected = false) {
     await until(() => el('notice').className === 'warn', 'safety warning');
     check(messages.length === (PLANNER ? 0 : 1), 'Extra typed input');
     await disconnect(s);
-    check(el('plannerPanel').hidden, 'Stale planner controls');
+    check(el('plannerPanel').hidden && !el('plannerActivity').children.length, 'Stale planner controls');
     button.dispatchEvent(new MouseEvent('click', {detail:2}));
     check(!current, 'Double-clicking Stop started another session');
     check(!el('notice').textContent, 'Warning remained after Stop');
