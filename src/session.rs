@@ -87,6 +87,7 @@ impl Freshness {
 }
 
 pub struct Delivery {
+    revision: u64,
     epoch: u64,
     freshness: Arc<Freshness>,
     completed: oneshot::Sender<()>,
@@ -94,9 +95,15 @@ pub struct Delivery {
 
 impl Delivery {
     pub async fn transmit<E>(self, send: impl Future<Output = Result<(), E>>) -> Result<(), E> {
-        if self.freshness.is_current(self.epoch) {
+        let current = || {
+            self.freshness.capture.banner_revision() == self.revision
+                && self.freshness.is_current(self.epoch)
+        };
+        if current() {
             send.await?;
-            self.freshness.record_delivery(self.epoch);
+            if current() {
+                self.freshness.record_delivery(self.epoch);
+            }
         }
         let _ = self.completed.send(());
         Ok(())
@@ -231,18 +238,24 @@ impl Session<'_> {
 
     async fn frames(&self) -> Result<()> {
         let mut capture = self.freshness.capture.clone();
+        let mut banner = capture.watch_banner();
         let period = Duration::from_secs_f64(1.0 / self.opts.fps);
         let mut failures = 0;
         loop {
             let start = Instant::now();
             let target = capture.wait_target().await?;
             let epoch = target.epoch();
-            let frame = capture.jpeg_target(&target).await;
+            let revision = banner.revision();
+            let frame = capture.jpeg_target(&target, revision).await;
             if !self.freshness.is_current(epoch) {
                 continue;
             }
             let frame = match frame {
-                Ok(bytes) => bytes,
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    failures = 0;
+                    continue;
+                }
                 Err(e) => {
                     *self.freshness.delivered.lock().unwrap() = None;
                     failures += 1;
@@ -255,30 +268,31 @@ impl Session<'_> {
                 }
             };
             failures = 0;
+            if capture.banner_revision() != revision {
+                continue;
+            }
+            let permit = self.outgoing.reserve().await.context("Peer closed")?;
+            if !self.freshness.is_current(epoch) || capture.banner_revision() != revision {
+                continue;
+            }
             let (completed, delivered) = oneshot::channel();
-            self.outgoing
-                .send(Packet::Frame(
-                    frame,
-                    Delivery {
-                        epoch,
-                        freshness: self.freshness.clone(),
-                        completed,
-                    },
-                ))
-                .await
-                .context("Peer closed")?;
+            permit.send(Packet::Frame(
+                frame,
+                Delivery {
+                    epoch,
+                    revision,
+                    freshness: self.freshness.clone(),
+                    completed,
+                },
+            ));
             // Dropping an obsolete or failed packet also frees the producer.
             let _ = timeout(Duration::from_secs(4), delivered)
                 .await
                 .context("Frame delivery stalled")?;
-            let delay = sleep(period.saturating_sub(start.elapsed()));
-            if let Capture::Linux(target) = &mut capture {
-                tokio::select! {
-                    changed = target.changed() => changed.context("Display unavailable")?,
-                    _ = delay => {}
-                }
-            } else {
-                delay.await;
+            tokio::select! {
+                changed = capture.display_changed() => changed?,
+                changed = banner.changed() => changed?,
+                _ = sleep(period.saturating_sub(start.elapsed())) => {}
             }
         }
     }
@@ -310,9 +324,12 @@ impl Session<'_> {
                             .context("Input queue full")?;
                     }
                 }
-                "clear_overlay" => commands
-                    .try_send(Command::LocalClearOverlay)
-                    .context("Input queue full")?,
+                "clear_overlay" => {
+                    self.freshness.capture.clear_banner();
+                    commands
+                        .try_send(Command::LocalClearOverlay)
+                        .context("Input queue full")?;
+                }
                 "dc_recv" => {
                     let raw = packet["raw"].as_str().context("Missing channel payload")?;
                     let event: Value = serde_json::from_str(raw)?;
@@ -461,6 +478,24 @@ impl Session<'_> {
                                 self.send(json!({"kind":"failed","message":message}))
                                     .await?;
                             }
+                        } else if let Some(action) = backend.action_request(cmd) {
+                            let has_output = backend.capture.has_banner();
+                            self.trace
+                                .record("action", &json!({"name":action,"has_output":has_output}));
+                            let summary = if has_output {
+                                format!("Ran @ff {action} (output in video)")
+                            } else {
+                                format!("Ran @ff {action}")
+                            };
+                            self.notify(SessionEvent::Log(summary.clone()));
+                            if self.opts.transport() == Transport::Chrome {
+                                self.send(
+                                    json!({"kind":"log","message":format!("[ACTION] {summary}")}),
+                                )
+                                .await?;
+                            } else {
+                                println!("[ACTION] {summary}");
+                            }
                         } else if kind == "computer.ink" && cmd["tool"] == "text1" {
                             let text = cmd["text"].as_str().unwrap_or_default();
                             if self.opts.transport() == Transport::Rust {
@@ -529,6 +564,7 @@ impl Session<'_> {
             match line?.trim() {
                 "/quit" => break,
                 "/clear" => {
+                    self.freshness.capture.clear_banner();
                     if let Some(renderer) = &renderer {
                         renderer.apply(&json!({"type":"annotations.clear"})).await?;
                     }
@@ -551,6 +587,7 @@ impl Session<'_> {
             match command {
                 ControlCommand::Disconnect => break,
                 ControlCommand::ClearOverlay => {
+                    self.freshness.capture.clear_banner();
                     if let Some(renderer) = &renderer {
                         let _ = renderer.apply(&json!({"type":"annotations.clear"})).await;
                         let _ = renderer.status("", Tone::Info).await;
@@ -629,6 +666,7 @@ impl Session<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::capture::Source;
     use clap::Parser;
     use std::sync::{
         Arc,
@@ -709,13 +747,14 @@ mod tests {
         let opts = Options::parse_from(["freefall"]);
         let trace = Trace::default();
         let (switch, target) = watch::channel(Some(display(1, "A")));
-        let mut capture = Capture::Linux(target);
+        let mut capture = Capture::new(Source::Linux(target));
         let (session, _, _) = pair(&opts, &trace, &capture);
         let frame = |epoch| {
             let (completed, wait) = oneshot::channel();
             (
                 Delivery {
                     epoch,
+                    revision: session.freshness.capture.banner_revision(),
                     completed,
                     freshness: session.freshness.clone(),
                 },
@@ -755,7 +794,7 @@ mod tests {
         let opts = Options::parse_from(["freefall"]);
         let trace = Trace::default();
         let (switch, target) = watch::channel(Some(display(1, "A")));
-        let (session, mut events, peer) = pair(&opts, &trace, &Capture::Linux(target));
+        let (session, mut events, peer) = pair(&opts, &trace, &Capture::new(Source::Linux(target)));
         session.freshness.record_delivery(1);
         while peer.incoming.send.capacity() > 0 {
             peer.incoming.send(Value::Null).await?;
@@ -787,7 +826,7 @@ mod tests {
         let mut backend = Backend::open(&opts).await?;
         let first = display(1, "A");
         let (switch, target) = watch::channel(Some(first.clone()));
-        backend.capture = Capture::Linux(target);
+        backend.capture = Capture::new(Source::Linux(target));
         let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
         let (observer, mut observed) = mpsc::unbounded_channel();
         let session = session.with_observer(observer);
@@ -892,7 +931,7 @@ mod tests {
         let (blank, ink) = seed_ink(&mut backend).await?;
         let sandbox = backend.capture.clone();
         let (switch, target) = watch::channel(Some(display(1, "A")));
-        backend.capture = Capture::Linux(target);
+        backend.capture = Capture::new(Source::Linux(target));
         for (epoch, expected) in [(1, ink), (2, blank)] {
             let (session, events, peer) = pair(&opts, &trace, &backend.capture);
             session.freshness.record_delivery(epoch);
@@ -922,7 +961,7 @@ mod tests {
         let (blank, _) = seed_ink(&mut backend).await?;
         let sandbox = backend.capture.clone();
         let attempts = Arc::new(AtomicUsize::new(0));
-        backend.capture = Capture::Unavailable(attempts.clone());
+        backend.capture = Capture::new(Source::Unavailable(attempts.clone()));
         let (session, events, peer) = pair(&opts, &trace, &backend.capture);
         let (observer, mut observed) = mpsc::unbounded_channel();
         let session = session.with_observer(observer);
@@ -949,12 +988,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn banner_changes_count_only_consecutive_capture_failures() -> Result<()> {
+        use crate::{actions::Actions, renderer::Request};
+        let opts = Options::parse_from(["freefall"]);
+        let trace = Trace::default();
+        let (renderer, mut requests) = Renderer::channel();
+        let capture = Capture::new(Source::Sandbox(renderer));
+        let (session, _, _peer) = pair(&opts, &trace, &capture);
+        session.freshness.record_delivery(0);
+        let mut frames = std::pin::pin!(session.frames());
+        let plain = Renderer::sandbox(false)?.frame().await?;
+        for attempt in 1..=5 {
+            let Some(Request::Frame(reply)) = (tokio::select! {
+                result = &mut frames => panic!("early exit: {result:?}"),
+                request = requests.recv() => request,
+            }) else {
+                panic!()
+            };
+            if attempt == 2 {
+                capture.clear_banner();
+                reply.send(Ok(plain.clone())).unwrap();
+                continue;
+            }
+            Actions::show_result(
+                "list",
+                Ok(attempt.to_string()),
+                &capture,
+                capture.banner_revision(),
+            )?;
+            reply
+                .send(Err(anyhow::anyhow!("capture {attempt}")))
+                .unwrap();
+            if attempt < 5 {
+                assert!(futures_util::poll!(&mut frames).is_pending());
+                assert!(session.freshness.fresh_epoch().is_none());
+            }
+        }
+        let error = timeout(Duration::from_secs(1), frames).await?.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Screen capture failed three times, disconnecting"
+        );
+        assert_eq!(error.root_cause().to_string(), "capture 5");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn banner_changes_discard_capturing_and_queued_frames() -> Result<()> {
+        use crate::{actions::Actions, renderer::Request};
+        let opts = Options::parse_from(["freefall", "--fps", "0.01"]);
+        let trace = Trace::default();
+        let (renderer, mut requests) = Renderer::channel();
+        let capture = Capture::new(Source::Sandbox(renderer));
+        let (session, _, mut peer) = pair(&opts, &trace, &capture);
+        let plain = Renderer::sandbox(false)?.frame().await?;
+        let show = |text: &str| {
+            Actions::show_result("list", Ok(text.into()), &capture, capture.banner_revision())
+        };
+        show("first")?;
+        let driver = async {
+            let Some(Request::Frame(reply)) = requests.recv().await else {
+                panic!()
+            };
+            capture.clear_banner();
+            reply.send(Ok(plain.clone())).unwrap();
+            for next in [Some("second"), Some("third"), None] {
+                let request = tokio::select! {
+                    request = requests.recv() => request,
+                    _ = peer.outgoing.recv() => bail!("obsolete capture queued"),
+                };
+                let Some(Request::Frame(reply)) = request else {
+                    panic!()
+                };
+                reply.send(Ok(plain.clone())).unwrap();
+                let Some(Packet::Frame(_, delivery)) = peer.outgoing.recv().await else {
+                    panic!()
+                };
+                match next {
+                    Some(text) => show(text)?,
+                    None => {
+                        capture.clear_banner();
+                    }
+                }
+                delivery
+                    .transmit(async { bail!("obsolete banner frame sent") })
+                    .await?;
+                assert!(session.freshness.fresh_epoch().is_none());
+            }
+            let Some(Request::Frame(reply)) = requests.recv().await else {
+                panic!()
+            };
+            reply.send(Ok(plain.clone())).unwrap();
+            let Some(Packet::Frame(bytes, delivery)) = peer.outgoing.recv().await else {
+                panic!()
+            };
+            assert!(bytes == plain);
+            delivery
+                .transmit(async { Ok::<_, anyhow::Error>(()) })
+                .await?;
+            assert!(session.freshness.fresh_epoch().is_some());
+            Ok(())
+        };
+        tokio::select! {
+            result = session.frames() => result,
+            result = timeout(Duration::from_secs(5), driver) => result?,
+        }
+    }
+
+    #[tokio::test]
     async fn three_failed_captures_end_the_session_without_a_placeholder() -> Result<()> {
         let opts = Options::parse_from(["freefall"]);
         let trace = Trace::default();
         let mut backend = Backend::open(&opts).await?;
         let attempts = Arc::new(AtomicUsize::new(0));
-        backend.capture = Capture::Unavailable(attempts.clone());
+        backend.capture = Capture::new(Source::Unavailable(attempts.clone()));
         let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
         let error = session.run(&mut backend, events).await.unwrap_err();
         assert!(error.to_string().contains("capture failed"));
@@ -1095,6 +1242,149 @@ mod tests {
         assert!(saw_connected);
         assert!(saw_reply);
         assert!(saw_cleared);
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn action_audit_logs_and_local_clears_work_on_native_and_chrome() -> Result<()> {
+        let make_desktop = async |args: &[&str]| -> Result<(Options, Backend)> {
+            let mut opts = Options::parse_from(args);
+            opts.actions = serde_json::from_value(json!({
+                "echo": {"description":"Echo", "argv":["sh","-c","echo hello"]}
+            }))?;
+            opts.actions.validate()?;
+            let mut backend = Backend::open(&opts).await?;
+            backend.use_desktop_input_for_tests();
+            Ok((opts, backend))
+        };
+
+        // Native transport with observer (--bar) + ControlCommand::ClearOverlay.
+        {
+            let (opts, mut backend) = make_desktop(&["freefall", "--bar"]).await?;
+            let trace = Trace::default();
+            let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+            let (ctrl_tx, ctrl_rx) = mpsc::channel(8);
+            let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
+            let session = session.with_observer(obs_tx);
+            let capture = backend.capture.clone();
+            let plain = capture.jpeg().await?;
+            let driver = async {
+                receive(&peer, json!({"type":"session.created"})).await?;
+                let Packet::Frame(_, sent) = peer.outgoing.recv().await.unwrap() else {
+                    panic!()
+                };
+                sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+                receive(
+                    &peer,
+                    json!({"type":"computer.commands","updates":[
+                        {"op":"ready","command_id":"a1","command":{"type":"computer.text","text":"@ff echo"}}
+                    ]}),
+                )
+                .await?;
+                loop {
+                    match peer.outgoing.recv().await.context("No ack")? {
+                        Packet::Frame(_, sent) => {
+                            sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+                        }
+                        Packet::Json(msg) if msg["event"]["type"] == "computer.command.results" => {
+                            break;
+                        }
+                        Packet::Json(_) => {}
+                    }
+                }
+                assert_eq!(capture.banner_text().as_deref(), Some("@ff echo • hello"));
+                assert!(capture.jpeg().await? != plain);
+                ctrl_tx.send(ControlCommand::ClearOverlay).await?;
+                timeout(Duration::from_secs(1), async {
+                    while capture.banner_text().is_some() {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await?;
+                assert!(capture.jpeg().await? == plain);
+                ctrl_tx.send(ControlCommand::Disconnect).await?;
+                Ok::<(), anyhow::Error>(())
+            };
+            timeout(Duration::from_secs(5), async {
+                tokio::try_join!(
+                    session.run_with_control(&mut backend, events, Some(ctrl_rx)),
+                    driver
+                )
+            })
+            .await??;
+            let mut saw_action_log = false;
+            let mut saw_cleared = false;
+            while let Ok(ev) = obs_rx.try_recv() {
+                match ev {
+                    SessionEvent::Log(msg) if msg == "Ran @ff echo (output in video)" => {
+                        saw_action_log = true;
+                    }
+                    SessionEvent::Cleared => saw_cleared = true,
+                    _ => {}
+                }
+            }
+            assert!(saw_action_log);
+            assert!(saw_cleared);
+        }
+
+        // Chrome transport emits local log packet and clears banner on clear_overlay.
+        {
+            let (opts, mut backend) =
+                make_desktop(&["freefall", "--ui", "--transport", "chrome"]).await?;
+            let trace = Trace::default();
+            let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
+            let capture = backend.capture.clone();
+            let plain = capture.jpeg().await?;
+            let driver = async {
+                receive(&peer, json!({"type":"session.created"})).await?;
+                let Packet::Frame(_, sent) = peer.outgoing.recv().await.unwrap() else {
+                    panic!()
+                };
+                sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+                receive(
+                    &peer,
+                    json!({"type":"computer.commands","updates":[
+                        {"op":"ready","command_id":"a1","command":{"type":"computer.text","text":"@ff echo"}}
+                    ]}),
+                )
+                .await?;
+                let mut saw_log = false;
+                loop {
+                    match peer.outgoing.recv().await.context("No ack")? {
+                        Packet::Frame(_, sent) => {
+                            sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+                        }
+                        Packet::Json(msg) if msg["kind"] == "log" => {
+                            assert_eq!(
+                                msg["message"].as_str(),
+                                Some("[ACTION] Ran @ff echo (output in video)")
+                            );
+                            saw_log = true;
+                        }
+                        Packet::Json(msg) if msg["event"]["type"] == "computer.command.results" => {
+                            break;
+                        }
+                        Packet::Json(_) => {}
+                    }
+                }
+                assert!(saw_log);
+                assert!(capture.jpeg().await? != plain);
+                peer.incoming.send(json!({"kind":"clear_overlay"})).await?;
+                timeout(Duration::from_secs(1), async {
+                    while capture.banner_text().is_some() {
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await?;
+                assert!(capture.jpeg().await? == plain);
+                peer.incoming.send(json!({"kind":"dc_closed"})).await?;
+                Ok::<(), anyhow::Error>(())
+            };
+            timeout(Duration::from_secs(5), async {
+                tokio::try_join!(session.run(&mut backend, events), driver)
+            })
+            .await??;
+        }
         Ok(())
     }
 }

@@ -215,10 +215,6 @@ async fn local_actions() -> Result<()> {
         tokio::try_join!(session.run(&mut desktop, events), driver)
     })
     .await??;
-    assert!(desktop.capture.jpeg().await? != clean);
-    desktop
-        .execute(&json!({"type":"annotations.clear"}))
-        .await?;
     assert!(desktop.capture.jpeg().await? == clean);
     let calls = fs::read_to_string("calls")?;
     let dispatched: Vec<_> = calls.lines().filter(|l| !l.contains("monitors")).collect();

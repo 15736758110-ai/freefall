@@ -213,6 +213,9 @@ async fn overlay(app: Shared, test: bool) -> Response {
 }
 
 async fn update_overlay(app: &App, test: bool) -> Result<Option<Vec<u8>>> {
+    if !test {
+        app.capture.clear_banner();
+    }
     let closed = app
         .renderer
         .lock()
@@ -645,5 +648,28 @@ mod tests {
         let opts = Options::parse_from(["freefall", "--transport", "chrome"]);
         let html = page(&opts, crate::sandbox::SCREEN);
         assert!(html.contains("AUTO_CONNECT = true") && html.contains("USE_MIC = false"));
+    }
+    #[tokio::test]
+    async fn browser_clear_overlay_clears_capture_banner() -> Result<()> {
+        use crate::backend::capture::ActionBanner;
+
+        let opts = Options::parse_from(["freefall", "--ui"]);
+        let backend = Backend::open(&opts).await?;
+        let capture = backend.capture.clone();
+        let plain = capture.jpeg().await?;
+        let rev = capture.clear_banner();
+        capture.set_banner_if_unchanged(
+            rev,
+            ActionBanner::new("@ff os • Linux", "cyan").context("banner")?,
+        );
+        assert!(capture.jpeg().await? != plain);
+
+        let (finished, _rx) = mpsc::channel(1);
+        let app = App::new(opts, backend, Trace::default(), 0, finished);
+        let frame = update_overlay(&app, false).await?;
+        assert!(frame.is_some());
+        assert!(capture.banner_text().is_none());
+        assert!(capture.jpeg().await? == plain);
+        Ok(())
     }
 }

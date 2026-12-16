@@ -28,7 +28,7 @@ use crate::{
 };
 use android::Android;
 pub use capture::{Capture, OutputTransform};
-use capture::{Compositor, Monitor, current_compositor};
+use capture::{Compositor, Monitor, Source, current_compositor};
 use linux::Linux;
 use windows::Windows;
 
@@ -120,7 +120,7 @@ impl Backend {
                 let renderer = Renderer::sandbox(opts.demo() || !opts.steer_on_step2.is_empty())?;
                 (
                     sandbox::SCREEN,
-                    Capture::Sandbox(renderer.clone()),
+                    Capture::new(Source::Sandbox(renderer.clone())),
                     Some(renderer),
                     Input::Sandbox,
                 )
@@ -165,7 +165,7 @@ impl Backend {
                 } else {
                     None
                 };
-                let capture = Capture::Windows(monitor.clone());
+                let capture = Capture::new(Source::Windows(monitor.clone()));
                 let screen = monitor.screen;
                 let input = Input::Windows(Box::new(Windows::new(monitor)));
                 (screen, capture, renderer, input)
@@ -173,7 +173,7 @@ impl Backend {
             Mode::Android => {
                 let dimensions = Arc::new(RwLock::new((0, 0)));
                 let screen = android::SCREEN;
-                let capture = Capture::Android(screen, dimensions.clone());
+                let capture = Capture::new(Source::Android(screen, dimensions.clone()));
                 let input = Input::Android(Android::new(dimensions));
                 (screen, capture, None, input)
             }
@@ -225,9 +225,46 @@ impl Backend {
         }
     }
 
+    pub(crate) fn action_request<'a>(&self, cmd: &'a Value) -> Option<&'a str> {
+        (matches!(self.input, Input::Linux(_) | Input::Windows(_))
+            && cmd["type"].as_str() == Some("computer.text"))
+        .then(|| cmd["text"].as_str().and_then(|t| self.actions.request(t)))
+        .flatten()
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn use_desktop_input_for_tests(&mut self) {
+        self.input = Input::Windows(Box::new(Windows::new(Monitor::default_for(
+            Compositor::Windows,
+        ))));
+    }
+
     pub async fn execute(&mut self, cmd: &Value) -> Result<()> {
         self.check_input()?;
         let kind = cmd["type"].as_str().context("Missing command type")?;
+        if let Some(name) = self.action_request(cmd) {
+            let renderer = self
+                .renderer
+                .as_ref()
+                .context("Local actions require an overlay")?;
+            let revision = self.capture.clear_banner();
+            let result = if let Some(action) = self.actions.run(name) {
+                if let Input::Linux(linux) = &mut self.input {
+                    linux.prepare_action().await?;
+                }
+                let result = action.await;
+                if let Input::Linux(linux) = &mut self.input {
+                    linux.sync_niri_monitor(renderer).await?;
+                }
+                result
+            } else {
+                Err(anyhow::anyhow!("Unknown Freefall action"))
+            };
+            return Actions::show_result(name, result, &self.capture, revision);
+        }
+        if !matches!(kind, "computer.wait" | "computer.sleep") && self.capture.has_banner() {
+            self.capture.clear_banner();
+        }
         if is_drawing(kind) {
             self.renderer
                 .as_ref()
@@ -267,29 +304,6 @@ impl Backend {
             }
             _ => {}
         }
-        if matches!(self.input, Input::Linux(_) | Input::Windows(_))
-            && kind == "computer.text"
-            && let Some(text) = cmd["text"].as_str()
-            && let Some(name) = self.actions.request(text)
-        {
-            let renderer = self
-                .renderer
-                .as_ref()
-                .context("Local actions require an overlay")?;
-            let result = if let Some(action) = self.actions.run(name) {
-                if let Input::Linux(linux) = &mut self.input {
-                    linux.prepare_action().await?;
-                }
-                let result = action.await;
-                if let Input::Linux(linux) = &mut self.input {
-                    linux.sync_niri_monitor(renderer).await?;
-                }
-                result
-            } else {
-                Err(anyhow::anyhow!("Unknown Freefall action"))
-            };
-            return Actions::show_result(name, result, renderer).await;
-        }
         match &mut self.input {
             Input::Sandbox => {
                 self.step = self
@@ -313,6 +327,7 @@ impl Backend {
     }
 
     pub async fn reset(&mut self) -> Result<()> {
+        self.capture.clear_banner();
         self.discard_pending_gesture();
         let input = match &mut self.input {
             Input::Linux(linux) => linux.reset().await,

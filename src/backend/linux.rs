@@ -17,7 +17,7 @@ use tokio::{
 #[cfg(target_os = "linux")]
 use super::portal::PortalInput;
 use super::{
-    capture::{Capture, Compositor, DisplayTarget, Monitor},
+    capture::{Capture, Compositor, DisplayTarget, Monitor, Source},
     keys,
 };
 
@@ -238,7 +238,7 @@ impl Linux {
             pending_keys: vec![],
             pending_enigo_keys: vec![],
         };
-        (linux, Capture::Linux(receive))
+        (linux, Capture::new(Source::Linux(receive)))
     }
 
     fn requires_virtual_input(&self) -> bool {
@@ -1471,12 +1471,6 @@ mod display_tests {
             };
             assert_eq!(output, "DP-3");
             reply.send(Ok(())).unwrap();
-            let Some(Request::Apply(cmd, reply)) = requests.recv().await else {
-                panic!()
-            };
-            assert_eq!(cmd["type"], "annotations.label");
-            assert_eq!(cmd["text"], "@ff next   •   Done");
-            reply.send(Ok(0)).unwrap();
             let Some(Request::Reset(reply)) = requests.recv().await else {
                 panic!()
             };
@@ -1505,6 +1499,7 @@ mod display_tests {
                 desktop
                     .execute(&json!({"type":"computer.text","text":"@ff next"}))
                     .await?;
+                assert!(!capture.has_banner());
                 assert!(desktop.modifiers().is_empty());
                 assert_eq!(fs::read_to_string("stopped")?, "eof\n");
                 assert_eq!(fs::read_to_string("output")?, "--output DP-2\n");

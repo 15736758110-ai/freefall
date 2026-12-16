@@ -312,7 +312,9 @@ async fn worker_exit_preserves_the_fatal_diagnostic() {
     use tokio::io::AsyncBufReadExt;
     let output = b"{\"kind\":\"fatal\",\"message\":\"Audio negotiation failed\"}\n";
     let opts = Options::parse_from(["freefall"]);
-    let capture = crate::backend::Capture::Unavailable(Default::default());
+    let capture = crate::backend::Capture::new(crate::backend::capture::Source::Unavailable(
+        Default::default(),
+    ));
     let (_, _rx, peer) = session::pair(&opts, &Trace::default(), &capture);
     let error = read(&mut output.as_slice().lines(), peer.incoming)
         .await

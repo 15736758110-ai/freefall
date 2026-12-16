@@ -62,7 +62,7 @@ use tokio::{
 use xkbcommon::xkb;
 
 use super::{
-    capture::{Dimensions, encode_rgba, scale_screen},
+    capture::{ActionBanner, Dimensions, encode_rgba, scale_screen},
     keys,
 };
 use crate::{cursor::Cursor, protocol::Screen};
@@ -352,7 +352,12 @@ impl PortalCapture {
         .await?
     }
 
-    pub async fn jpeg(&self, screen: Screen, dimensions: Dimensions) -> Result<Vec<u8>> {
+    pub async fn jpeg(
+        &self,
+        screen: Screen,
+        dimensions: Dimensions,
+        banner: Option<ActionBanner>,
+    ) -> Result<Vec<u8>> {
         let slot = self.inner.slot.clone();
         tokio::task::spawn_blocking(move || {
             let image = {
@@ -382,7 +387,7 @@ impl PortalCapture {
                     .as_ref()
                     .clone()
             };
-            encode_rgba(image, screen, Some(dimensions))
+            encode_rgba(image, screen, Some(dimensions), banner.as_ref())
         })
         .await?
     }
