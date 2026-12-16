@@ -2,6 +2,7 @@ package io.github.colonelpanic8.freefall.skydive
 
 import android.content.Context
 import android.media.AudioFormat
+import io.github.colonelpanic8.freefall.debug.DemoAudioHook
 import org.webrtc.PeerConnectionFactory
 import org.webrtc.ScreenEncoderFactory
 import org.webrtc.audio.JavaAudioDeviceModule
@@ -53,6 +54,45 @@ class ScreenWebRtcFactory(
         }
     }
 
+    internal fun peerConnectionFactory(listening: Boolean): PeerConnectionFactory =
+        when {
+            !listening -> screenFactory
+            DemoAudioHook.useVirtualMic -> injectedScreenFactory
+            else -> listeningScreenFactory
+        }
+
+    internal val injectedScreenFactory: PeerConnectionFactory by lazy {
+        initialized
+        var nextBuffer = 0L
+        val injected =
+            JavaAudioDeviceModule
+                .builder(appContext)
+                .setInputSampleRate(48_000)
+                .setSampleRate(48_000)
+                .setAudioBufferCallback { buffer, format, _, _, bytes, _ ->
+                    val now = System.nanoTime()
+                    nextBuffer = maxOf(now, nextBuffer + 10_000_000L)
+                    LockSupport.parkNanos(nextBuffer - now)
+                    if (format == AudioFormat.ENCODING_PCM_16BIT) {
+                        DemoAudioHook.fillPcm16(buffer, bytes, clearWhenEmpty = true)
+                        screenLevel.observePcm16(buffer, if (bytes > 0) bytes else buffer.capacity())
+                    }
+                    nextBuffer
+                }.createAudioDeviceModule()
+        injected.setAudioRecordEnabled(false)
+        injected.setMicrophoneMute(false)
+        injected.setSpeakerMute(true)
+        try {
+            PeerConnectionFactory
+                .builder()
+                .setAudioDeviceModule(injected)
+                .setVideoEncoderFactory(ScreenEncoderFactory())
+                .createPeerConnectionFactory()
+        } finally {
+            injected.release()
+        }
+    }
+
     internal val listeningScreenFactory: PeerConnectionFactory by lazy {
         initialized
         val microphone =
@@ -60,7 +100,10 @@ class ScreenWebRtcFactory(
                 .builder(appContext)
                 .setInputSampleRate(48_000)
                 .setAudioBufferCallback { buffer, format, _, _, bytes, timestamp ->
-                    if (format == AudioFormat.ENCODING_PCM_16BIT) screenLevel.observePcm16(buffer, bytes)
+                    if (format == AudioFormat.ENCODING_PCM_16BIT) {
+                        DemoAudioHook.fillPcm16(buffer, bytes, clearWhenEmpty = false)
+                        screenLevel.observePcm16(buffer, bytes)
+                    }
                     timestamp
                 }.setUseHardwareAcousticEchoCanceler(true)
                 .setUseHardwareNoiseSuppressor(true)

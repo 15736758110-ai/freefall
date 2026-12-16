@@ -5,6 +5,7 @@ import android.os.Build
 import io.github.colonelpanic8.freefall.auth.ChatGptAccountStore
 import io.github.colonelpanic8.freefall.control.ShizukuControlHost
 import io.github.colonelpanic8.freefall.data.FreefallSettings
+import io.github.colonelpanic8.freefall.debug.DemoAudioHook
 import io.github.colonelpanic8.freefall.service.FreefallService
 import io.github.colonelpanic8.freefall.service.FreefallServiceHost
 import io.github.colonelpanic8.freefall.service.NotificationSnapshot
@@ -43,6 +44,7 @@ class FreefallApplication :
     override fun onCreate() {
         super.onCreate()
         FreefallService.ensureChannel(this)
+        DemoAudioHook.register(this)
     }
 
     override fun isSessionActive(): Boolean = controller.isSessionActive()

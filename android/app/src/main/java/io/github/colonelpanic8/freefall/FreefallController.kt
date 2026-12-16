@@ -17,6 +17,7 @@ import io.github.colonelpanic8.freefall.control.ScreenControlStatus
 import io.github.colonelpanic8.freefall.control.ScreenRouteStatus
 import io.github.colonelpanic8.freefall.control.ShizukuControlHost
 import io.github.colonelpanic8.freefall.data.FreefallSettings
+import io.github.colonelpanic8.freefall.debug.DemoAudioHook
 import io.github.colonelpanic8.freefall.service.FreefallService
 import io.github.colonelpanic8.freefall.service.NotificationSnapshot
 import io.github.colonelpanic8.freefall.skydive.AndroidSkydiveSession
@@ -173,6 +174,21 @@ class FreefallController(
                 try {
                     val result =
                         agent.run(clean) { progress ->
+                            val lastStep =
+                                progress.steps
+                                    .lastOrNull()
+                                    ?.let { "${it.kind}:${it.detail}:${it.status}" }
+                                    .orEmpty()
+                            DemoAudioHook.log(
+                                "PHASE",
+                                "${progress.phase} effects=${progress.effects} status=${progress.statusLine.replace(
+                                    '\n',
+                                    ' ',
+                                ).take(100)} step=$lastStep reply=${progress.latestReply.orEmpty().replace(
+                                    '\n',
+                                    ' ',
+                                ).take(160)}",
+                            )
                             mutableSession.value =
                                 mutableSession.value.copy(
                                     active = true,
@@ -183,6 +199,7 @@ class FreefallController(
                                     effects = progress.effects,
                                 )
                         }
+                    DemoAudioHook.log("ENDED", "${result.outcome} ${result.summary}")
                     mutableSession.value =
                         SessionUiState(
                             active = false,
@@ -262,6 +279,7 @@ class FreefallController(
 
     private fun microphoneProblem(): String? =
         when {
+            DemoAudioHook.useVirtualMic -> null
             !settings.current.liveMic -> "The microphone is off in Freefall."
             !hasMicPermission() -> "Allow Freefall to use the microphone."
             FreefallService.microphoneRefused -> "Android did not allow background microphone access."

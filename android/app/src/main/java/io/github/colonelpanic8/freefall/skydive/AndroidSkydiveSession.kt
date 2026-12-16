@@ -18,6 +18,7 @@ import io.github.colonelpanic8.freefall.control.ScreenPoint
 import io.github.colonelpanic8.freefall.control.ScreenTransport
 import io.github.colonelpanic8.freefall.data.FreefallSettings
 import io.github.colonelpanic8.freefall.data.OverlayRestMode
+import io.github.colonelpanic8.freefall.debug.DemoAudioHook
 import io.github.colonelpanic8.freefall.skydive.overlay.FreefallHudOverlay
 import io.github.colonelpanic8.freefall.skydive.overlay.HudActions
 import io.github.colonelpanic8.freefall.skydive.overlay.HudTone
@@ -146,7 +147,12 @@ internal class AndroidSkydiveSession(
             override fun onSetRestMode(mode: OverlayRestMode) = settings.setRestMode(mode)
 
             override fun onBoundsChanged() {
-                if (Build.VERSION.SDK_INT >= 26) inkOverlay?.refreshLayout()
+                if (Build.VERSION.SDK_INT >= 26) {
+                    inkOverlay?.refreshLayout()
+                    hudOverlay?.currentBounds()?.let { r ->
+                        DemoAudioHook.log("HUD_BOUNDS", "${r.left} ${r.top} ${r.right} ${r.bottom}")
+                    }
+                }
             }
         }
 
@@ -206,7 +212,7 @@ internal class AndroidSkydiveSession(
             if (!::route.isInitialized) throw SkydiveFailure("Freefall could not read the screen. ${problems.joinToString(" ")}")
             silent = microphone()
             if (goal.isBlank()) silent?.let { throw SkydiveFailure("$it Type a request to start Freefall.") }
-            peer = SkydivePeer(if (silent == null) factory.listeningScreenFactory else factory.screenFactory)
+            peer = SkydivePeer(factory.peerConnectionFactory(silent == null))
             peer.connect(signaler, goal, display, route.supportsPinch)
             announceListening = goal.isBlank()
             display
@@ -451,7 +457,12 @@ internal class AndroidSkydiveSession(
             if (Build.VERSION.SDK_INT < 26) return@withContext "Freefall drawings require Android 8 or later"
             checkScreen()
             val layer = ensureInkOverlay() ?: return@withContext "Android refused the drawing overlay"
-            if (layer.apply(ink)) null else "Android refused the drawing overlay"
+            if (layer.apply(ink)) {
+                DemoAudioHook.log("INK", ink.javaClass.simpleName)
+                null
+            } else {
+                "Android refused the drawing overlay"
+            }
         }
 
     override fun moveCursor(
