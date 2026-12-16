@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, env, process::Stdio, time::Duration};
 use anyhow::{Context, Result, ensure};
 #[cfg(unix)]
 use rustix::process::{Pid, Signal, kill_process_group};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     process::Child,
@@ -16,14 +16,14 @@ use crate::{
     process::{command, isolate_process_group},
 };
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Actions(BTreeMap<String, Action>);
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Action {
-    description: String,
-    argv: Vec<String>,
+pub(crate) struct Action {
+    pub(crate) description: String,
+    pub(crate) argv: Vec<String>,
 }
 
 impl Actions {
@@ -55,6 +55,22 @@ impl Actions {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn entries(&self) -> &BTreeMap<String, Action> {
+        &self.0
+    }
+
+    pub fn insert(&mut self, name: String, action: Action) {
+        self.0.insert(name, action);
+    }
+
+    pub fn remove(&mut self, name: &str) -> Option<Action> {
+        self.0.remove(name)
     }
 
     pub fn describe(&self, context: &mut String) {

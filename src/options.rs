@@ -4,11 +4,16 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
 
-use crate::actions::Actions;
+use crate::{
+    actions::Actions,
+    config::{
+        ConfigFile, DEFAULT_FPS, DEFAULT_REASONING_EFFORT, resolve_load_path_in, resolve_save_path,
+    },
+};
 
 pub const DEFAULT_WAKE_PHRASE: &str = "hey freefall";
 pub const DEFAULT_STOP_PHRASE: &str = "stop freefall";
@@ -78,34 +83,6 @@ impl WakeConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct WakeWordTable {
-    enabled: Option<bool>,
-    start_phrases: Option<Vec<String>>,
-    stop_phrases: Option<Vec<String>>,
-    threshold: Option<f32>,
-    chimes: Option<bool>,
-    model_dir: Option<PathBuf>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(untagged)]
-enum WakeWordSetting {
-    Flag(bool),
-    Table(WakeWordTable),
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-struct SessionConfig {
-    context: Option<String>,
-    hyprland_bindings: Option<bool>,
-    portal_input: Option<PortalInputMode>,
-    wake_word: Option<WakeWordSetting>,
-    actions: Actions,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
@@ -129,7 +106,7 @@ pub enum Transport {
 }
 
 /// Input transport for GNOME and KDE XDG Desktop Portal sessions.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum PortalInputMode {
     /// Prefer EIS (libei) and reopen the portal session for D-Bus if EIS is unusable.
@@ -141,7 +118,8 @@ pub enum PortalInputMode {
     Dbus,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
 pub enum BarTheme {
     #[default]
     Light,
@@ -170,9 +148,11 @@ pub struct Options {
     /// Launch the native floating desktop control bar (Rust).
     #[arg(long)]
     pub bar: bool,
-    /// Color scheme for --bar.
-    #[arg(long, value_enum, default_value = "light", requires = "bar")]
-    pub bar_theme: BarTheme,
+    /// Color scheme for --bar (defaults to config.toml or light).
+    #[arg(long, value_enum, requires = "bar")]
+    bar_theme: Option<BarTheme>,
+    #[arg(skip)]
+    config_bar_theme: Option<BarTheme>,
     /// WebRTC peer. Defaults to Rust or Chrome with --ui.
     #[arg(long, value_enum)]
     transport: Option<Transport>,
@@ -202,7 +182,7 @@ pub struct Options {
     /// sessions and a stop phrase (default: "stop freefall") to end them hands-free.
     #[arg(long, conflicts_with_all = ["no_wake_word", "audio_input"])]
     pub wake_word: bool,
-    /// Disable always-listening wake-word mode (overrides session.json).
+    /// Disable always-listening wake-word mode (overrides config.toml / session.json).
     #[arg(long, conflicts_with = "wake_word")]
     pub no_wake_word: bool,
     /// Spoken phrase(s) that start a session when wake-word mode is active (repeatable).
@@ -247,19 +227,28 @@ pub struct Options {
     portal_input: Option<PortalInputMode>,
     #[arg(skip)]
     config_portal_input: Option<PortalInputMode>,
-    /// Read session settings from JSON instead of $XDG_CONFIG_HOME/freefall/session.json.
-    #[arg(long, value_name = "FILE")]
+    /// Read settings from TOML or JSON instead of $XDG_CONFIG_HOME/freefall/config.toml (fallback: session.json).
+    #[arg(long, visible_alias = "config", value_name = "FILE")]
     pub session_config: Option<PathBuf>,
     #[arg(skip)]
     pub(crate) actions: Actions,
+    #[arg(skip)]
+    pub loaded_config: ConfigFile,
+    #[arg(skip)]
+    pub loaded_config_path: Option<PathBuf>,
     /// Send an additional instruction on reaching the second sandbox button.
     #[arg(long, default_value = "")]
     pub steer_on_step2: String,
-    #[arg(long, default_value = "low", value_parser = ["none", "xlow", "low", "medium", "high"])]
-    pub reasoning_effort: String,
-    /// Screen captures per second, up to 30.
-    #[arg(long, default_value_t = 10.0)]
-    pub fps: f64,
+    /// Model reasoning effort (defaults to config.toml or low).
+    #[arg(long, value_parser = ["none", "xlow", "low", "medium", "high"])]
+    reasoning_effort: Option<String>,
+    #[arg(skip)]
+    config_reasoning_effort: Option<String>,
+    /// Screen captures per second, up to 30 (defaults to config.toml or 10).
+    #[arg(long)]
+    fps: Option<f64>,
+    #[arg(skip)]
+    config_fps: Option<f64>,
     /// Session limit in seconds. Defaults to 35, unlimited with --ui.
     #[arg(long, value_name = "SECONDS")]
     timeout: Option<f64>,
@@ -355,65 +344,132 @@ impl Options {
         cfg
     }
 
+    pub fn bar_theme(&self) -> BarTheme {
+        self.bar_theme.or(self.config_bar_theme).unwrap_or_default()
+    }
+
+    pub fn set_bar_theme(&mut self, theme: BarTheme) {
+        self.bar_theme = Some(theme);
+        self.config_bar_theme = Some(theme);
+    }
+
+    pub fn reasoning_effort(&self) -> &str {
+        self.reasoning_effort
+            .as_deref()
+            .or(self.config_reasoning_effort.as_deref())
+            .unwrap_or(DEFAULT_REASONING_EFFORT)
+    }
+
+    pub fn fps(&self) -> f64 {
+        self.fps.or(self.config_fps).unwrap_or(DEFAULT_FPS)
+    }
+
+    pub fn timeout_secs(&self) -> Option<f64> {
+        self.timeout
+    }
+
+    pub fn save_config_path(&self) -> Result<PathBuf> {
+        resolve_save_path(self.session_config.as_deref())
+    }
+
     pub fn load_session_config(&mut self) -> Result<()> {
+        self.load_session_config_in(crate::config::default_config_dir().as_deref())
+    }
+
+    pub fn load_session_config_in(&mut self, config_dir: Option<&Path>) -> Result<()> {
         if self.login || self.probe || self.demo || self.install_gnome_extension {
             return Ok(());
         }
-        let default = default_config_dir().map(|dir| dir.join("freefall").join("session.json"));
-        let Some(path) = self.session_config.as_ref().or(default.as_ref()) else {
+        let Some(path) = resolve_load_path_in(config_dir, self.session_config.as_deref()) else {
             return Ok(());
         };
-        let data = match std::fs::read(path) {
-            Err(e) if self.session_config.is_none() && e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(());
-            }
-            result => result.with_context(|| format!("Reading {}", path.display()))?,
-        };
-        let config: SessionConfig =
-            serde_json::from_slice(&data).with_context(|| format!("Parsing {}", path.display()))?;
-        config.actions.validate()?;
+        let config = ConfigFile::load_from_path(&path)?;
+        self.loaded_config = config.clone();
+        self.loaded_config_path = Some(path);
         self.actions = config.actions;
         self.context = self.context.take().or(config.context);
         self.config_hyprland_bindings = config.hyprland_bindings;
         self.config_portal_input = config.portal_input;
+        self.config_bar_theme = config.bar_theme;
+        self.config_reasoning_effort = config.reasoning_effort;
+        self.config_fps = config.fps;
+        if self.timeout.is_none() {
+            self.timeout = config.timeout;
+        }
+        if !self.no_overlay && config.overlay == Some(false) {
+            self.no_overlay = true;
+        }
+        if !self.auto_connect && config.auto_connect == Some(true) {
+            self.auto_connect = true;
+        }
+        if !self.speak_labels && config.speak_labels == Some(true) {
+            self.speak_labels = true;
+        }
+        let native_audio_ok = self.transport() == Transport::Rust && self.audio_input.is_none();
+        if !self.mic && config.mic == Some(true) && native_audio_ok {
+            self.mic = true;
+        }
+        if !self.play_audio && config.play_audio == Some(true) && native_audio_ok {
+            self.play_audio = true;
+        }
+        #[cfg(target_os = "linux")]
+        if !self.system_audio
+            && config.system_audio == Some(true)
+            && native_audio_ok
+            && self.mode == Mode::Linux
+        {
+            self.system_audio = true;
+        }
         if let Some(setting) = config.wake_word {
-            let mut wake = WakeConfig::default();
-            match setting {
-                WakeWordSetting::Flag(enabled) => wake.enabled = enabled,
-                WakeWordSetting::Table(table) => {
-                    if let Some(enabled) = table.enabled {
-                        wake.enabled = enabled;
-                    }
-                    if let Some(phrases) = table.start_phrases {
-                        wake.start_phrases =
-                            phrases.into_iter().map(|p| p.trim().to_owned()).collect();
-                    }
-                    if let Some(phrases) = table.stop_phrases {
-                        wake.stop_phrases =
-                            phrases.into_iter().map(|p| p.trim().to_owned()).collect();
-                    }
-                    if let Some(threshold) = table.threshold {
-                        wake.threshold = threshold;
-                    }
-                    if let Some(chimes) = table.chimes {
-                        wake.chimes = chimes;
-                    }
-                    if let Some(model_dir) = table.model_dir {
-                        wake.model_dir = Some(model_dir);
-                    }
-                }
-            }
+            let wake = setting.into_wake_config();
             wake.validate()?;
             self.config_wake_word = wake;
         }
         Ok(())
     }
 
+    /// Apply a freshly edited `ConfigFile` onto live options (e.g. from `--bar` Settings).
+    pub fn apply_config(&mut self, cfg: &ConfigFile) {
+        self.loaded_config = cfg.clone();
+        self.actions = cfg.actions.clone();
+        self.context = cfg.context.clone();
+        self.config_hyprland_bindings = cfg.hyprland_bindings;
+        self.set_share_hyprland_bindings(cfg.hyprland_bindings.unwrap_or(true));
+        self.portal_input = None;
+        self.config_portal_input = cfg.portal_input;
+        self.bar_theme = None;
+        self.config_bar_theme = cfg.bar_theme;
+        self.reasoning_effort = None;
+        self.config_reasoning_effort = cfg.reasoning_effort.clone();
+        self.fps = None;
+        self.config_fps = cfg.fps;
+        self.timeout = cfg.timeout;
+        self.no_overlay = !cfg.overlay.unwrap_or(true);
+        self.auto_connect = cfg.auto_connect.unwrap_or(false);
+        self.speak_labels = cfg.speak_labels.unwrap_or(false);
+        let native_audio_ok = self.transport() == Transport::Rust && self.audio_input.is_none();
+        if native_audio_ok {
+            self.mic = cfg.mic.unwrap_or(false);
+            self.play_audio = cfg.play_audio.unwrap_or(false);
+            #[cfg(target_os = "linux")]
+            {
+                self.system_audio = self.mode == Mode::Linux && cfg.system_audio.unwrap_or(false);
+            }
+        }
+        self.wake_word = false;
+        self.no_wake_word = false;
+        self.wake_phrase.clear();
+        self.stop_phrase.clear();
+        self.wake_threshold = None;
+        self.wake_model_dir = None;
+        self.no_wake_chimes = false;
+        self.config_wake_word = cfg.resolved_wake_config();
+    }
+
     pub fn validate(&self) -> Result<()> {
+        let fps = self.fps();
         ensure!(
-            self.fps > 0.0
-                && self.fps <= 30.0
-                && Duration::try_from_secs_f64(1.0 / self.fps).is_ok(),
+            fps > 0.0 && fps <= 30.0 && Duration::try_from_secs_f64(1.0 / fps).is_ok(),
             "Use a positive frame rate up to 30"
         );
         if let Some(seconds) = self.timeout {
@@ -551,27 +607,6 @@ impl Options {
         } else {
             self.prompt.as_deref().unwrap_or_default()
         }
-    }
-}
-
-fn default_config_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        env::var_os("APPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                env::var_os("USERPROFILE")
-                    .filter(|v| !v.is_empty())
-                    .map(|h| PathBuf::from(h).join(".config"))
-            })
-    }
-    #[cfg(not(windows))]
-    {
-        env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
     }
 }
 
@@ -990,6 +1025,120 @@ mod tests {
         assert_eq!(overridden.start_phrases, vec!["hey freefall"]);
         assert_eq!(overridden.stop_phrases, vec!["stop freefall"]);
         assert!((overridden.threshold - 0.4).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn toml_config_supplies_all_defaults_and_cli_overrides_them() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let freefall_dir = dir.path().join("freefall");
+        std::fs::create_dir_all(&freefall_dir)?;
+        let json_path = freefall_dir.join("session.json");
+        let toml_path = freefall_dir.join("config.toml");
+
+        // Fallback to session.json when config.toml is absent.
+        std::fs::write(&json_path, r#"{"context":"from json","bar_theme":"dark"}"#)?;
+        let mut from_json = Options::parse_from(["freefall", "--bar"]);
+        from_json.load_session_config_in(Some(dir.path()))?;
+        assert_eq!(from_json.context.as_deref(), Some("from json"));
+        assert_eq!(from_json.bar_theme(), BarTheme::Dark);
+        assert_eq!(
+            from_json.loaded_config_path.as_deref(),
+            Some(json_path.as_path())
+        );
+
+        // config.toml takes precedence over session.json and populates all configurable fields.
+        std::fs::write(
+            &toml_path,
+            r#"
+bar_theme = "dark"
+mic = true
+system_audio = true
+overlay = false
+hyprland_bindings = false
+portal_input = "dbus"
+auto_connect = true
+play_audio = true
+speak_labels = true
+reasoning_effort = "high"
+fps = 18.0
+timeout = 90.0
+context = "from toml"
+
+[wake_word]
+enabled = true
+start_phrases = ["wake up"]
+stop_phrases = ["shut down"]
+threshold = 0.35
+chimes = false
+
+[actions.os]
+description = "Show OS"
+argv = ["uname", "-sm"]
+"#,
+        )?;
+        let mut from_toml = Options::parse_from(["freefall", "--bar", "--mode", "linux"]);
+        from_toml.load_session_config_in(Some(dir.path()))?;
+        assert_eq!(
+            from_toml.loaded_config_path.as_deref(),
+            Some(toml_path.as_path())
+        );
+        assert_eq!(from_toml.bar_theme(), BarTheme::Dark);
+        assert!(from_toml.mic);
+        #[cfg(target_os = "linux")]
+        assert!(from_toml.system_audio);
+        assert!(from_toml.no_overlay);
+        assert!(!from_toml.share_hyprland_bindings());
+        assert_eq!(from_toml.portal_input(), PortalInputMode::Dbus);
+        assert!(from_toml.auto_connect);
+        assert!(from_toml.play_audio);
+        assert!(from_toml.speak_labels);
+        assert_eq!(from_toml.reasoning_effort(), "high");
+        assert!((from_toml.fps() - 18.0).abs() < 1e-6);
+        assert_eq!(from_toml.timeout_secs(), Some(90.0));
+        assert_eq!(from_toml.context.as_deref(), Some("from toml"));
+        assert!(from_toml.wake_word_enabled());
+        assert_eq!(from_toml.actions.len(), 1);
+
+        // CLI flags override config.toml (and --config works as an alias for --session-config).
+        let mut overridden = Options::parse_from([
+            "freefall",
+            "--bar",
+            "--config",
+            toml_path.to_str().unwrap(),
+            "--bar-theme",
+            "light",
+            "--reasoning-effort",
+            "xlow",
+            "--fps",
+            "5",
+            "--timeout",
+            "20",
+            "--context",
+            "cli context",
+            "--hyprland-bindings",
+            "--portal-input",
+            "eis",
+            "--no-wake-word",
+        ]);
+        overridden.load_session_config()?;
+        assert_eq!(overridden.bar_theme(), BarTheme::Light);
+        assert_eq!(overridden.reasoning_effort(), "xlow");
+        assert!((overridden.fps() - 5.0).abs() < 1e-6);
+        assert_eq!(overridden.timeout_secs(), Some(20.0));
+        assert_eq!(overridden.context.as_deref(), Some("cli context"));
+        assert!(overridden.share_hyprland_bindings());
+        assert_eq!(overridden.portal_input(), PortalInputMode::Eis);
+        assert!(!overridden.wake_word_enabled());
+
+        // Config audio flags do not break Chrome --ui transport.
+        let mut ui_opts =
+            Options::parse_from(["freefall", "--ui", "--config", toml_path.to_str().unwrap()]);
+        ui_opts.load_session_config()?;
+        assert!(!ui_opts.mic);
+        assert!(!ui_opts.play_audio);
+        assert!(!ui_opts.system_audio);
+        assert!(!ui_opts.wake_word_enabled());
         Ok(())
     }
 }

@@ -35,7 +35,7 @@
 - On **Niri**, the virtual keyboard sends keys to the focused app. Use `Ctrl` for app shortcuts, `hotkey spotlight` for the launcher and configured local actions for workspace changes. Virtual Super chords do not trigger Niri bindings.
 - **GNOME Wayland overlay:** GNOME Mutter does not implement `wlr-layer-shell`. Run `freefall --install-gnome-extension` to install or update the click-through ink overlay. The installer reports whether GNOME Shell activated it. If Shell has not discovered it yet, log out and back in, then run `gnome-extensions enable freefall-overlay@freefall.local`. An active extension keeps its old code until the next login. Without the extension, freefall runs cleanly with capture, voice, and input.
 - **KDE Plasma & GNOME permissions:** Portal sessions save a single-use `restore_token` under `$XDG_STATE_HOME/freefall/` (mode `0600`) so subsequent connections skip repeating the share dialog.
-- **KDE Plasma & GNOME input transport:** Input prefers `libei` (EIS). Because `ConnectToEIS` makes a portal session EIS-only, freefall reopens the session for RemoteDesktop D-Bus input when EIS connects but offers no usable devices. Pass `--portal-input dbus` (or `"portal_input": "dbus"` in `session.json`) to skip EIS, or `--portal-input eis` to fail instead of falling back.
+- **KDE Plasma & GNOME input transport:** Input prefers `libei` (EIS). Because `ConnectToEIS` makes a portal session EIS-only, freefall reopens the session for RemoteDesktop D-Bus input when EIS connects but offers no usable devices. Pass `--portal-input dbus`, set `portal_input = "dbus"` in `config.toml` (or **Settings → General → Portal input** in `--bar`; legacy `session.json` also works) to skip EIS, or `--portal-input eis` to fail instead of falling back.
 - **Linux modifiers:** Skydive's `cmd` maps to `Super` on Linux, while `Ctrl` remains the application shortcut modifier.
 - **Android:** Verified on a fresh Android 16 emulator (Settings search, scrolling, drag gestures); physical devices remain untested. Set `ANDROID_SERIAL` to the intended device from `adb devices` before running:
   ```sh
@@ -67,7 +67,8 @@ nix run . -- --mode linux --bar
 freefall.exe --mode windows --bar
 ```
 
-- Opens as a compact prompt with **Connect**; the prompt widens while focused or holding text, and the chevron expands the toggles, overlay tests, status and log.
+- Opens as a compact prompt with **Connect**; the prompt widens while focused or holding text, and the chevron expands the toggles, overlay tests, status, **Log**, and **Settings**.
+- **Settings** lets you configure theme, reasoning effort, FPS, timeout, session defaults, context, audio defaults, wake-word options, and `@ff` local actions — changes apply live and save automatically to `$XDG_CONFIG_HOME/freefall/config.toml` (`%APPDATA%\freefall\config.toml` on Windows).
 - The window is transparent around a rounded panel. On Hyprland, add a rule such as `float`, `decorate = false`, `no_shadow`, `no_blur` for class `freefall-bar` so the compositor does not frame it.
 - **Test overlay** works offline before connecting.
 - **Connect** starts a live session; the button turns into **Cancel** while connecting and **Stop** once connected.
@@ -200,46 +201,55 @@ Keep `freefall-rtc.exe` next to `freefall.exe`.
 
 ## Configuration: shortcuts, custom context, and `@ff` actions
 
-### Session config & Hyprland shortcuts
+### Config file (`config.toml` with `session.json` fallback) & Hyprland shortcuts
+
+Freefall reads persistent defaults from `$XDG_CONFIG_HOME/freefall/config.toml` (default `~/.config/freefall/config.toml`, or `%APPDATA%\freefall\config.toml` on Windows), falling back to `session.json` in the same directory if `config.toml` does not exist. You can pass `--config FILE` (or `--session-config FILE`) to load and save a specific `.toml` or `.json` file.
+
+You can edit `config.toml` directly or use the **Settings** panel in `--bar`, which validates changes, applies them live, and writes `config.toml` automatically.
 
 On Hyprland, freefall reads `hyprctl -j binds` automatically on each connection and shares up to 16 KiB of described `Super` shortcuts with Skydive, preferring simpler chords. It omits command arguments, Lua callbacks, submaps, mouse bindings, and shortcuts without descriptions.
 
-Disable shortcut discovery with `--no-hyprland-bindings`, the **Shortcuts** toggle in `--bar`, or `"hyprland_bindings": false` in `$XDG_CONFIG_HOME/freefall/session.json` (pass `--hyprland-bindings` to override a config file).
+Disable shortcut discovery with `--no-hyprland-bindings`, the **Shortcuts** toggle in `--bar`, or `hyprland_bindings = false` in `config.toml` (CLI flags always override config file defaults).
 
-Pass `--context 'Keep answers brief.'` for extra instructions, `--prompt '...'` for the initial request, or save defaults in `$XDG_CONFIG_HOME/freefall/session.json` (default `~/.config/freefall/session.json`, or `--session-config FILE`):
+Pass `--context 'Keep answers brief.'` for extra instructions, `--prompt '...'` for the initial request, or save defaults in `$XDG_CONFIG_HOME/freefall/config.toml`:
 
-```json
-{
-  "hyprland_bindings": true,
-  "wake_word": false,
-  "context": "Use my terminal binding for a new terminal. Ask before closing windows."
-}
+```toml
+bar_theme = "dark"
+reasoning_effort = "low"
+fps = 10.0
+mic = false
+overlay = true
+hyprland_bindings = true
+auto_connect = false
+context = "Use my terminal binding for a new terminal. Ask before closing windows."
+
+[wake_word]
+enabled = false
+start_phrases = ["hey freefall"]
+stop_phrases = ["stop freefall"]
+threshold = 0.25
+chimes = true
 ```
 
 ### Hands-free wake word (`--wake-word` and **Wake** toggle)
 
 Freefall includes an optional pure-Rust offline keyword spotter (streaming Zipformer KWS via `tract-onnx`, no external C++ runtime) so you can start and stop live voice sessions completely hands-free:
 
-- **Default state:** Off by default. Enable live from the **Wake** toggle on `--bar`, from the CLI with `--wake-word`, or make it the default in `$XDG_CONFIG_HOME/freefall/session.json` (or `%APPDATA%\freefall\session.json` on Windows):
-  ```json
-  {
-    "wake_word": true
-  }
+- **Default state:** Off by default. Enable live from the **Wake** toggle on `--bar`, configure it permanently in **Settings**, pass `--wake-word` on the CLI, or enable it in `$XDG_CONFIG_HOME/freefall/config.toml` (`%APPDATA%\freefall\config.toml` on Windows; legacy `session.json` is also supported):
+  ```toml
+  wake_word = true
   ```
   Or customize the phrases, threshold, chimes, or offline model path:
-  ```json
-  {
-    "wake_word": {
-      "enabled": true,
-      "start_phrases": ["hey freefall"],
-      "stop_phrases": ["stop freefall"],
-      "threshold": 0.25,
-      "chimes": true
-    }
-  }
+  ```toml
+  [wake_word]
+  enabled = true
+  start_phrases = ["hey freefall"]
+  stop_phrases = ["stop freefall"]
+  threshold = 0.25
+  chimes = true
   ```
 - **Standby vs. live:** In standby, microphone audio is processed strictly locally (no video capture or network session). Saying **“hey freefall”** plays a wake chime and connects a live `--mic` session (followed by a ready chime on `session.created`). Saying **“stop freefall”** at any time immediately stops the session locally (same emergency teardown as `Esc Esc`), plays a stop chime, and returns to standby. You can also ask Skydive to hang up (`computer.hangup`).
-- **Headless standby mode:** Run `freefall --mode linux --wake-word` (or `--no-wake-word` to override `session.json`). Override phrases on the CLI with `--wake-phrase`, `--stop-phrase`, `--wake-threshold`, `--no-wake-chimes`, or `--wake-model-dir`.
+- **Headless standby mode:** Run `freefall --mode linux --wake-word` (or `--no-wake-word` to override `config.toml` / `session.json`). Override phrases on the CLI with `--wake-phrase`, `--stop-phrase`, `--wake-threshold`, `--no-wake-chimes`, or `--wake-model-dir`.
 - **Offline model cache:** The first time wake-word mode is enabled, freefall downloads and SHA-256 verifies the ~17 MB `sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01` model into `$XDG_DATA_HOME/freefall/models/` (`%LOCALAPPDATA%\freefall\models\` on Windows). Pass `--wake-model-dir` or `FREEFALL_WAKE_MODEL_DIR` for pre-staged offline installs.
 
 Inspect the exact generated instructions locally without authenticating or streaming:
@@ -250,11 +260,11 @@ freefall --mode linux --print-context
 
 ### Named local actions (`@ff`)
 
-On Linux or Windows with an active overlay, you can expose a fixed allowlist of local commands in `session.json` (see [examples/hyprland.json](examples/hyprland.json)):
+On Linux or Windows with an active overlay, you can expose a fixed allowlist of local commands in `config.toml` (under `[actions.<name>]`, manageable from **Settings → Actions** in `--bar`) or legacy `session.json` (see [examples/hyprland.json](examples/hyprland.json)):
 
 ```sh
-freefall --mode linux --session-config examples/hyprland.json --print-context
-freefall --mode linux --bar --session-config examples/hyprland.json
+freefall --mode linux --config examples/hyprland.json --print-context
+freefall --mode linux --bar --config examples/hyprland.json
 ```
 
 Each action maps an exact name and short description to a fixed `argv` array. When Skydive sends `@ff os` as a single typing command, freefall runs that exact command (never accepting extra arguments), logs the action name locally, and composites up to 512 bytes of stdout or an error only into the video sent to Skydive. The desktop overlay stays unchanged. Commands time out after 3 seconds, and `@ff` actions stay disabled under `--no-overlay`.
