@@ -1098,6 +1098,68 @@ mod linux {
             sleep(Duration::from_millis(150)).await;
             replay.close().await?;
         }
+        // Verify opt-in Wayland typewriter reveal, partial erasure during reveal, and hidden stability.
+        {
+            let before = desktop.capture()?;
+            let mut replay = ReplayClient::spawn(desktop, &["--typewriter"])?;
+            // Visible typewriter reply settles cleanly via the overlay frame timer.
+            replay.perform(label_cmd.clone()).await?;
+            sleep(Duration::from_millis(350)).await;
+            check_label(&cyan(&desktop.capture()?), &label_cmd, "Hello World")?;
+            replay.perform(json!({"type": "annotations.clear"})).await?;
+            sleep(Duration::from_millis(150)).await;
+
+            let long_label = json!({
+                "type": "computer.ink",
+                "tool": "text1",
+                "color": "cyan",
+                "size": 36,
+                "points": ["160,210"],
+                "text": "Typewriter reveal test message on Wayland",
+            });
+            replay.perform(long_label.clone()).await?;
+            // Partially erase the left side of the card while the reveal is still running.
+            replay
+                .perform(json!({
+                    "type": "computer.ink",
+                    "tool": "eraser",
+                    "size": 36,
+                    "points": ["180,225"],
+                }))
+                .await?;
+            // Hide while animating and wait past the reveal window; overlay must never reappear.
+            replay.perform(json!({"overlay_visible": false})).await?;
+            sleep(Duration::from_millis(700)).await;
+            let hidden = difference_rgb(&desktop.capture()?, &before);
+            ensure!(
+                bbox_rgb(&crop_rgb(&hidden, 120, 190, 900, 320)).is_none(),
+                "Hidden typewriter overlay reappeared during reveal"
+            );
+            // Restore after settle: the erased region must remain transparent while text is visible.
+            replay.perform(json!({"overlay_visible": true})).await?;
+            sleep(Duration::from_millis(150)).await;
+            let restored = desktop.capture()?;
+            let restored_diff = difference_rgb(&restored, &before);
+            ensure!(
+                bbox_rgb(&crop_rgb(&restored_diff, 175, 220, 185, 230)).is_none(),
+                "Partially erased typewriter region reappeared after settle"
+            );
+            ensure!(
+                bbox_rgb(&crop_rgb(&restored_diff, 230, 200, 750, 290)).is_some(),
+                "Settled typewriter text missing after restore"
+            );
+            replay.perform(json!({"reset_overlay": true})).await?;
+            sleep(Duration::from_millis(150)).await;
+            let cleared = difference_rgb(&desktop.capture()?, &before);
+            ensure!(
+                bbox_rgb(&crop_rgb(&cleared, 120, 190, 900, 320)).is_none(),
+                "Typewriter reset left marks"
+            );
+            replay.close().await?;
+            println!(
+                "Verified opt-in Wayland typewriter reveal, partial erasure, and hidden stability"
+            );
+        }
         Ok(())
     }
 

@@ -28,6 +28,8 @@ pub(crate) enum Request {
     Reset(oneshot::Sender<Result<()>>),
     #[cfg(target_os = "linux")]
     Retarget(String, oneshot::Sender<Result<()>>),
+    #[cfg(target_os = "linux")]
+    Typewriter(bool, oneshot::Sender<Result<()>>),
     Frame(oneshot::Sender<Result<Vec<u8>>>),
 }
 
@@ -68,7 +70,7 @@ impl Renderer {
                             )));
                         }
                         #[cfg(target_os = "linux")]
-                        Request::Retarget(_, reply) => {
+                        Request::Retarget(_, reply) | Request::Typewriter(_, reply) => {
                             let _ =
                                 reply.send(Err(anyhow::anyhow!("Sandbox has no Wayland output")));
                         }
@@ -107,19 +109,33 @@ impl Renderer {
     }
 
     #[cfg(target_os = "linux")]
-    pub async fn wayland(screen: Screen, target: Option<OutputTarget>) -> Result<Self> {
-        Self::wayland_view(screen, target, None).await
+    pub async fn wayland(
+        screen: Screen,
+        target: Option<OutputTarget>,
+        typewriter: bool,
+    ) -> Result<Self> {
+        Self::wayland_view(screen, target, None, typewriter).await
     }
 
     /// One layer surface per output, each showing its part of the shared video.
     #[cfg(target_os = "linux")]
-    pub async fn wayland_outputs(screen: Screen, outputs: Vec<(String, View)>) -> Result<Self> {
+    pub async fn wayland_outputs(
+        screen: Screen,
+        outputs: Vec<(String, View)>,
+        typewriter: bool,
+    ) -> Result<Self> {
+        anyhow::ensure!(!outputs.is_empty(), "No Wayland outputs to share");
         let mut children = Vec::with_capacity(outputs.len());
         for (name, view) in outputs {
             children.push(
-                Self::wayland_view(screen, Some(OutputTarget::Name(name.clone())), Some(view))
-                    .await
-                    .with_context(|| format!("Overlay on {name}"))?,
+                Self::wayland_view(
+                    screen,
+                    Some(OutputTarget::Name(name.clone())),
+                    Some(view),
+                    typewriter,
+                )
+                .await
+                .with_context(|| format!("Overlay on {name}"))?,
             );
         }
         Ok(Self::fan_out(children))
@@ -145,6 +161,11 @@ impl Renderer {
                     Request::Status(text, tone, reply) => {
                         let results =
                             try_join_all(children.iter().map(|c| c.status(&text, tone))).await;
+                        let _ = reply.send(results.map(drop));
+                    }
+                    Request::Typewriter(enabled, reply) => {
+                        let results =
+                            try_join_all(children.iter().map(|c| c.set_typewriter(enabled))).await;
                         let _ = reply.send(results.map(drop));
                     }
                     Request::Visible(visible, reply) => {
@@ -177,6 +198,7 @@ impl Renderer {
         screen: Screen,
         target: Option<OutputTarget>,
         view: Option<View>,
+        typewriter: bool,
     ) -> Result<Self> {
         let (renderer, requests) = Self::channel();
         let (started, ready) = oneshot::channel();
@@ -184,7 +206,8 @@ impl Renderer {
         thread::Builder::new()
             .name("overlay".into())
             .spawn(move || {
-                match crate::overlay::Overlay::open(screen, target.as_ref(), view, true) {
+                match crate::overlay::Overlay::open(screen, target.as_ref(), view, true, typewriter)
+                {
                     Ok(overlay) => {
                         if started.send(Ok(())).is_ok()
                             && let Err(e) = runtime.block_on(overlay.run(screen, requests))
@@ -204,7 +227,11 @@ impl Renderer {
     }
 
     #[cfg(not(target_os = "linux"))]
-    pub async fn wayland(_screen: Screen, _target: Option<OutputTarget>) -> Result<Self> {
+    pub async fn wayland(
+        _screen: Screen,
+        _target: Option<OutputTarget>,
+        _typewriter: bool,
+    ) -> Result<Self> {
         bail!("Wayland overlay is only supported on Linux")
     }
 
@@ -309,6 +336,12 @@ impl Renderer {
         self.request(|reply| Request::Visible(visible, reply)).await
     }
 
+    #[cfg(target_os = "linux")]
+    pub async fn set_typewriter(&self, enabled: bool) -> Result<()> {
+        self.request(|reply| Request::Typewriter(enabled, reply))
+            .await
+    }
+
     pub async fn frame(&self) -> Result<Vec<u8>> {
         self.request(Request::Frame).await
     }
@@ -341,6 +374,10 @@ mod tests {
                     Request::Apply(_, reply) => {
                         let _ = reply.send(Ok(Applied { step: 0, cleared }));
                     }
+                    Request::Typewriter(enabled, reply) => {
+                        assert!(enabled);
+                        let _ = reply.send(Ok(()));
+                    }
                     Request::Reset(reply) => {
                         return served + usize::from(reply.send(Ok(())).is_ok());
                     }
@@ -358,8 +395,9 @@ mod tests {
         let (b, b_served) = child(true);
         let renderer = Renderer::fan_out(vec![a, b]);
         assert!(renderer.apply(&serde_json::json!({})).await?.cleared);
+        renderer.set_typewriter(true).await?;
         renderer.reset().await?;
-        assert_eq!((a_served.await?, b_served.await?), (3, 3));
+        assert_eq!((a_served.await?, b_served.await?), (4, 4));
         timeout(Duration::from_secs(1), renderer.0.closed()).await?;
         assert!(renderer.retarget("DP-1").await.is_err());
         Ok(())

@@ -204,6 +204,7 @@ pub struct Linux {
     launcher: Option<Child>,
     dms: bool,
     legacy_dispatch: bool,
+    typewriter: bool,
     buttons: BTreeSet<String>,
     held_keys: BTreeSet<u32>,
     pub(super) modifiers: Vec<String>,
@@ -212,7 +213,7 @@ pub struct Linux {
 }
 
 impl Linux {
-    pub fn new(monitor: Monitor, portal: Option<PortalInput>) -> (Self, Capture) {
+    pub fn new(monitor: Monitor, portal: Option<PortalInput>, typewriter: bool) -> (Self, Capture) {
         let monitor = Arc::new(monitor);
         let epoch = u64::from(monitor.compositor == Compositor::Niri);
         let (send, receive) = watch::channel(Some(DisplayTarget {
@@ -232,6 +233,7 @@ impl Linux {
             launcher: None,
             dms: false,
             legacy_dispatch: false,
+            typewriter,
             buttons: BTreeSet::new(),
             held_keys: BTreeSet::new(),
             modifiers: vec![],
@@ -403,6 +405,7 @@ impl Linux {
                 *overlay = Renderer::wayland(
                     next.screen,
                     next.output.clone().map(crate::overlay::OutputTarget::Name),
+                    self.typewriter,
                 )
                 .await?;
             } else {
@@ -1620,7 +1623,7 @@ mod display_tests {
             "NIRI_SOCKET",
             async {
                 let (mut linux, capture) =
-                    Linux::new(Monitor::detect(Compositor::Niri).await?, None);
+                    Linux::new(Monitor::detect(Compositor::Niri).await?, None, false);
                 let other = json!({"name":"DP-3","logical":{"x":0,"y":0,"width":1080,"height":1920,"transform":"90"}});
                 fs::write("focus", other.to_string())?;
                 linux.restore_display(&mut None).await?;
@@ -1758,7 +1761,7 @@ mod tests {
     #[tokio::test]
     async fn wayland_devices_refuse_global_ydotool_and_x11_init_is_lazy() -> Result<()> {
         for compositor in [Compositor::Sway, Compositor::Niri] {
-            let (linux, _) = Linux::new(Monitor::default_for(compositor), None);
+            let (linux, _) = Linux::new(Monitor::default_for(compositor), None, false);
             let err = linux.ydotool(&["--help"]).await.unwrap_err();
             assert_eq!(
                 err.to_string(),
@@ -1766,14 +1769,14 @@ mod tests {
             );
         }
 
-        let (none, _) = Linux::new(Monitor::default_for(Compositor::None), None);
+        let (none, _) = Linux::new(Monitor::default_for(Compositor::None), None, false);
         let err = none.ydotool(&["click", "0x40"]).await.unwrap_err();
         assert!(
             err.to_string().contains("No display server detected"),
             "{err:#}"
         );
 
-        let (mut x11, _) = Linux::new(Monitor::default_for(Compositor::X11), None);
+        let (mut x11, _) = Linux::new(Monitor::default_for(Compositor::X11), None, false);
         assert_eq!(x11.input_backend(), InputBackend::X11Enigo);
         assert!(x11.enigo.is_none());
         x11.execute("computer.hold", &json!({"key": "ctrl"}))

@@ -113,6 +113,8 @@ pub struct ConfigFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overlay: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub typewriter: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hyprland_bindings: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub portal_input: Option<PortalInputMode>,
@@ -437,6 +439,7 @@ mod tests {
             mic: Some(true),
             system_audio: Some(true),
             overlay: Some(false),
+            typewriter: Some(true),
             hyprland_bindings: Some(false),
             portal_input: Some(PortalInputMode::Dbus),
             monitors: Some(Monitors::All),

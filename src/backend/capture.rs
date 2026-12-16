@@ -58,6 +58,10 @@ impl Compositor {
         )
     }
 
+    pub fn uses_wayland_layer_shell(self) -> bool {
+        self.is_wayland() && self != Self::GnomeWayland
+    }
+
     #[cfg(any(target_os = "linux", test))]
     pub fn uses_portal(self) -> bool {
         matches!(self, Self::GnomeWayland | Self::KdeWayland)
@@ -1872,6 +1876,15 @@ mod tests {
         assert!(!Compositor::Hyprland.uses_portal());
         assert!(!Compositor::X11.is_wayland());
         assert!(!Compositor::None.is_wayland());
+        assert!(Compositor::Hyprland.uses_wayland_layer_shell());
+        assert!(Compositor::Sway.uses_wayland_layer_shell());
+        assert!(Compositor::Niri.uses_wayland_layer_shell());
+        assert!(Compositor::KdeWayland.uses_wayland_layer_shell());
+        assert!(Compositor::GenericWayland.uses_wayland_layer_shell());
+        assert!(!Compositor::GnomeWayland.uses_wayland_layer_shell());
+        assert!(!Compositor::X11.uses_wayland_layer_shell());
+        assert!(!Compositor::Windows.uses_wayland_layer_shell());
+        assert!(!Compositor::None.uses_wayland_layer_shell());
     }
 
     #[test]

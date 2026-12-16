@@ -48,7 +48,11 @@ pub struct Backend {
     pub step: u8,
 }
 
-async fn open_linux_overlay(monitor: &Monitor, demo: bool) -> Result<Option<Renderer>> {
+async fn open_linux_overlay(
+    monitor: &Monitor,
+    demo: bool,
+    typewriter: bool,
+) -> Result<Option<Renderer>> {
     #[cfg(target_os = "linux")]
     if monitor.compositor == Compositor::X11 {
         let dimensions = *monitor.dimensions.read().unwrap();
@@ -66,10 +70,10 @@ async fn open_linux_overlay(monitor: &Monitor, demo: bool) -> Result<Option<Rend
     }
     #[cfg(not(target_os = "linux"))]
     let _ = demo;
-    Ok(open_wayland_overlay(monitor).await)
+    Ok(open_wayland_overlay(monitor, typewriter).await)
 }
 
-async fn open_wayland_overlay(monitor: &Monitor) -> Option<Renderer> {
+async fn open_wayland_overlay(monitor: &Monitor, typewriter: bool) -> Option<Renderer> {
     if !monitor.compositor.is_wayland() {
         return None;
     }
@@ -87,7 +91,7 @@ async fn open_wayland_overlay(monitor: &Monitor) -> Option<Renderer> {
     }
     #[cfg(target_os = "linux")]
     if !monitor.outputs.is_empty() {
-        return match Renderer::wayland_outputs(monitor.screen, monitor.views()).await {
+        return match Renderer::wayland_outputs(monitor.screen, monitor.views(), typewriter).await {
             Ok(renderer) => {
                 println!(
                     "[OVERLAY] Wayland layers ready on {} outputs",
@@ -113,7 +117,7 @@ async fn open_wayland_overlay(monitor: &Monitor) -> Option<Renderer> {
                 height,
             })
     };
-    match Renderer::wayland(monitor.screen, target).await {
+    match Renderer::wayland(monitor.screen, target, typewriter).await {
         Ok(renderer) => {
             println!("[OVERLAY] Wayland layer ready");
             Some(renderer)
@@ -161,13 +165,14 @@ impl Backend {
                 #[cfg(not(target_os = "linux"))]
                 let (monitor, portal_input) =
                     (Monitor::detect_with(compositor, monitors).await?, None);
+                let typewriter = opts.typewriter_enabled();
                 let renderer = if !opts.no_overlay {
-                    open_linux_overlay(&monitor, opts.demo).await?
+                    open_linux_overlay(&monitor, opts.demo, typewriter).await?
                 } else {
                     None
                 };
                 let screen = monitor.screen;
-                let (linux, capture) = Linux::new(monitor, portal_input);
+                let (linux, capture) = Linux::new(monitor, portal_input, typewriter);
                 let input = Input::Linux(Box::new(linux));
                 (screen, capture, renderer, input)
             }
@@ -449,7 +454,7 @@ mod tests {
         ] {
             let monitor = Monitor::default_for(compositor);
             let screen = monitor.screen;
-            let (linux, capture) = Linux::new(monitor, None);
+            let (linux, capture) = Linux::new(monitor, None, false);
             let backend = Backend {
                 screen,
                 capture,
@@ -467,7 +472,7 @@ mod tests {
     async fn reset_succeeds_when_overlay_channel_is_closed() -> Result<()> {
         let monitor = Monitor::default_for(capture::Compositor::Niri);
         let screen = monitor.screen;
-        let (linux, capture) = Linux::new(monitor, None);
+        let (linux, capture) = Linux::new(monitor, None, false);
         let (renderer, requests) = Renderer::channel();
         drop(requests);
         assert!(renderer.is_closed());

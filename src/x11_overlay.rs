@@ -366,6 +366,11 @@ impl<C: Connection> X11Overlay<C> {
                 }
                 let _ = reply.send(result);
             }
+            Request::Typewriter(_, reply) => {
+                let _ = reply.send(Err(anyhow!(
+                    "Typewriter animation requires a Wayland layer-shell overlay"
+                )));
+            }
             Request::Retarget(_, reply) => {
                 let _ = reply.send(Err(anyhow!(
                     "Cannot move an X11 overlay to a Wayland output"

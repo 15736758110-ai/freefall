@@ -37,6 +37,8 @@ pub enum ConnectionState {
 pub enum ControlCommand {
     SubmitText(String),
     TestOverlay,
+    #[cfg(target_os = "linux")]
+    Typewriter(bool),
     ClearOverlay,
     Disconnect,
 }
@@ -696,6 +698,16 @@ impl Session<'_> {
                         let _ = renderer.status("", Tone::Info).await;
                     }
                     self.notify(SessionEvent::Cleared);
+                }
+                #[cfg(target_os = "linux")]
+                ControlCommand::Typewriter(enabled) => {
+                    if let Some(renderer) = &renderer
+                        && let Err(e) = renderer.set_typewriter(enabled).await
+                    {
+                        self.notify(SessionEvent::Log(format!(
+                            "Updating reply animation failed: {e:#}"
+                        )));
+                    }
                 }
                 ControlCommand::TestOverlay => {
                     let result = match &renderer {

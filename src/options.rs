@@ -280,6 +280,12 @@ pub struct Options {
     /// Disable the transparent click-through annotation layer.
     #[arg(long)]
     pub no_overlay: bool,
+    /// Reveal reply text progressively on Wayland layer-shell overlays.
+    #[arg(long, conflicts_with = "no_typewriter")]
+    pub typewriter: bool,
+    /// Show replies immediately, overriding the typewriter setting.
+    #[arg(long, conflicts_with = "typewriter")]
+    pub no_typewriter: bool,
     /// Append private session events to a JSONL file.
     #[arg(long, value_name = "FILE")]
     pub trace: Option<PathBuf>,
@@ -313,6 +319,10 @@ impl Options {
         self.portal_input
             .or(self.config_portal_input)
             .unwrap_or_default()
+    }
+
+    pub fn typewriter_enabled(&self) -> bool {
+        !self.no_typewriter && (self.typewriter || self.loaded_config.typewriter.unwrap_or(false))
     }
 
     pub fn wake_word_enabled(&self) -> bool {
@@ -397,13 +407,17 @@ impl Options {
     }
 
     pub fn load_session_config_in(&mut self, config_dir: Option<&Path>) -> Result<()> {
-        if self.login || self.probe || self.demo || self.install_gnome_extension {
+        if self.login || self.probe || self.install_gnome_extension {
             return Ok(());
         }
         let Some(path) = resolve_load_path_in(config_dir, self.session_config.as_deref()) else {
             return Ok(());
         };
         let config = ConfigFile::load_from_path(&path)?;
+        if self.demo {
+            self.loaded_config.typewriter = config.typewriter;
+            return Ok(());
+        }
         self.loaded_config = config.clone();
         self.loaded_config_path = Some(path);
         self.actions = config.actions;
@@ -951,6 +965,40 @@ mod tests {
                 "expected error for {args:?}"
             );
         }
+    }
+
+    #[test]
+    fn typewriter_flags_override_saved_defaults_in_sessions_and_demos() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("session.json");
+        assert!(Options::try_parse_from(["freefall", "--typewriter", "--no-typewriter"]).is_err());
+        for (cfg, flag, expected) in [
+            (r#"{}"#, None, false),
+            (r#"{"typewriter":true,"wake_word":true}"#, None, true),
+            (r#"{"typewriter":true}"#, Some("--no-typewriter"), false),
+            (r#"{"typewriter":false}"#, Some("--typewriter"), true),
+        ] {
+            std::fs::write(&path, cfg)?;
+            for demo in [false, true] {
+                let args = [
+                    "freefall",
+                    "--mode",
+                    "linux",
+                    "--config",
+                    path.to_str().unwrap(),
+                ];
+                let mut opts = Options::try_parse_from(
+                    args.into_iter().chain(flag).chain(demo.then_some("--demo")),
+                )?;
+                opts.load_session_config()?;
+                assert_eq!(opts.typewriter_enabled(), expected);
+                if demo {
+                    assert!(!opts.wake_word_enabled());
+                    opts.validate()?;
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
