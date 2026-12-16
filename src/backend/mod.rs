@@ -130,7 +130,7 @@ impl Backend {
                 #[cfg(target_os = "linux")]
                 let (monitor, portal_input) =
                     if compositor.uses_portal() && !opts.print_context && !opts.demo {
-                        let opened = portal::open().await?;
+                        let opened = portal::open(opts.portal_input()).await?;
                         let monitor = Monitor::from_portal(compositor, &opened);
                         (monitor, opened.input)
                     } else {

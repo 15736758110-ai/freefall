@@ -65,7 +65,7 @@ use super::{
     capture::{ActionBanner, Dimensions, encode_rgba, scale_screen},
     keys,
 };
-use crate::{cursor::Cursor, protocol::Screen};
+use crate::{cursor::Cursor, options::PortalInputMode, protocol::Screen};
 
 const REMOTE_DESKTOP_TOKEN_FILE: &str = "portal-remote-desktop.token";
 
@@ -240,6 +240,15 @@ fn save_restore_token(file_name: &str, token: Option<&str>) {
 struct SessionCloser {
     session: Mutex<Option<Arc<Session<RemoteDesktop>>>>,
     runtime: Handle,
+}
+
+impl SessionCloser {
+    async fn close(&self) {
+        let session = self.session.lock().unwrap().take();
+        if let Some(session) = session {
+            let _ = session.close().await;
+        }
+    }
 }
 
 impl Drop for SessionCloser {
@@ -1555,7 +1564,28 @@ async fn preferred_cursor_mode(screencast: &Screencast) -> CursorMode {
     }
 }
 
-pub async fn open() -> Result<PortalOpenResult> {
+pub async fn open(mode: PortalInputMode) -> Result<PortalOpenResult> {
+    match open_session(mode).await? {
+        SessionOpen::Ready(opened) => Ok(opened),
+        SessionOpen::EisUnusable(e) => {
+            // ConnectToEIS makes the session EIS-only, so D-Bus input needs a new session.
+            eprintln!(
+                "[INPUT] EIS unusable ({e:#}); reopening the portal session for RemoteDesktop D-Bus input"
+            );
+            match open_session(PortalInputMode::Dbus).await? {
+                SessionOpen::Ready(opened) => Ok(opened),
+                SessionOpen::EisUnusable(e) => Err(e),
+            }
+        }
+    }
+}
+
+enum SessionOpen {
+    Ready(PortalOpenResult),
+    EisUnusable(anyhow::Error),
+}
+
+async fn open_session(mode: PortalInputMode) -> Result<SessionOpen> {
     let runtime = Handle::current();
     let screencast = Screencast::new()
         .await
@@ -1625,66 +1655,98 @@ pub async fn open() -> Result<PortalOpenResult> {
     let logical_size = logical_rect.map_or(first_dims, |(_, _, w, h)| (w, h));
     let screen = scale_screen(first_dims.0, first_dims.1)?;
 
-    let transport = match remote_desktop
-        .connect_to_eis(&session, ConnectToEISOptions::default())
-        .await
-    {
-        Ok(eis_fd) => {
-            match EisClient::connect(
+    let granted = started.devices();
+    let node_id = stream.pipe_wire_node_id();
+    let missing: Vec<&str> = [
+        (DeviceType::POINTER, "pointer"),
+        (DeviceType::KEYBOARD, "keyboard"),
+    ]
+    .into_iter()
+    .filter(|(device, _)| !granted.contains(*device))
+    .map(|(_, name)| name)
+    .collect();
+    let transport = if !granted.intersects(DeviceType::POINTER | DeviceType::KEYBOARD) {
+        eprintln!("[INPUT] RemoteDesktop granted no pointer or keyboard; portal input disabled");
+        None
+    } else if mode == PortalInputMode::Dbus {
+        Some(dbus_input(remote_desktop, session, node_id, logical_size))
+    } else {
+        match remote_desktop
+            .connect_to_eis(&session, ConnectToEISOptions::default())
+            .await
+        {
+            Ok(eis_fd) => match EisClient::connect(
                 eis_fd,
                 stream.mapping_id().map(ToOwned::to_owned),
                 logical_rect,
             )
             .await
             {
-                Ok(eis) => PortalInputTransport::Eis(eis),
+                Ok(eis) => Some(PortalInputTransport::Eis(eis)),
                 Err(e) => {
-                    eprintln!(
-                        "[INPUT] EIS handshake failed ({e:#}); falling back to RemoteDesktop D-Bus"
-                    );
-                    PortalInputTransport::Dbus(DbusPortalInput {
-                        proxy: remote_desktop,
-                        session,
-                        node_id: stream.pipe_wire_node_id(),
-                        logical_size,
-                        held_buttons: BTreeSet::new(),
-                        held_keys: BTreeSet::new(),
-                    })
+                    drop(capture);
+                    closer.close().await;
+                    if mode == PortalInputMode::Eis {
+                        return Err(
+                            e.context("EIS input unusable; pass --portal-input dbus to skip EIS")
+                        );
+                    }
+                    return Ok(SessionOpen::EisUnusable(e));
                 }
+            },
+            Err(e) if mode == PortalInputMode::Eis => {
+                bail!("ConnectToEIS unavailable ({e}); pass --portal-input dbus to skip EIS")
+            }
+            Err(e) => {
+                eprintln!(
+                    "[INPUT] ConnectToEIS unavailable ({e}); using RemoteDesktop D-Bus input"
+                );
+                Some(dbus_input(remote_desktop, session, node_id, logical_size))
             }
         }
-        Err(e) => {
-            eprintln!("[INPUT] ConnectToEIS unavailable ({e}); using RemoteDesktop D-Bus input");
-            PortalInputTransport::Dbus(DbusPortalInput {
-                proxy: remote_desktop,
-                session,
-                node_id: stream.pipe_wire_node_id(),
-                logical_size,
-                held_buttons: BTreeSet::new(),
-                held_keys: BTreeSet::new(),
-            })
-        }
     };
+    if transport.is_some() && !missing.is_empty() {
+        eprintln!(
+            "[INPUT] RemoteDesktop did not grant {}; those commands will fail",
+            missing.join(" or ")
+        );
+    }
 
-    let input = PortalInput {
+    let input = transport.map(|transport| PortalInput {
         transport,
         _session: closer,
-    };
+    });
     println!(
         "[PORTAL] Combined RemoteDesktop + ScreenCast ready (node {}, input {}, frame {}x{} -> {}x{})",
-        stream.pipe_wire_node_id(),
-        input.backend_label(),
+        node_id,
+        input.as_ref().map_or("none", PortalInput::backend_label),
         first_dims.0,
         first_dims.1,
         screen.width,
         screen.height
     );
-    Ok(PortalOpenResult {
+    Ok(SessionOpen::Ready(PortalOpenResult {
         capture,
-        input: Some(input),
+        input,
         logical_rect,
         dimensions: first_dims,
         screen,
+    }))
+}
+
+fn dbus_input(
+    proxy: RemoteDesktop,
+    session: Arc<Session<RemoteDesktop>>,
+    node_id: u32,
+    logical_size: (u32, u32),
+) -> PortalInputTransport {
+    PortalInputTransport::Dbus(DbusPortalInput {
+        proxy,
+        session,
+        node_id,
+        logical_size,
+        held_buttons: BTreeSet::new(),
+        held_keys: BTreeSet::new(),
     })
 }
 
