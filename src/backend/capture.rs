@@ -1773,7 +1773,7 @@ pub(crate) fn composite_multi_monitor_rgb(
     Ok(canvas)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 pub(crate) fn encode_multi_monitor_rgba(
     screen: Screen,
     logical_rect: Rect,
@@ -2010,7 +2010,7 @@ pub(crate) fn prepare_frame_from_rgba(
     Ok(frame)
 }
 
-#[cfg(test)]
+#[cfg(any(windows, test))]
 pub(crate) fn encode_rgba(
     image: RgbaImage,
     screen: Screen,

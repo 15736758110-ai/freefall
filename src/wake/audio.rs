@@ -239,9 +239,9 @@ impl MicStream {
     where
         F: FnMut() -> Result<tokio::process::Child> + Send + 'static,
     {
+        use crate::audio_recovery::{RetryDecision, RetryState};
         use std::time::Instant;
         use tokio::io::AsyncReadExt;
-        use crate::audio_recovery::{RetryDecision, RetryState};
 
         let (initial_child, initial_err) = match spawner() {
             Ok(child) => (Some(child), None),
@@ -1054,8 +1054,7 @@ printf '%s\n' "$*" >> wake-pacat.args
             return Ok(());
         }
 
-        let cancel = CancellationToken::new();
-        let mut selected = MicStream::open(Some("alsa_input.usb-Mic"), cancel.clone())?;
+        let mut selected = MicStream::open(Some("alsa_input.usb-Mic"), CancellationToken::new())?;
         let mut got_selected = None;
         while let Some(ev) = selected.next_event().await {
             if let MicEvent::Samples(c) = ev {
@@ -1066,7 +1065,7 @@ printf '%s\n' "$*" >> wake-pacat.args
         assert_eq!(got_selected, Some(MIC_CHUNK_SAMPLES));
         drop(selected);
 
-        let mut fallback = MicStream::open(Some("alsa_input.unplugged"), cancel)?;
+        let mut fallback = MicStream::open(Some("alsa_input.unplugged"), CancellationToken::new())?;
         let mut got_fallback = None;
         while let Some(ev) = fallback.next_event().await {
             if let MicEvent::Samples(c) = ev {

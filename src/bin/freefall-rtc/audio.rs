@@ -452,6 +452,7 @@ mod wasapi {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_capture_stream<T>(
         device: &cpal::Device,
         config: StreamConfig,
@@ -472,8 +473,7 @@ mod wasapi {
             config,
             move |data: &[T], _| {
                 heartbeat.mark();
-                if !active_sent.load(Ordering::Relaxed)
-                    && !active_sent.swap(true, Ordering::AcqRel)
+                if !active_sent.load(Ordering::Relaxed) && !active_sent.swap(true, Ordering::AcqRel)
                 {
                     let _ = ctrl_active.send(SupervisorEvent::Active { generation });
                 }
@@ -1776,7 +1776,11 @@ impl Sink {
             #[cfg(not(windows))]
             {
                 let speaker = self.speaker.get_or_insert_with(|| {
-                    PulseSpeaker::new(self.speaker_device.clone(), self.policy, self.cancel.clone())
+                    PulseSpeaker::new(
+                        self.speaker_device.clone(),
+                        self.policy,
+                        self.cancel.clone(),
+                    )
                 });
                 speaker.write(pcm).await?;
             }

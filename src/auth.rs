@@ -1845,9 +1845,19 @@ async fn resolve_via_app_server(
         .stderr(Stdio::null())
         .kill_on_drop(true);
     isolate_process_group(&mut cmd);
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("Starting {}", codex.display()))?;
+    let mut attempts = 0u8;
+    let mut child = loop {
+        match cmd.spawn() {
+            Ok(child) => break child,
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 5 => {
+                attempts += 1;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("Starting {}", codex.display()));
+            }
+        }
+    };
     let mut stdin = child
         .stdin
         .take()

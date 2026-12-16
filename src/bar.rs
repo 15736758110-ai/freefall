@@ -2996,7 +2996,7 @@ fn spawn_driver(
                             if preview.is_none() {
                                 let mut preview_opts = base_opts.clone();
                                 preview_opts.set_overlay(overlay);
-                                preview_opts.set_monitors(pref_monitors.clone());
+                                preview_opts.set_monitors(prefs.monitors.clone());
                                 match demo::open_preview_renderer(&preview_opts).await {
                                     Ok((renderer, screen, true)) => {
                                         emit_session(&events, &repaint, SessionEvent::Log("Desktop overlay ready".into()));
@@ -7210,12 +7210,12 @@ mod tests {
         assert!(!system_audio_supported(Mode::Android));
         assert_eq!(
             expanded_bar_width(Mode::Windows),
-            if cfg!(windows) { 704.0 } else { 624.0 }
+            if cfg!(windows) { 752.0 } else { 624.0 }
         );
         assert_eq!(
             expanded_bar_width(Mode::Linux),
             if cfg!(target_os = "linux") {
-                704.0
+                752.0
             } else {
                 624.0
             }
@@ -8359,6 +8359,7 @@ mod tests {
                 system_audio: false,
                 overlay: true,
                 hyprland_bindings: true,
+                monitors: Monitors::Focused,
                 session_context: Some("Focus on terminal.".into()),
             })
         );
@@ -8404,6 +8405,7 @@ mod tests {
                 system_audio: false,
                 overlay: true,
                 hyprland_bindings: true,
+                monitors: Monitors::Focused,
                 session_context: Some("Stay in read-only mode.".into()),
             })
         );
