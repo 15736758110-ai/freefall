@@ -20,6 +20,7 @@ pub const LEGACY_JSON_NAME: &str = "session.json";
 pub const REASONING_EFFORTS: &[&str] = &["none", "xlow", "low", "medium", "high"];
 pub const DEFAULT_REASONING_EFFORT: &str = "low";
 pub const DEFAULT_FPS: f64 = 10.0;
+pub const DEFAULT_MIC: bool = true;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigFormat {

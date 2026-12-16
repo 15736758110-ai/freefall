@@ -128,6 +128,7 @@ pub enum BarAction {
         hyprland_bindings: bool,
     },
     SendText(String),
+    SetMic(bool),
     Disconnect,
     EmergencyStop,
     SetWakeWord(bool),
@@ -236,7 +237,7 @@ impl SettingsEditor {
             portal_input: cfg.portal_input.unwrap_or_default(),
             monitors: cfg.monitors.unwrap_or_default(),
             context: cfg.context.clone().unwrap_or_default(),
-            mic: cfg.mic.unwrap_or(false),
+            mic: cfg.mic.unwrap_or(crate::config::DEFAULT_MIC),
             system_audio: cfg.system_audio.unwrap_or(false),
             play_audio: cfg.play_audio.unwrap_or(false),
             speak_labels: cfg.speak_labels.unwrap_or(false),
@@ -315,7 +316,7 @@ impl SettingsEditor {
         let wake_word = merge_wake_setting(base.wake_word.as_ref(), &base_wake, &wake);
         let cfg = ConfigFile {
             bar_theme: merge_setting(base.bar_theme, self.bar_theme, BarTheme::default()),
-            mic: merge_setting(base.mic, self.mic, false),
+            mic: merge_setting(base.mic, self.mic, crate::config::DEFAULT_MIC),
             system_audio: merge_setting(base.system_audio, self.system_audio, false),
             overlay: merge_setting(base.overlay, self.overlay, true),
             typewriter: self.typewriter,
@@ -585,6 +586,8 @@ enum BarEvent {
         text: String,
     },
     WakeError(String),
+    /// Live microphone state of the active session; `None` when it has no microphone track.
+    LiveMic(Option<bool>),
     #[cfg(target_os = "linux")]
     LayerShellSupport(bool),
 }
@@ -598,6 +601,7 @@ pub struct BarState {
     pub connection: ConnectionState,
     pub prompt_draft: String,
     pub mic: bool,
+    pub live_mic: Option<bool>,
     pub system_audio: bool,
     pub wake_word: bool,
     pub wake_ready: bool,
@@ -640,6 +644,7 @@ impl BarState {
             connection: ConnectionState::Disconnected,
             prompt_draft,
             mic,
+            live_mic: None,
             system_audio,
             wake_word,
             wake_ready: false,
@@ -733,6 +738,31 @@ impl BarState {
             self.status_tone = Tone::Info;
         }
         BarAction::SetWakeWord(enabled)
+    }
+
+    /// Whether the mic icon shows as on.
+    pub fn mic_on(&self) -> bool {
+        if self.is_active() {
+            self.live_mic.unwrap_or(false)
+        } else {
+            self.mic
+        }
+    }
+
+    pub fn toggle_mic(&mut self) -> Option<BarAction> {
+        if self.is_active()
+            && let Some(on) = self.live_mic
+        {
+            self.mic = !on;
+            self.live_mic = Some(!on);
+            return Some(BarAction::SetMic(!on));
+        }
+        self.mic = !self.mic;
+        if self.is_active() && self.mic {
+            self.status_line = "Microphone turns on at the next Connect".into();
+            self.status_tone = Tone::Info;
+        }
+        None
     }
 
     pub fn is_active(&self) -> bool {
@@ -847,6 +877,9 @@ impl BarState {
         match event {
             SessionEvent::State(state) => {
                 self.connection = state;
+                if state == ConnectionState::Disconnected {
+                    self.live_mic = None;
+                }
                 match state {
                     ConnectionState::Connecting => {
                         self.status_line = "Connecting to Skydive…".into();
@@ -927,6 +960,7 @@ impl BarState {
                 }
                 self.push_log(LogKind::Status, text);
             }
+            BarEvent::LiveMic(mic) => self.live_mic = mic,
             BarEvent::WakeError(err) => {
                 self.wake_word = false;
                 self.wake_ready = false;
@@ -945,6 +979,7 @@ impl BarState {
 
 struct ActiveSession {
     control: mpsc::Sender<ControlCommand>,
+    has_mic: bool,
     cancel: CancellationToken,
     task: tokio::task::JoinHandle<()>,
 }
@@ -1035,6 +1070,7 @@ fn start_session(
         return None;
     }
 
+    let has_mic = session_opts.mic();
     let (ctrl_tx, ctrl_rx) = mpsc::channel(32);
     let cancel = CancellationToken::new();
     let cancel_child = cancel.clone();
@@ -1099,8 +1135,10 @@ fn start_session(
         }
     });
 
+    emit(events, repaint, BarEvent::LiveMic(has_mic.then_some(true)));
     Some(ActiveSession {
         control: ctrl_tx,
+        has_mic,
         cancel,
         task,
     })
@@ -1321,6 +1359,14 @@ fn spawn_driver(
                                     &repaint,
                                     SessionEvent::Log("Session is no longer accepting input".into()),
                                 );
+                            }
+                        }
+                        BarAction::SetMic(enabled) => {
+                            if let Some(session) = &active
+                                && session.has_mic
+                            {
+                                let live = session.control.send(ControlCommand::Mic(enabled)).await.is_ok();
+                                emit(&events, &repaint, BarEvent::LiveMic(live.then_some(enabled)));
                             }
                         }
                         BarAction::Disconnect | BarAction::EmergencyStop => {
@@ -1646,8 +1692,8 @@ impl BarApp {
         )
     }
 
-    /// Close, expand/collapse and session buttons, laid out right to left.
-    /// Returns the left edge of the session button.
+    /// Close, expand/collapse, session and mic buttons, laid out right to left.
+    /// Returns the left edge of the mic button.
     fn window_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> f32 {
         let p = self.palette;
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -1690,7 +1736,14 @@ impl BarApp {
         {
             self.dispatch(action);
         }
-        session.rect.left()
+
+        let mic = mic_button(ui, &p, &self.state);
+        if mic.clicked()
+            && let Some(action) = self.state.toggle_mic()
+        {
+            self.dispatch(action);
+        }
+        mic.rect.left()
     }
 
     fn prompt_field(
@@ -1790,9 +1843,6 @@ impl BarApp {
         );
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-
-            toggle_chip(ui, &p, &mut self.state.mic, "Mic", !session_running, false)
-                .on_hover_text("Stream microphone (applies on next Connect)");
 
             let mut prefs_changed = false;
             if cfg!(target_os = "linux") && self.state.base_opts.mode == Mode::Linux {
@@ -2864,6 +2914,7 @@ enum Lead {
     Spinner,
     Stop,
     Chevron { open: bool },
+    Mic { on: bool },
 }
 
 #[derive(Clone, Copy)]
@@ -3016,6 +3067,7 @@ fn button_raw(
                 };
                 painter.add(egui::Shape::convex_polygon(points, tint.text, Stroke::NONE));
             }
+            Lead::Mic { on } => paint_mic(painter, rect.center(), tint.text, on),
         }
         painter.galley(
             Pos2::new(left + lead_width, rect.center().y - galley.size().y / 2.0),
@@ -3080,6 +3132,63 @@ fn action_button(
         palette.disabled(palette.secondary_tint())
     };
     button(ui, label, tint, Lead::None, enabled, spec)
+}
+
+fn paint_mic(painter: &egui::Painter, center: Pos2, color: Color32, on: bool) {
+    let stroke = Stroke::new(1.5, color);
+    let capsule = egui::Rect::from_center_size(center + Vec2::new(0.0, -2.5), Vec2::new(6.0, 9.0));
+    if on {
+        painter.rect_filled(capsule, CornerRadius::same(3), color);
+    } else {
+        painter.rect_stroke(capsule, CornerRadius::same(3), stroke, StrokeKind::Inside);
+    }
+    let cradle: Vec<Pos2> = (0..=12)
+        .map(|i| {
+            let angle = std::f32::consts::PI * i as f32 / 12.0;
+            center + Vec2::new(5.0 * angle.cos(), -1.0 + 5.0 * angle.sin())
+        })
+        .collect();
+    painter.add(egui::Shape::line(cradle, stroke));
+    painter.line_segment(
+        [center + Vec2::new(0.0, 4.0), center + Vec2::new(0.0, 6.5)],
+        stroke,
+    );
+    painter.line_segment(
+        [center + Vec2::new(-3.0, 6.5), center + Vec2::new(3.0, 6.5)],
+        stroke,
+    );
+    if !on {
+        painter.line_segment(
+            [center + Vec2::new(-6.0, -7.0), center + Vec2::new(6.0, 7.0)],
+            Stroke::new(1.75, color),
+        );
+    }
+}
+
+fn mic_button(ui: &mut egui::Ui, p: &Palette, state: &BarState) -> egui::Response {
+    let on = state.mic_on();
+    let stuck_off = state.is_active() && state.live_mic.is_none();
+    let tint = match (on, stuck_off) {
+        (true, _) => p.accent_tint(),
+        (false, true) => p.disabled(p.off_tint()),
+        (false, false) => p.off_tint(),
+    };
+    let hint = match (state.is_active(), state.live_mic) {
+        (true, Some(true)) => "Mute the microphone",
+        (true, Some(false)) => "Unmute the microphone",
+        (true, None) => {
+            if state.mic {
+                "Microphone turns on at the next Connect"
+            } else {
+                "This session started without the microphone; turn it on for the next Connect"
+            }
+        }
+        (false, _) if on => "Microphone on for the next session (click to turn off)",
+        (false, _) => "Microphone off for the next session (click to turn on)",
+    };
+    let response = button_raw(ui, "", tint, Lead::Mic { on }, true, ButtonSpec::CLOSE);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, "Mic"));
+    response.on_hover_text(hint)
 }
 
 fn session_button(ui: &mut egui::Ui, p: &Palette, state: ConnectionState) -> egui::Response {
@@ -3359,7 +3468,7 @@ mod tests {
         let mut state = BarState::new(opts);
 
         assert_eq!(state.connection, ConnectionState::Disconnected);
-        assert!(!state.mic);
+        assert_eq!(state.mic, crate::options::default_mic_available());
         assert!(state.overlay);
         assert!(state.hyprland_bindings);
 
@@ -3374,12 +3483,48 @@ mod tests {
     }
 
     #[test]
+    fn mic_toggle_mutes_live_sessions_and_otherwise_sets_the_next_connect() {
+        let opts = Options::parse_from(["freefall", "--mode", "linux", "--bar", "--mic"]);
+        let mut state = BarState::new(opts);
+        assert!(state.mic_on());
+        assert_eq!(state.toggle_mic(), None);
+        assert!(!state.mic_on());
+        assert_eq!(state.toggle_mic(), None);
+
+        state.connect_action();
+        assert!(!state.mic_on());
+        state.apply_bar_event(BarEvent::LiveMic(Some(true)));
+        assert!(state.mic_on());
+        assert_eq!(state.toggle_mic(), Some(BarAction::SetMic(false)));
+        assert!(!state.mic_on());
+        assert_eq!(state.toggle_mic(), Some(BarAction::SetMic(true)));
+
+        state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+        assert_eq!(state.live_mic, None);
+        assert!(state.mic_on());
+
+        state.mic = false;
+        state.connect_action();
+        state.apply_bar_event(BarEvent::LiveMic(None));
+        assert_eq!(state.toggle_mic(), None);
+        assert!(state.mic);
+        assert!(!state.mic_on());
+    }
+
+    #[test]
     #[cfg(target_os = "linux")]
     fn bar_can_share_system_audio_independently_of_the_microphone() {
         let opts = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
         let bar = BarState::new(opts);
         assert!(!bar.session_options(None).system_audio());
-        let opts = Options::parse_from(["freefall", "--mode", "linux", "--bar", "--system-audio"]);
+        let opts = Options::parse_from([
+            "freefall",
+            "--mode",
+            "linux",
+            "--bar",
+            "--system-audio",
+            "--no-mic",
+        ]);
         let mut bar = BarState::new(opts);
         assert!(bar.session_options(None).system_audio());
         assert!(!bar.session_options(None).mic());
@@ -3402,6 +3547,7 @@ mod tests {
             "--bar",
             "--auto-connect",
             "--system-audio",
+            "--no-mic",
         ]));
         assert!(matches!(
             auto.initial_action(),
@@ -3415,7 +3561,7 @@ mod tests {
 
     #[test]
     fn submit_prompt_connects_when_disconnected_and_sends_when_connected() {
-        let opts = Options::parse_from(["freefall", "--bar"]);
+        let opts = Options::parse_from(["freefall", "--bar", "--no-mic"]);
         let mut state = BarState::new(opts);
 
         // Blank prompt does nothing.
@@ -3853,7 +3999,7 @@ mod tests {
             "--bar",
             "--context",
             "ONESHOT DO NOT SAVE",
-            "--mic",
+            "--no-mic",
             "--no-overlay",
             "--portal-input",
             "eis",
@@ -3864,12 +4010,12 @@ mod tests {
         // Settings editor starts from persistent defaults, never one-shot CLI flags.
         assert_eq!(state.settings.bar_theme, BarTheme::Light);
         assert_eq!(state.settings.context, "");
-        assert!(!state.settings.mic);
+        assert!(state.settings.mic);
         assert!(state.settings.overlay);
         assert_eq!(state.settings.portal_input, PortalInputMode::Auto);
 
         // Live bar state still honors all CLI flags.
-        assert!(state.mic);
+        assert!(!state.mic);
         assert!(!state.overlay);
         assert_eq!(state.base_opts.context(), Some("ONESHOT DO NOT SAVE"));
         assert_eq!(state.base_opts.portal_input(), PortalInputMode::Eis);
@@ -3899,15 +4045,15 @@ mod tests {
         // Apply saved config: non-overridden Dark theme applies live, while CLI flags stay active.
         state.apply_saved_config(&saved);
         assert_eq!(state.base_opts.bar_theme(), BarTheme::Dark);
-        assert!(state.base_opts.mic());
-        assert!(state.mic);
+        assert!(!state.base_opts.mic());
+        assert!(!state.mic);
         assert!(!state.base_opts.overlay());
         assert!(!state.overlay);
         assert_eq!(state.base_opts.portal_input(), PortalInputMode::Eis);
         assert_eq!(state.base_opts.context(), Some("ONESHOT DO NOT SAVE"));
 
         let session_opts = state.session_options(None);
-        assert!(session_opts.mic());
+        assert!(!session_opts.mic());
         assert!(!session_opts.overlay());
         assert_eq!(session_opts.portal_input(), PortalInputMode::Eis);
         assert_eq!(session_opts.context(), Some("ONESHOT DO NOT SAVE"));
@@ -3924,7 +4070,7 @@ mod tests {
         next.load_session_config_in(Some(dir.path()))?;
         assert_eq!(next.bar_theme(), BarTheme::Dark);
         assert_eq!(next.context(), None);
-        assert!(!next.mic());
+        assert_eq!(next.mic(), crate::options::default_mic_available());
         assert!(next.overlay());
         assert_eq!(next.portal_input(), PortalInputMode::Auto);
         Ok(())
@@ -4085,7 +4231,7 @@ mod tests {
         assert_eq!(state.settings.portal_input, PortalInputMode::Dbus);
         assert!((state.settings.fps - 12.25).abs() < 1e-6);
         assert_eq!(state.settings.timeout_text, "");
-        assert!(!state.settings.mic);
+        assert!(state.settings.mic);
         assert!(!state.settings.system_audio);
         assert!(state.settings.overlay);
         assert!(!state.settings.wake_enabled);
@@ -4168,7 +4314,7 @@ mod tests {
         assert!(!next.share_hyprland_bindings());
         assert_eq!(next.portal_input(), PortalInputMode::Dbus);
         assert!((next.fps() - 12.25).abs() < 1e-6);
-        assert!(!next.mic());
+        assert_eq!(next.mic(), crate::options::default_mic_available());
         assert!(next.overlay());
         assert!(!next.wake_word_enabled());
         assert_eq!(next.actions.len(), 2);
@@ -4199,17 +4345,17 @@ mod tests {
         assert!(state.wake_word);
 
         // Editing a setting that has no CLI override still updates the live bar control.
-        state.settings.mic = true;
-        let saved = state.settings.save_now().expect("save mic on");
-        state.apply_saved_config(&saved);
-        assert!(state.base_opts.mic());
-        assert!(state.mic);
-
         state.settings.mic = false;
         let saved = state.settings.save_now().expect("save mic off");
         state.apply_saved_config(&saved);
         assert!(!state.base_opts.mic());
         assert!(!state.mic);
+
+        state.settings.mic = true;
+        let saved = state.settings.save_now().expect("save mic on");
+        state.apply_saved_config(&saved);
+        assert!(state.base_opts.mic());
+        assert!(state.mic);
 
         state.settings.overlay = false;
         let saved = state.settings.save_now().expect("save overlay off");

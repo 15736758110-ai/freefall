@@ -40,6 +40,8 @@ pub enum ControlCommand {
     #[cfg(target_os = "linux")]
     Typewriter(bool),
     ClearOverlay,
+    /// Mute or unmute a session that started with the microphone.
+    Mic(bool),
     Disconnect,
 }
 
@@ -691,6 +693,9 @@ impl Session<'_> {
         while let Some(command) = commands.recv().await {
             match command {
                 ControlCommand::Disconnect => break,
+                ControlCommand::Mic(enabled) => {
+                    self.send(json!({"kind":"mic","enabled":enabled})).await?;
+                }
                 ControlCommand::ClearOverlay => {
                     if let Err(e) = self.clear_overlay(renderer.as_ref()).await {
                         self.notify(SessionEvent::Log(format!("Clear overlay failed: {e:#}")));
