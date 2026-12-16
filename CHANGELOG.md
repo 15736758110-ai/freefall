@@ -2,6 +2,11 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.7.4]
+
+### Changed
+- Sped up CI and Release pipelines: moved patched `webrtc-sctp` outside the workspace root with deterministic timestamps for Cargo cache reuse, unified CI onto shared release dependency caches, switched Android CI/Release to `gradle/actions/setup-gradle`, added path filtering for fast docs/metadata runs, and moved Linux releases into an `ubuntu:22.04` container on `ubuntu-24.04` with PipeWire caching.
+
 ## [0.7.3]
 
 ### Fixed

@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.7.4" date="2026-12-16">
+      <description>
+        <p>Sped up CI and Release workflows with fixed Cargo/Gradle caching, path filtering, and Ubuntu 22.04 container builds for Linux releases.</p>
+      </description>
+    </release>
     <release version="0.7.3" date="2026-12-16">
       <description>
         <p>Fixed the Android Allow Shizuku permission flow, error reporting, timeout recovery, and narrow-screen button layout.</p>
