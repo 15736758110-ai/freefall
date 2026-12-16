@@ -2,6 +2,15 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.4.1]
+
+### Added
+- Automatic AUR `freefall-bin` publishing on release with namcap-aligned `PKGBUILD`.
+
+### Fixed
+- Fixed Windows clippy/compilation after multi-monitor and raw-RGB merges (`encode_rgba` cfg gate, `prefs.monitors` preview option, and WASAPI capture stream lints).
+- Fixed Linux formatting and unit tests for bar width, wake-word device fallback cancellation, and `codex app-server` `ETXTBSY` spawn retries.
+
 ## [0.4.0]
 
 ### Added

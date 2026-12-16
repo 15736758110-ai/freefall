@@ -38,6 +38,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.4.1" date="2026-12-15">
+      <description>
+        <p>Fixed post-merge Linux/Windows CI issues and added automatic AUR publishing with namcap-aligned packaging.</p>
+      </description>
+    </release>
     <release version="0.4.0" date="2026-12-15">
       <description>
         <p>Added native OAuth sign-in, single-instance guard and system tray, audio device pickers with hot-plug recovery, interactive confirmation prompts, session context drawer, live overlay toggle, mic meter, in-bar diagnostics, raw RGB RTC fast-path, Windows WASAPI loopback, multi-monitor selection, DXGI capture and installer packaging, and Android pinch-to-zoom gestures.</p>
