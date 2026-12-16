@@ -72,7 +72,7 @@ pub(crate) enum InputBackend {
 }
 
 fn hyprctl_dispatch_succeeded(output: &str) -> bool {
-    output.eq_ignore_ascii_case("ok")
+    output.trim().eq_ignore_ascii_case("ok")
 }
 
 pub(crate) fn select_input_backend(
@@ -578,7 +578,7 @@ impl Linux {
                         .as_deref()
                         .context("Missing Niri output name")?,
                 ])
-            } else if self.umbriel() {
+            } else if self.umbriel() || self.hyprland() {
                 self.monitor
                     .output
                     .as_deref()
@@ -655,24 +655,28 @@ impl Linux {
     }
 
     async fn dispatch(&mut self, expression: &str, legacy: &[&str]) -> Result<()> {
+        let mut lua_error = None;
         if !self.legacy_dispatch {
-            // hyprctl 0.55 prints "Invalid dispatcher" (or a Lua-config error)
-            // and still exits 0. Treat anything other than "ok" as a miss so
-            // we fall back to the hyprlang `movecursor` dispatcher.
-            if let Ok(out) = run("hyprctl", &["dispatch", expression]).await
-                && hyprctl_dispatch_succeeded(&out)
-            {
-                return Ok(());
+            // hyprctl prints "Invalid dispatcher" (or a Lua error) and still
+            // exits 0. Treat only "ok" as success so hyprlang configs fall back
+            // to the legacy dispatcher while Lua configs stay on `hl.dsp.*`.
+            match run("hyprctl", &["dispatch", expression]).await {
+                Ok(out) if hyprctl_dispatch_succeeded(&out) => return Ok(()),
+                Ok(out) if !out.is_empty() && !out.eq_ignore_ascii_case("invalid dispatcher") => {
+                    lua_error = Some(out);
+                }
+                _ => {}
             }
         }
         let mut args = vec!["dispatch"];
         args.extend_from_slice(legacy);
         let out = run("hyprctl", &args).await?;
-        ensure!(
-            hyprctl_dispatch_succeeded(&out) || out.is_empty(),
-            "hyprctl {} failed: {out}",
-            args.join(" ")
-        );
+        if !(hyprctl_dispatch_succeeded(&out) || out.is_empty()) {
+            if let Some(err) = lua_error {
+                bail!("hyprctl dispatch {expression} failed: {err}");
+            }
+            bail!("hyprctl {} failed: {out}", args.join(" "));
+        }
         self.legacy_dispatch = true;
         Ok(())
     }
@@ -2307,8 +2311,15 @@ mod tests {
     fn hyprctl_dispatch_succeeds_only_on_ok() {
         assert!(hyprctl_dispatch_succeeded("ok"));
         assert!(hyprctl_dispatch_succeeded("OK"));
+        assert!(hyprctl_dispatch_succeeded("ok\n"));
         assert!(!hyprctl_dispatch_succeeded(""));
         assert!(!hyprctl_dispatch_succeeded("Invalid dispatcher"));
+        assert!(!hyprctl_dispatch_succeeded(
+            "warning: Bad special workspace"
+        ));
+        assert!(!hyprctl_dispatch_succeeded(
+            "current config provider doesn't support dispatch"
+        ));
         assert!(!hyprctl_dispatch_succeeded(
             "eval is only supported with the lua config manager"
         ));

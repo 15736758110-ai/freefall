@@ -948,7 +948,201 @@ fn hyprland_without_ydotoold() -> Result<()> {
             "hyprctl dispatch hl.dsp.cursor.move({x=40,y=60})\n",
             "hyprctl dispatch movecursor 40 60",
         )));
+        assert_eq!(fs::read_to_string("output")?, "--output DP-1\n");
         assert!(!calls.contains("ydotool"));
+        Ok(())
+    })
+}
+
+#[test]
+fn hyprland_lua_dispatch_keeps_hl_dsp_without_legacy_fallback() -> Result<()> {
+    isolated(
+        "hyprland_lua_dispatch_keeps_hl_dsp_without_legacy_fallback",
+        async {
+            wayland_worker()?;
+            fs::write("lua-dispatch", "")?;
+            let mut desktop = Backend::open(&linux_options()).await?;
+            for cmd in [
+                json!({"type":"computer.click","x":20,"y":30}),
+                json!({"type":"computer.hotkey","name":"show_desktop"}),
+                json!({"type":"computer.hotkey","name":"space_left"}),
+                json!({"type":"computer.hotkey","name":"space_right"}),
+            ] {
+                desktop.execute(&cmd).await?;
+            }
+
+            // A Lua action warning/error must surface the Lua diagnostic and keep
+            // `legacy_dispatch` disabled for subsequent commands.
+            fs::write("lua-dispatch-reply", "warning: Bad special workspace\n")?;
+            let err = desktop
+                .execute(&json!({"type":"computer.hotkey","name":"show_desktop"}))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("warning: Bad special workspace"),
+                "{err:#}"
+            );
+            fs::remove_file("lua-dispatch-reply")?;
+            desktop
+                .execute(&json!({"type":"computer.move","x":50,"y":90}))
+                .await?;
+            desktop.reset().await?;
+
+            assert_eq!(fs::read_to_string("output")?, "--output DP-1\n");
+            assert_eq!(
+                wayland_packets()?,
+                [
+                    json!({"op":"move","x":20,"y":30,"width":1720,"height":720,"transform":"Normal"}),
+                    json!({"op":"button","code":272,"down":true}),
+                    json!({"op":"button","code":272,"down":false}),
+                    json!({"op":"move","x":50,"y":90,"width":1720,"height":720,"transform":"Normal"}),
+                ]
+            );
+            let calls = fs::read_to_string("calls")?;
+            assert!(calls.contains(concat!(
+                "freefall-wayland\n",
+                "hyprctl dispatch hl.dsp.cursor.move({x=40,y=60})\n",
+                "hyprctl dispatch hl.dsp.workspace.toggle_special()\n",
+                "hyprctl dispatch hl.dsp.focus({workspace=\"e-1\"})\n",
+                "hyprctl dispatch hl.dsp.focus({workspace=\"e+1\"})\n",
+            )));
+            assert!(calls.ends_with("hyprctl dispatch hl.dsp.cursor.move({x=100,y=180})\n"));
+            assert!(!calls.contains("movecursor"));
+            assert!(!calls.contains("workspace e-1"));
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn hyprland_hyprlang_hotkeys_fall_back_once() -> Result<()> {
+    isolated("hyprland_hyprlang_hotkeys_fall_back_once", async {
+        let mut desktop = Backend::open(&linux_options()).await?;
+        for name in ["show_desktop", "space_left", "space_right"] {
+            desktop
+                .execute(&json!({"type":"computer.hotkey","name":name}))
+                .await?;
+        }
+        desktop.reset().await?;
+        assert_eq!(
+            fs::read_to_string("calls")?,
+            concat!(
+                "hyprctl monitors -j\n",
+                "hyprctl dispatch hl.dsp.workspace.toggle_special()\n",
+                "hyprctl dispatch togglespecialworkspace\n",
+                "hyprctl dispatch workspace e-1\n",
+                "hyprctl dispatch workspace e+1\n",
+            )
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn hyprland_multi_monitor_scopes_virtual_pointer() -> Result<()> {
+    isolated("hyprland_multi_monitor_scopes_virtual_pointer", async {
+        wayland_worker()?;
+        fs::write(
+            "monitors",
+            json!([
+                {
+                    "name": "DP-1",
+                    "focused": false,
+                    "x": -1920,
+                    "y": 0,
+                    "width": 1920,
+                    "height": 1080,
+                    "scale": 1.0,
+                    "transform": 0
+                },
+                {
+                    "name": "DP-2",
+                    "focused": true,
+                    "x": 0,
+                    "y": 0,
+                    "width": 3840,
+                    "height": 2160,
+                    "scale": 1.5,
+                    "transform": 1
+                }
+            ])
+            .to_string(),
+        )?;
+
+        // Focused monitor (scaled + rotated DP-2 -> logical 1440x2560, screen 406x720)
+        // must bind freefall-wayland to DP-2 so motion_absolute maps onto DP-2's logical box.
+        let mut focused = Backend::open(&linux_options()).await?;
+        focused
+            .execute(&json!({"type":"computer.click","x":203,"y":360}))
+            .await?;
+        focused.reset().await?;
+        assert_eq!(fs::read_to_string("output")?, "--output DP-2\n");
+        assert_eq!(
+            wayland_packets()?,
+            [
+                json!({"op":"move","x":203,"y":360,"width":406,"height":720,"transform":"Normal"}),
+                json!({"op":"button","code":272,"down":true}),
+                json!({"op":"button","code":272,"down":false}),
+            ]
+        );
+        assert!(fs::read_to_string("calls")?.contains("hyprctl dispatch movecursor 720 1280\n"));
+
+        // Explicit negative-offset monitor (DP-1 -> logical 1920x1080 at (-1920, 0), screen 1280x720)
+        // must bind freefall-wayland to DP-1 and warp hyprctl into negative x coordinates.
+        fs::write("output", "")?;
+        fs::write("packets", "")?;
+        fs::write("calls", "")?;
+        let select_opts = Options::parse_from([
+            "freefall",
+            "--mode",
+            "linux",
+            "--no-overlay",
+            "--monitors",
+            "DP-1",
+        ]);
+        let mut selected = Backend::open(&select_opts).await?;
+        selected
+            .execute(&json!({"type":"computer.click","x":640,"y":360}))
+            .await?;
+        selected.reset().await?;
+        assert_eq!(fs::read_to_string("output")?, "--output DP-1\n");
+        assert_eq!(
+            wayland_packets()?,
+            [
+                json!({"op":"move","x":640,"y":360,"width":1280,"height":720,"transform":"Normal"}),
+                json!({"op":"button","code":272,"down":true}),
+                json!({"op":"button","code":272,"down":false}),
+            ]
+        );
+        assert!(fs::read_to_string("calls")?.contains("hyprctl dispatch movecursor -960 540\n"));
+
+        // `--monitors all` spans the bounding box (-1920..1440, 0..2560) = 3360x2560 (screen 946x720)
+        // and leaves freefall-wayland unbound so motion_absolute maps across the full desktop.
+        fs::write("output", "")?;
+        fs::write("packets", "")?;
+        fs::write("calls", "")?;
+        let all_opts = Options::parse_from([
+            "freefall",
+            "--mode",
+            "linux",
+            "--no-overlay",
+            "--monitors",
+            "all",
+        ]);
+        let mut all = Backend::open(&all_opts).await?;
+        all.execute(&json!({"type":"computer.click","x":473,"y":360}))
+            .await?;
+        all.reset().await?;
+        assert_eq!(fs::read_to_string("output")?, "\n");
+        assert_eq!(
+            wayland_packets()?,
+            [
+                json!({"op":"move","x":473,"y":360,"width":946,"height":720,"transform":"Normal"}),
+                json!({"op":"button","code":272,"down":true}),
+                json!({"op":"button","code":272,"down":false}),
+            ]
+        );
+        assert!(fs::read_to_string("calls")?.contains("hyprctl dispatch movecursor -240 1280\n"));
         Ok(())
     })
 }
