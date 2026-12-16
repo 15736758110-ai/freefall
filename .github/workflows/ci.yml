@@ -163,10 +163,10 @@ jobs:
         run: cargo clippy --release --locked --all-targets -- -D warnings
 
       - name: Run tests
-        run: cargo test --release --locked
+        run: cargo test --release --locked --config 'profile.release.package.freefall.opt-level=0'
 
       - name: Build release binaries
-        run: cargo build --release --locked --bins
+        run: cargo build --release --locked --bins --config 'profile.release.package.freefall.opt-level=0'
 
       - name: Validate desktop and AppStream metadata
         run: |
@@ -217,12 +217,13 @@ jobs:
 
       - name: Run tests
         shell: pwsh
-        # The renderer's runtime deadlines assume optimized image processing.
-        run: cargo test --release --locked --target x86_64-pc-windows-msvc
+        # Dependencies stay at opt-level=3 (sharing the release cache and keeping
+        # image/font rendering fast) while skipping heavy LLVM opts on freefall itself.
+        run: cargo test --release --locked --target x86_64-pc-windows-msvc --config 'profile.release.package.freefall.opt-level=0'
 
       - name: Build release binaries
         shell: pwsh
-        run: cargo build --release --locked --target x86_64-pc-windows-msvc --bin freefall --bin freefall-rtc
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc --bin freefall --bin freefall-rtc --config 'profile.release.package.freefall.opt-level=0'
 
       - name: Verify static CRT (no VC++ Redistributable imports)
         shell: pwsh
