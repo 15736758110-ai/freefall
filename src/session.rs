@@ -25,6 +25,9 @@ use crate::{
     renderer::Renderer,
 };
 
+mod planner;
+use planner::Planner;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionState {
     Disconnected,
@@ -96,6 +99,7 @@ pub struct Delivery {
     epoch: u64,
     freshness: Arc<Freshness>,
     completed: oneshot::Sender<()>,
+    sample: Option<planner::Sample>,
 }
 
 impl Delivery {
@@ -108,6 +112,9 @@ impl Delivery {
             send.await?;
             if current() {
                 self.freshness.record_delivery(self.epoch);
+                if let Some(sample) = self.sample {
+                    sample.deliver(self.epoch);
+                }
             }
         }
         let _ = self.completed.send(());
@@ -165,6 +172,7 @@ pub struct Session<'a> {
     speech: tokio::sync::Mutex<Option<Readback>>,
     disconnected: AtomicBool,
     observer: Option<mpsc::UnboundedSender<SessionEvent>>,
+    planner: Option<Box<Planner>>,
 }
 
 pub fn pair<'a>(
@@ -192,6 +200,7 @@ pub fn pair<'a>(
         speech: tokio::sync::Mutex::new(None),
         disconnected: AtomicBool::new(false),
         observer: None,
+        planner: Planner::new(opts).map(Box::new),
     };
     (
         session,
@@ -268,8 +277,14 @@ impl Session<'_> {
     }
 
     async fn event(&self, event: Value) -> Result<()> {
+        let permit = self.outgoing.reserve().await.context("Peer closed")?;
+        self.send_event(permit, event);
+        Ok(())
+    }
+
+    fn send_event(&self, permit: mpsc::Permit<'_, Packet>, event: Value) {
         self.trace.record("out", &event);
-        self.send(json!({"kind":"dc_send","event":event})).await
+        permit.send(Packet::Json(json!({"kind":"dc_send","event":event})));
     }
 
     async fn frames(&self) -> Result<()> {
@@ -312,6 +327,7 @@ impl Session<'_> {
                 continue;
             }
             let (completed, delivered) = oneshot::channel();
+            let sample = self.planner.as_ref().and_then(|p| p.sample(&frame));
             permit.send(Packet::Frame(
                 frame,
                 Delivery {
@@ -319,6 +335,7 @@ impl Session<'_> {
                     revision,
                     freshness: self.freshness.clone(),
                     completed,
+                    sample,
                 },
             ));
             // Dropping an obsolete or failed packet also frees the producer.
@@ -348,6 +365,19 @@ impl Session<'_> {
                 }
                 "fatal" => bail!("{}", packet["message"].as_str().unwrap_or("Media error")),
                 "dc_open" => self.trace.record("channel", &json!({"state":"open"})),
+                "submit_text"
+                    if self.opts.transport() == Transport::Chrome
+                        && self.planner.is_some()
+                        && *self.ready.borrow() =>
+                {
+                    if let Some(text) = packet["text"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.submit_text(text).await?;
+                    }
+                }
                 "dc_closed" => {
                     self.trace.record("channel", &json!({"state":"closed"}));
                     self.disconnected("Data channel closed");
@@ -404,29 +434,46 @@ impl Session<'_> {
                         }
                         "computer.commands" => Command::RemoteBatch { event, ingress },
                         "annotations.clear" => Command::RemoteClear { ingress },
-                        "computer.label.updated" => Command::Status {
-                            text: ["title", "text", "label"]
+                        "computer.label.updated" => {
+                            let text = ["title", "text", "label"]
                                 .iter()
                                 .find_map(|k| event[*k].as_str())
-                                .unwrap_or_default()
-                                .to_owned(),
-                            tone: Tone::Info,
-                        },
-                        "computer.safety.started" => Command::Status {
-                            text: "Safety check…".into(),
-                            tone: Tone::Warning,
-                        },
-                        "computer.safety.finished" if event["outcome"] == "blocked" => {
-                            let why = event["explanation"].as_str().unwrap_or("Action blocked");
+                                .unwrap_or_default();
+                            if let Some(planner) = &self.planner {
+                                planner.label(text);
+                            }
                             Command::Status {
-                                text: format!("Blocked: {why}"),
-                                tone: Tone::Error,
+                                text: text.to_owned(),
+                                tone: Tone::Info,
                             }
                         }
-                        "computer.safety.finished" => Command::Status {
-                            text: String::new(),
-                            tone: Tone::Info,
-                        },
+                        "computer.safety.started" => {
+                            if let Some(planner) = &self.planner {
+                                planner.safety_started();
+                            }
+                            Command::Status {
+                                text: "Safety check…".into(),
+                                tone: Tone::Warning,
+                            }
+                        }
+                        "computer.safety.finished" => {
+                            let blocked = event["outcome"] == "blocked";
+                            if let Some(planner) = &self.planner {
+                                planner.safety_finished(blocked);
+                            }
+                            if blocked {
+                                let why = event["explanation"].as_str().unwrap_or("Action blocked");
+                                Command::Status {
+                                    text: format!("Blocked: {why}"),
+                                    tone: Tone::Error,
+                                }
+                            } else {
+                                Command::Status {
+                                    text: String::new(),
+                                    tone: Tone::Info,
+                                }
+                            }
+                        }
                         _ => continue,
                     };
                     ensure!(
@@ -516,6 +563,13 @@ impl Session<'_> {
                             authorized.map(|_| false)
                         };
                         results.push(protocol::result(id, self.start, result.is_ok()));
+                        if let Some(planner) = &self.planner {
+                            if stop {
+                                planner.pause(true);
+                            }
+                            let reply_text = if reply { cmd["text"].as_str() } else { None };
+                            planner.command(result.is_ok(), reply_text);
+                        }
                         match (result, action) {
                             (Err(e), _) => {
                                 let message = format!("{kind}: {e:#}");
@@ -589,8 +643,7 @@ impl Session<'_> {
                     );
                     if !steered && backend.step == 2 && !self.opts.steer_on_step2.is_empty() {
                         steered = true;
-                        self.event(protocol::text_event(&self.opts.steer_on_step2))
-                            .await?;
+                        self.submit_text(&self.opts.steer_on_step2).await?;
                     }
                     if stop || self.opts.sandbox_task() && backend.step == 3 {
                         if stop {
@@ -675,7 +728,7 @@ impl Session<'_> {
                             _ => eprintln!("[OVERLAY] Usage: /overlay on | /overlay off"),
                         }
                     } else {
-                        self.event(protocol::text_event(text)).await?;
+                        self.submit_text(text).await?;
                     }
                 }
             }
@@ -732,7 +785,7 @@ impl Session<'_> {
                     if !*ready.borrow() && ready.wait_for(|r| *r).await.is_err() {
                         break;
                     }
-                    self.event(protocol::text_event(trimmed)).await?;
+                    self.submit_text(trimmed).await?;
                 }
             }
         }
@@ -766,6 +819,7 @@ impl Session<'_> {
         let control_renderer = renderer.clone();
         let screen = backend.screen;
         let has_control = control.is_some();
+        let planning = self.planner.as_ref().map(|p| Box::pin(p.run(&self)));
         let control_fut = async {
             match control {
                 Some(rx) => self.control(rx, control_renderer, screen).await,
@@ -776,6 +830,7 @@ impl Session<'_> {
             result = self.receive(input, send) => result,
             result = self.commands(backend,commands) => result,
             result = self.frames() => result,
+            Some(result) = futures_util::future::OptionFuture::from(planning) => result,
             result = self.startup(), if self.opts.transport()==Transport::Rust => result,
             result = self.terminal(renderer), if self.opts.interactive => result,
             result = control_fut, if has_control => result,
@@ -1199,6 +1254,7 @@ mod tests {
                     epoch,
                     revision: session.freshness.capture.banner_revision(),
                     completed,
+                    sample: None,
                     freshness: session.freshness.clone(),
                 },
                 wait,

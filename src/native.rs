@@ -56,6 +56,7 @@ async fn handshake(
     backend: &Backend,
     worker: &mut Worker,
     trace: &Trace,
+    planner: Option<protocol::PlannerClient>,
 ) -> Result<()> {
     let mut config = json!({"mic":opts.mic(),"play":opts.play_audio(),"input":opts.audio_input,"output":opts.audio_output});
     if opts.system_audio() {
@@ -71,7 +72,8 @@ async fn handshake(
     ensure!(offer["kind"] == "offer", "Expected a WebRTC offer");
     let sdp = offer["sdp"].as_str().context("Missing offer SDP")?;
     let (status, answer) =
-        protocol::signal(opts, backend.screen, &backend.capture, trace, sdp).await?;
+        protocol::signal_with_planner(opts, backend.screen, &backend.capture, trace, sdp, planner)
+            .await?;
     ensure!(status.is_success(), "Skydive offer failed (HTTP {status})");
     send(
         worker.stdin()?,
@@ -112,7 +114,14 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
     let mut interrupted = false;
     let result = {
         let exchange = async {
-            handshake(opts, &backend, &mut worker, &trace).await?;
+            handshake(
+                opts,
+                &backend,
+                &mut worker,
+                &trace,
+                session.planner_client(),
+            )
+            .await?;
             let stdin = worker.writer.take().context("Media input closed")?;
             // Finish writing any in-flight packet before closing the pipe.
             writer = Some(tokio::spawn(write(stdin, peer.outgoing)));
@@ -249,7 +258,14 @@ pub async fn run_controlled(
 
     let result = {
         let exchange = async {
-            handshake(opts, &backend, &mut worker, &trace).await?;
+            handshake(
+                opts,
+                &backend,
+                &mut worker,
+                &trace,
+                session.planner_client(),
+            )
+            .await?;
             let stdin = worker.writer.take().context("Media input closed")?;
             writer = Some(tokio::spawn(write(stdin, peer.outgoing)));
             tokio::select! {

@@ -22,6 +22,46 @@ pub const DEFAULT_REASONING_EFFORT: &str = "low";
 pub const DEFAULT_FPS: f64 = 10.0;
 pub const DEFAULT_MIC: bool = true;
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PlannerConfig {
+    pub enabled: bool,
+    pub model: String,
+    pub interval_seconds: u64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub instructions: String,
+}
+
+impl Default for PlannerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model: "gpt-6.3-astra".into(),
+            interval_seconds: 15,
+            instructions: String::new(),
+        }
+    }
+}
+
+impl PlannerConfig {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.model.is_empty()
+                && self.model.len() <= 128
+                && !self
+                    .model
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace()),
+            "Use a non-empty planner model name without spaces"
+        );
+        ensure!(
+            (5..=3600).contains(&self.interval_seconds),
+            "Use a planner interval between 5 and 3600 seconds"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigFormat {
     Toml,
@@ -137,6 +177,8 @@ pub struct ConfigFile {
     pub context: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wake_word: Option<WakeWordSetting>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub planner: Option<PlannerConfig>,
     #[serde(skip_serializing_if = "Actions::is_empty")]
     pub(crate) actions: Actions,
 }
@@ -179,6 +221,9 @@ impl ConfigFile {
             );
         }
         self.resolved_wake_config().validate()?;
+        if let Some(planner) = &self.planner {
+            planner.validate()?;
+        }
         Ok(())
     }
 
@@ -452,6 +497,11 @@ mod tests {
             timeout: Some(120.0),
             context: Some("Be brief.".into()),
             wake_word: None,
+            planner: Some(PlannerConfig {
+                enabled: true,
+                instructions: "Keep the queue moving.".into(),
+                ..Default::default()
+            }),
             actions: Actions::default(),
         };
         cfg.set_wake_config(&WakeConfig {

@@ -56,12 +56,16 @@ fn page(opts: &Options, screen: Screen) -> String {
     if opts.mode != Mode::Sandbox && screen.ink && opts.has_local_actions() {
         target.push_str(" · @ff actions");
     }
+    if opts.planner_enabled() {
+        target.push_str(" · Planner");
+    }
     include_str!("ui.html")
         .replace("@WIDTH@", &screen.width.to_string())
         .replace("@HEIGHT@", &screen.height.to_string())
         .replace("@TARGET@", &target)
         .replace("@MIC@", &opts.ui.to_string())
         .replace("@AUTO@", &connect.to_string())
+        .replace("@PLANNER@", &opts.planner_enabled().to_string())
         .replace("@INK@", if screen.ink { "" } else { "disabled" })
         .replace(
             "@PREVIEW@",
@@ -75,6 +79,7 @@ struct OfferSlot {
     id: Uuid,
     cancel: CancellationToken,
     used: bool,
+    planner: Option<protocol::PlannerClient>,
 }
 
 struct App {
@@ -171,19 +176,19 @@ struct Offer {
 
 async fn offer(State(app): State<Shared>, Json(body): Json<Offer>) -> Result<Response, StatusCode> {
     let id = Uuid::parse_str(&body.id).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let cancel = {
+    let (cancel, planner) = {
         let mut active = app.active.lock().unwrap();
         let slot = active
             .as_mut()
             .filter(|s| s.id == id && !s.used)
             .ok_or(StatusCode::CONFLICT)?;
         slot.used = true;
-        slot.cancel.clone()
+        (slot.cancel.clone(), slot.planner.take())
     };
     let reply = tokio::select! {
         biased;
         _ = cancel.cancelled()=>return Err(StatusCode::GONE),
-        result = protocol::signal(&app.opts,app.screen,&app.capture,&app.trace,&body.sdp)=>result,
+        result = protocol::signal_with_planner(&app.opts,app.screen,&app.capture,&app.trace,&body.sdp,planner)=>result,
     };
     match reply {
         Ok((status, sdp)) if status.is_success() => {
@@ -312,6 +317,11 @@ async fn connection(
 ) {
     let (mut sink, stream) = socket.split();
     let (session, events, peer) = session::pair(&app.opts, &app.trace, &backend.capture);
+    if let Some(planner) = session.planner_client()
+        && let Some(slot) = app.active.lock().unwrap().as_mut()
+    {
+        slot.planner = Some(planner);
+    }
     let mut reason = "Disconnected";
     let mut code = 1000;
     let limit = async {
@@ -401,6 +411,7 @@ async fn upgrade(
         id,
         cancel: app.stop.child_token(),
         used: false,
+        planner: None,
     });
     let lease = Lease(app.clone(), id);
     Ok(ws
@@ -541,6 +552,7 @@ mod tests {
                     id: Uuid::new_v4(),
                     cancel: CancellationToken::new(),
                     used: false,
+                    planner: None,
                 });
                 assert!(matches!(
                     futures_util::poll!(Box::pin(update_overlay(&app, false))),
