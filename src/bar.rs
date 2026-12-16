@@ -32,19 +32,22 @@ use crate::{
     },
     brand,
     config::{
-        ConfigFile, PlannerConfig, REASONING_EFFORTS, WakeWordSetting, WakeWordTable,
-        default_state_dir, display_path, format_argv, parse_argv, resolve_load_path,
+        ConfigFile, PLANNER_INTERVAL, PlannerConfig, REASONING_EFFORTS, ReviewChange,
+        WakeWordSetting, WakeWordTable, default_state_dir, display_path, format_argv, parse_argv,
+        resolve_load_path,
     },
     demo,
     ink::Tone,
     options::{BarTheme, Mode, Monitors, Options, PortalInputMode, WakeConfig},
     protocol::{ProbeReport, ProbeSeverity, Screen, Trace},
     renderer::Renderer,
-    session::{ConfirmRequest, ConnectionState, ControlCommand, SessionEvent},
+    session::{ConfirmRequest, ConnectionState, ControlCommand, PlannerStatus, SessionEvent},
     single_instance::{self, AcquireOutcome},
     tray::{TrayCommand, TrayHandle, TrayState},
     wake::{Chime, WakeEvent, WakeHandle, WakeKind, WakePhase, play_chime},
 };
+
+mod planner;
 
 pub const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(800);
 pub const BAR_STATE_FILE_NAME: &str = "bar-state.json";
@@ -535,6 +538,7 @@ pub enum BarAction {
     EmergencyStop,
     SetWakeWord(bool),
     ApplyConfig(Box<ConfigFile>),
+    PlannerReview(ReviewChange),
     RefreshAudioDevices,
     UpdatePrefs {
         system_audio: bool,
@@ -1155,6 +1159,14 @@ enum BarEvent {
     LayerShellSupport(bool),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarPane {
+    Context,
+    Planner,
+    Log,
+    Settings,
+}
+
 /// Pure, UI-independent state machine for the floating control bar.
 #[derive(Debug)]
 pub struct BarState {
@@ -1167,6 +1179,8 @@ pub struct BarState {
     pub bar_visible: bool,
     pub close_to_tray: bool,
     pub prompt_draft: String,
+    live_planner: Option<bool>,
+    planner_status: Option<PlannerStatus>,
     pub mic: bool,
     pub live_mic: Option<bool>,
     pub mic_level: f32,
@@ -1180,13 +1194,11 @@ pub struct BarState {
     pub windows_monitors: Vec<WindowsMonitorInfo>,
     pub status_line: String,
     pub status_tone: Tone,
-    pub context_open: bool,
+    pub pane: Option<BarPane>,
     pub session_context: String,
     pub clear_context_on_disconnect: bool,
     pub applied_session_context: Option<String>,
     pub pending_confirm: Option<ConfirmRequest>,
-    pub log_open: bool,
-    pub settings_open: bool,
     pub settings: SettingsEditor,
     pub diagnostics: DiagnosticsState,
     pub audio_devices: AudioDeviceList,
@@ -1229,6 +1241,8 @@ impl BarState {
             bar_visible: true,
             close_to_tray,
             prompt_draft,
+            live_planner: None,
+            planner_status: None,
             mic,
             live_mic: None,
             mic_level: 0.0,
@@ -1242,13 +1256,11 @@ impl BarState {
             windows_monitors: Vec::new(),
             status_line,
             status_tone: Tone::Info,
-            context_open: false,
+            pane: None,
             session_context: String::new(),
             clear_context_on_disconnect: false,
             applied_session_context: None,
             pending_confirm: None,
-            log_open: false,
-            settings_open: false,
             settings,
             diagnostics: DiagnosticsState::default(),
             audio_devices: AudioDeviceList::default(),
@@ -1266,12 +1278,13 @@ impl BarState {
     }
 
     pub fn apply_saved_config(&mut self, cfg: &ConfigFile) -> BarAction {
+        let prev_text_only = self.base_opts.planner_text_only();
         let prev_mic = self.base_opts.mic();
         let prev_system_audio = self.base_opts.system_audio();
         let prev_overlay = self.base_opts.overlay() && self.base_opts.mode != Mode::Android;
         let prev_hyprland_bindings = self.base_opts.share_hyprland_bindings();
         let prev_monitors = self.base_opts.monitors();
-        let prev_wake = self.base_opts.wake_config();
+        let mut prev_wake = self.base_opts.wake_config();
         let prev_mic_device = self.base_opts.mic_device();
 
         self.base_opts.apply_config(cfg);
@@ -1285,13 +1298,17 @@ impl BarState {
         let new_wake = self.base_opts.wake_config();
         let new_mic_device = self.base_opts.mic_device();
 
+        let audio_defaults_changed = prev_text_only != self.base_opts.planner_text_only();
+        if audio_defaults_changed {
+            prev_wake.enabled = self.wake_word;
+        }
+        if audio_defaults_changed || (!self.is_active() && new_mic != prev_mic) {
+            self.mic = new_mic;
+        }
+        if audio_defaults_changed || (!self.is_active() && new_system_audio != prev_system_audio) {
+            self.system_audio = new_system_audio;
+        }
         if !self.is_active() {
-            if new_mic != prev_mic {
-                self.mic = new_mic;
-            }
-            if new_system_audio != prev_system_audio {
-                self.system_audio = new_system_audio;
-            }
             if new_overlay != prev_overlay {
                 self.overlay = new_overlay;
             }
@@ -1396,7 +1413,12 @@ impl BarState {
             && let Some(on) = self.live_mic
         {
             let next = !on;
-            self.mic = next;
+            if self
+                .live_planner
+                .is_none_or(|live| live == self.base_opts.planner_enabled())
+            {
+                self.mic = next;
+            }
             self.live_mic = Some(next);
             if !next {
                 self.mic_level = 0.0;
@@ -1681,6 +1703,8 @@ impl BarState {
     }
 
     fn on_session_disconnected(&mut self, was_active: bool) {
+        self.live_planner = None;
+        self.planner_status = None;
         self.applied_session_context = None;
         if was_active && self.clear_context_on_disconnect && !self.session_context.is_empty() {
             self.session_context.clear();
@@ -1788,6 +1812,7 @@ impl BarState {
         };
         let session_context = self.normalized_session_context();
         self.connection = ConnectionState::Connecting;
+        self.live_planner = Some(self.base_opts.planner_enabled());
         self.applied_session_context = Some(session_context.clone().unwrap_or_default());
         self.live_overlay = None;
         self.mic_level = 0.0;
@@ -1893,6 +1918,8 @@ impl BarState {
                 self.connection = state;
                 match state {
                     ConnectionState::Connecting => {
+                        self.live_planner
+                            .get_or_insert(self.base_opts.planner_enabled());
                         if self.applied_session_context.is_none() {
                             self.applied_session_context =
                                 Some(self.session_context.trim().to_owned());
@@ -1974,6 +2001,23 @@ impl BarState {
                 self.status_line = text.clone();
                 self.status_tone = Tone::Info;
                 self.push_log(LogKind::Reply, text);
+            }
+            SessionEvent::Planner(status) => {
+                self.push_log(LogKind::Reply, format!("[PLANNER] {}", status.text));
+                self.planner_status = Some(status);
+            }
+            SessionEvent::PlannerActivity(activity) => {
+                if let Some(status) = &mut self.planner_status {
+                    status.activity = Some(activity);
+                }
+            }
+            SessionEvent::PlannerReview(change) => {
+                if let Some(status) = &mut self.planner_status {
+                    match change {
+                        ReviewChange::IntervalSeconds(seconds) => status.interval_seconds = seconds,
+                        ReviewChange::ReviewOnReport(enabled) => status.review_on_report = enabled,
+                    }
+                }
             }
             SessionEvent::Log(line) => {
                 let kind = if line.contains("error") || line.contains("failed") {
@@ -2851,16 +2895,39 @@ fn spawn_driver(
                                 );
                             }
                         }
+                        BarAction::PlannerReview(change) => {
+                            if let Some(session) = &active {
+                                let _ = session.control.send(ControlCommand::PlannerReview(change)).await;
+                            }
+                        }
                         BarAction::ApplyConfig(cfg) => {
+                            let prev_text_only = base_opts.planner_text_only();
                             let prev_overlay =
                                 base_opts.overlay() && base_opts.mode != Mode::Android;
                             let prev_system_audio = base_opts.system_audio();
                             let prev_hyprland_bindings = base_opts.share_hyprland_bindings();
                             let prev_monitors = base_opts.monitors();
-                            let prev_wake = wake_cfg.clone();
+                            let mut prev_wake = wake_cfg.clone();
                             let prev_mic_device = base_opts.mic_device();
                             #[cfg(target_os = "linux")]
                             let old_typewriter = base_opts.typewriter_enabled();
+                            if let Some(session) = &active
+                                && base_opts.loaded_config.planner != cfg.planner
+                            {
+                                let defaults = PlannerConfig::default();
+                                let previous = base_opts.loaded_config.planner.as_ref().unwrap_or(&defaults);
+                                let next = cfg.planner.as_ref().unwrap_or(&defaults);
+                                if previous.interval_seconds != next.interval_seconds {
+                                    let _ = session.control.send(ControlCommand::PlannerReview(
+                                        ReviewChange::IntervalSeconds(next.interval_seconds)
+                                    )).await;
+                                }
+                                if previous.review_on_report != next.review_on_report {
+                                    let _ = session.control.send(ControlCommand::PlannerReview(
+                                        ReviewChange::ReviewOnReport(next.review_on_report)
+                                    )).await;
+                                }
+                            }
                             base_opts.apply_config(&cfg);
                             #[cfg(target_os = "linux")]
                             if old_typewriter != base_opts.typewriter_enabled()
@@ -2885,12 +2952,16 @@ fn spawn_driver(
                             let new_mic_device = base_opts.mic_device();
                             wake_cfg = base_opts.wake_config();
 
+                            let audio_defaults_changed = prev_text_only != base_opts.planner_text_only();
+                            if audio_defaults_changed {
+                                prev_wake.enabled = wake.is_some();
+                            }
+                            if audio_defaults_changed || (active.is_none() && new_system_audio != prev_system_audio) {
+                                prefs.system_audio = new_system_audio;
+                            }
                             if active.is_none() {
                                 if new_overlay != prev_overlay {
                                     prefs.overlay = new_overlay;
-                                }
-                                if new_system_audio != prev_system_audio {
-                                    prefs.system_audio = new_system_audio;
                                 }
                                 if new_hyprland_bindings != prev_hyprland_bindings {
                                     prefs.hyprland_bindings = new_hyprland_bindings;
@@ -3436,11 +3507,22 @@ impl BarApp {
         send_clicked: bool,
     ) -> egui::Response {
         let p = self.palette;
-        let hint = if !self.state.is_active() && self.state.base_opts.planner_enabled() {
+        let hint = if self
+            .state
+            .planner_status
+            .as_ref()
+            .is_some_and(|s| s.awaiting_reply)
+        {
+            "Answer the planner…"
+        } else if self
+            .state
+            .live_planner
+            .unwrap_or_else(|| self.state.base_opts.planner_enabled())
+        {
             if self.state.expanded {
-                "Ask Skydive with the planner… (uses additional Codex quota)"
+                "Goal or correction for the planner… (uses additional Codex quota)"
             } else {
-                "With planner…"
+                "Tell the planner…"
             }
         } else {
             hint
@@ -3462,26 +3544,16 @@ impl BarApp {
         input
     }
 
-    fn toggle_context_drawer(&mut self, ctx: &egui::Context) {
-        if self.state.settings_open {
+    fn set_pane(&mut self, ctx: &egui::Context, pane: Option<BarPane>) {
+        if self.state.pane != pane {
             self.flush_settings(ctx);
-            self.state.settings_open = false;
+            self.state.pane = pane;
         }
-        self.state.context_open = !self.state.context_open;
-        if self.state.context_open {
-            self.state.log_open = false;
-        }
+        ctx.request_repaint();
     }
 
-    fn open_context_drawer(&mut self, ctx: &egui::Context) {
-        if self.state.settings_open {
-            self.flush_settings(ctx);
-            self.state.settings_open = false;
-        }
-        self.state.log_open = false;
-        self.state.context_open = true;
-        self.state.expanded = true;
-        ctx.request_repaint();
+    fn toggle_pane(&mut self, ctx: &egui::Context, pane: BarPane) {
+        self.set_pane(ctx, (self.state.pane != Some(pane)).then_some(pane));
     }
 
     fn context_badge_tooltip(&self) -> String {
@@ -3618,7 +3690,8 @@ impl BarApp {
                 )
                 .on_hover_text(self.context_badge_tooltip());
                 if badge.clicked() {
-                    self.open_context_drawer(ctx);
+                    self.state.expanded = true;
+                    self.set_pane(ctx, Some(BarPane::Context));
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -3649,6 +3722,7 @@ impl BarApp {
         } else if let Some(status) = self.status_text(now) {
             ui.add(egui::Label::new(status).truncate());
         }
+        self.planner_controls(ui);
         if self.state.sign_in.is_visible() {
             self.sign_in_panel_ui(ui, ctx, now);
         }
@@ -3688,8 +3762,7 @@ impl BarApp {
         let resp = button(ui, &label, tint, lead, true, ButtonSpec::GHOST).on_hover_text(hint);
         if resp.clicked() {
             self.state.settings.tab = SettingsTab::Account;
-            self.state.settings_open = true;
-            self.state.log_open = false;
+            self.set_pane(ui.ctx(), Some(BarPane::Settings));
         }
         Some(resp.rect.left())
     }
@@ -3972,7 +4045,7 @@ impl BarApp {
                 .on_hover_text(self.context_badge_tooltip());
                 drag_left = badge.rect.right();
                 if badge.clicked() {
-                    self.toggle_context_drawer(ctx);
+                    self.toggle_pane(ctx, BarPane::Context);
                 }
             }
             let drag_right = ui
@@ -4012,6 +4085,9 @@ impl BarApp {
             });
         });
 
+        if self.state.pane != Some(BarPane::Planner) {
+            self.planner_controls(ui);
+        }
         let session_running = self.state.is_active();
         let wake_cfg = self.state.base_opts.wake_config();
         let wake_hint = format!(
@@ -4180,7 +4256,7 @@ impl BarApp {
             let ctx_dirty = self.state.session_context_dirty();
             let context_tint = if ctx_dirty {
                 p.warning_tint()
-            } else if self.state.context_open || has_ctx {
+            } else if self.state.pane == Some(BarPane::Context) || has_ctx {
                 p.accent_tint()
             } else {
                 p.ghost_tint()
@@ -4190,7 +4266,7 @@ impl BarApp {
                 "Context",
                 context_tint,
                 Lead::Chevron {
-                    open: self.state.context_open,
+                    open: self.state.pane == Some(BarPane::Context),
                 },
                 true,
                 ButtonSpec::GHOST,
@@ -4207,59 +4283,42 @@ impl BarApp {
                 );
             }
             if context_btn.clicked() {
-                self.toggle_context_drawer(ctx);
+                self.toggle_pane(ctx, BarPane::Context);
             }
 
-            let count = self.state.logs.len();
-            let drawer = button(
-                ui,
-                &format!("Log ({count})"),
-                if self.state.log_open {
-                    p.accent_tint()
-                } else {
-                    p.ghost_tint()
-                },
-                Lead::Chevron {
-                    open: self.state.log_open,
-                },
-                true,
-                ButtonSpec::GHOST,
-            );
-            if drawer.clicked() {
-                self.state.log_open = !self.state.log_open;
-                if self.state.log_open {
-                    self.state.context_open = false;
-                    if self.state.settings_open {
-                        self.flush_settings(ctx);
-                        self.state.settings_open = false;
-                    }
-                }
-            }
-
-            let settings_tint = if self.state.settings_open {
-                p.accent_tint()
-            } else {
-                p.ghost_tint()
-            };
-            let settings_btn = button(
-                ui,
-                "Settings",
-                settings_tint,
-                Lead::Chevron {
-                    open: self.state.settings_open,
-                },
-                true,
-                ButtonSpec::GHOST,
-            )
-            .on_hover_text("Edit defaults automatically saved to config.toml");
-            if settings_btn.clicked() {
-                if self.state.settings_open {
-                    self.flush_settings(ctx);
-                }
-                self.state.settings_open = !self.state.settings_open;
-                if self.state.settings_open {
-                    self.state.log_open = false;
-                    self.state.context_open = false;
+            let log_label = format!("Log ({})", self.state.logs.len());
+            for (pane, label, hint) in [
+                (
+                    BarPane::Planner,
+                    "Planner",
+                    "Direct Skydive, read reports and adjust reviews",
+                ),
+                (BarPane::Log, log_label.as_str(), "Open the session log"),
+                (
+                    BarPane::Settings,
+                    "Settings",
+                    "Edit defaults saved to config.toml",
+                ),
+            ] {
+                let open = self.state.pane == Some(pane);
+                let tint =
+                    if open || (pane == BarPane::Planner && self.state.planner_status.is_some()) {
+                        p.accent_tint()
+                    } else {
+                        p.ghost_tint()
+                    };
+                if button(
+                    ui,
+                    label,
+                    tint,
+                    Lead::Chevron { open },
+                    true,
+                    ButtonSpec::GHOST,
+                )
+                .on_hover_text(hint)
+                .clicked()
+                {
+                    self.toggle_pane(ctx, pane);
                 }
             }
 
@@ -4277,16 +4336,12 @@ impl BarApp {
             });
         });
 
-        if self.state.context_open {
-            self.context_ui(ui, ctx);
-        }
-
-        if self.state.log_open {
-            self.log_drawer_ui(ui, ctx, now);
-        }
-
-        if self.state.settings_open {
-            self.settings_ui(ui, ctx, now);
+        match self.state.pane {
+            Some(BarPane::Context) => self.context_ui(ui, ctx),
+            Some(BarPane::Planner) => self.planner_pane_ui(ui, ctx, now),
+            Some(BarPane::Log) => self.log_drawer_ui(ui, ctx, now),
+            Some(BarPane::Settings) => self.settings_ui(ui, ctx, now),
+            None => {}
         }
     }
 
@@ -4407,7 +4462,7 @@ impl BarApp {
                                 ButtonSpec::CHIP,
                             )
                             .on_hover_text(
-                                "Send these updated session notes into the active Skydive session now",
+                                "Apply these notes now. In planner mode they go to the parent.",
                             );
                             if inject_btn.clicked() {
                                 inject_clicked = true;
@@ -5115,65 +5170,6 @@ impl BarApp {
         if ctx_resp.lost_focus() && s.dirty_since.is_some() {
             *save_immediate = true;
         }
-    }
-
-    fn settings_planner_tab(
-        &mut self,
-        ui: &mut egui::Ui,
-        p: &Palette,
-        save_immediate: &mut bool,
-        mark_debounced: &mut bool,
-    ) {
-        let planner = &mut self.state.settings.planner;
-        ui.label(RichText::new("A second Codex model reviews shared frames and task progress to guide Skydive. Each review uses additional account quota.").size(12.5).color(p.text));
-        ui.horizontal(|ui| {
-            if toggle_chip(
-                ui,
-                p,
-                &mut planner.enabled,
-                "Enable for typed goals",
-                true,
-                false,
-            )
-            .clicked()
-            {
-                *save_immediate = true;
-            }
-            ui.label(
-                RichText::new("Changes apply on the next connection.")
-                    .size(12.0)
-                    .color(p.muted),
-            );
-        });
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Model").size(12.0).color(p.muted));
-            *mark_debounced |= ui
-                .add(TextEdit::singleline(&mut planner.model).desired_width(175.0))
-                .changed();
-            ui.label(RichText::new("Review every").size(12.0).color(p.muted));
-            *mark_debounced |= ui
-                .add(
-                    egui::DragValue::new(&mut planner.interval_seconds)
-                        .range(5..=3600)
-                        .suffix(" s"),
-                )
-                .changed();
-        });
-        ui.label(
-            RichText::new("Strategy notes for the planner")
-                .size(12.0)
-                .color(p.muted),
-        );
-        *mark_debounced |= ui
-            .add(
-                TextEdit::multiline(&mut planner.instructions)
-                    .font(FontId::proportional(12.5))
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("Priorities, milestones or lessons from earlier attempts…"),
-            )
-            .changed();
-        ui.label(RichText::new("During a session, type /planner pause or /planner resume. Open Log to see guidance.").size(12.0).color(p.muted));
     }
 
     fn settings_account_tab(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -6890,6 +6886,11 @@ impl eframe::App for BarApp {
             expanded_bar_width(self.state.base_opts.mode)
         } else if self.prompt_open
             || self.state.pending_confirm.is_some()
+            || self
+                .state
+                .planner_status
+                .as_ref()
+                .is_some_and(|s| s.awaiting_reply)
             || self.state.sign_in.is_visible()
         {
             BAR_WIDTH_COLLAPSED
@@ -7669,6 +7670,71 @@ mod tests {
     }
 
     #[test]
+    fn planner_timing_updates_leave_the_last_answer_visible() {
+        let mut state = BarState::new(Options::parse_from(["freefall", "--bar", "--planner"]));
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        state.apply_event(SessionEvent::Planner(PlannerStatus {
+            model: "test".into(),
+            activity: None,
+            text: "Finished — Blue selected".into(),
+            paused: false,
+            awaiting_reply: false,
+            interval_seconds: 15,
+            review_on_report: true,
+        }));
+        state.apply_event(SessionEvent::PlannerReview(ReviewChange::IntervalSeconds(
+            60,
+        )));
+        state.apply_event(SessionEvent::PlannerReview(ReviewChange::ReviewOnReport(
+            false,
+        )));
+        let status = state.planner_status.unwrap();
+        assert_eq!(status.text, "Finished — Blue selected");
+        assert_eq!(status.interval_seconds, 60);
+        assert!(!status.review_on_report);
+    }
+
+    #[test]
+    fn enabling_planner_resets_audio_for_the_next_connection_only() {
+        let mut opts = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
+        let mut cfg = ConfigFile {
+            mic: Some(true),
+            system_audio: Some(true),
+            ..Default::default()
+        };
+        opts.apply_config(&cfg);
+        let mut state = BarState::new(opts);
+        state.toggle_wake_word(true);
+        state.connect_action();
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        state.live_mic = Some(true);
+        cfg.planner = Some(PlannerConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        state.apply_saved_config(&cfg);
+        assert_eq!(state.live_planner, Some(false));
+        assert!(state.mic_on());
+        assert!(!state.wake_word);
+        assert_eq!(state.toggle_mic(), Some(BarAction::SetMic(false)));
+        assert_eq!(state.toggle_mic(), Some(BarAction::SetMic(true)));
+        state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+        assert!(!state.mic_on() && !state.system_audio);
+        assert!(matches!(
+            state.connect_action(),
+            Some(BarAction::Connect {
+                mic: false,
+                system_audio: false,
+                ..
+            })
+        ));
+        assert_eq!(state.live_planner, Some(true));
+        state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+        state.toggle_mic();
+        assert!(state.session_options(None).mic());
+    }
+
+    #[test]
     fn planner_edits_save_independently_of_one_time_overrides() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut opts = Options::parse_from([
@@ -7687,6 +7753,7 @@ mod tests {
         assert!(state.settings.to_config_file()?.planner.is_none());
         state.settings.planner.enabled = true;
         state.settings.planner.interval_seconds = 8;
+        state.settings.planner.review_on_report = false;
         state.settings.planner.instructions = "Watch the clock".into();
         let saved = state.settings.save_now().expect("valid planner settings");
         state.apply_saved_config(&saved);

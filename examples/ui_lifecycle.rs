@@ -66,7 +66,7 @@ async function disconnect(s, waitForClose = true) {
   check(s.tracks.every(t => t.readyState === 'ended'), 'Media still active');
   if (waitForClose) await until(() => s.ws.readyState === WebSocket.CLOSED, 'socket close');
 }
-async function checkStop() {
+async function checkStop(reconnected = false) {
   const peer = new RTCPeerConnection();
   const channel = peer.createDataChannel('', {negotiated:true, id:0, ordered:true});
   const originalFetch = window.fetch;
@@ -88,20 +88,69 @@ async function checkStop() {
     const messages = [];
     channel.onmessage = event => messages.push(JSON.parse(event.data));
     if (PLANNER) {
-      el('promptInput').value = '/planner pause';
-      el('sendBtn').click();
-      await until(() => el('log').textContent.includes('[PLANNER] Paused.'), 'local planner pause');
+      await until(() => !el('plannerPanel').hidden, 'planner controls');
+      const field = el('plannerInterval');
+      const reports = el('plannerReports');
+      const expand = el('plannerExpand'), details = el('plannerDetails'), activity = el('plannerActivity');
+      check(!details.hidden && !activity.children.length && el('plannerModel').textContent, 'Stale planner pane');
+      check(field.valueAsNumber === (reconnected ? 42 : 15), 'Wrong initial review interval');
+      check(reports.checked === !reconnected, 'Wrong initial report timing');
+      if (!reconnected) {
+        field.value = '1';
+        field.dispatchEvent(new Event('change'));
+        check(field.valueAsNumber === 15 && el('plannerSettingError').textContent, 'Invalid interval accepted');
+        field.value = '42';
+        field.dispatchEvent(new Event('change'));
+        await until(() => s.plannerInterval === 42, 'live review interval');
+        reports.click();
+        await until(() => s.plannerReports === false, 'fixed review timing');
+        check(!el('plannerSettingError').textContent, 'Unexpected settings error');
+      }
+      expand.click();
+      check(details.hidden && expand.getAttribute('aria-expanded') === 'false', 'Planner did not collapse');
+      s.ws.dispatchEvent(new MessageEvent('message', {data:JSON.stringify({
+        kind:'planner_activity', activity:{
+          goal:'Sort the queue', latest_update:'High priority first', directive_number:2,
+          directive:{text:'Read the top row', accepted:true},
+          message:{text:'Use the left pane', accepted:false},
+          reports:[{directive_number:1, text:'<b>Two queues</b>'}]
+        }
+      })}));
+      check(details.hidden && el('plannerText').textContent.includes('Use the left pane'), 'Lost collapsed progress');
+      expand.click();
+      check(!details.hidden && expand.getAttribute('aria-expanded') === 'true', 'Planner did not open');
+      check(activity.textContent.includes('Directive #2 · received') && activity.textContent.includes('Message · awaiting receipt')
+        && activity.textContent.includes('Skydive · #1') && activity.textContent.includes('High priority first')
+        && activity.textContent.includes('<b>Two queues</b>') && !activity.querySelector('b'), 'Incorrect planner exchange');
+      expand.click();
+      check(el('plannerToggle').getClientRects().length > 0, 'Collapsed pane hid pause');
+      el('plannerToggle').click();
+      await until(() => el('plannerToggle').textContent === 'Resume', 'local planner pause');
+      check(details.hidden && !activity.children.length, 'Pause left a stale directive');
+      expand.click();
+      el('plannerToggle').click();
+      await until(() => el('plannerToggle').textContent === 'Pause', 'local planner resume');
+      el('plannerToggle').click();
+      await until(() => el('plannerToggle').textContent === 'Resume', 'pause before typing');
     }
     el('promptInput').value = 'Check the queue';
     el('sendBtn').click();
-    await until(() => messages.length, 'typed input');
-    const [message] = messages;
-    check(message.type === 'input.text.append' && message.text === 'Check the queue'
-      && message.event_id && message.submission_id, 'Unexpected typed input');
+    if (PLANNER) {
+      await until(() => el('plannerText').textContent.includes('queued'), 'queued planner input');
+      check(el('plannerText').textContent.includes('/planner resume'), 'Planner status hidden');
+      check(el('plannerActivity').textContent.includes('Check the queue'), 'Missing queued goal');
+      el('plannerExpand').click();
+    } else {
+      await until(() => messages.length, 'typed input');
+      const [message] = messages;
+      check(message.type === 'input.text.append' && message.text === 'Check the queue'
+        && message.event_id && message.submission_id, 'Unexpected typed input');
+    }
     channel.send(JSON.stringify({type:'computer.safety.started'}));
     await until(() => el('notice').className === 'warn', 'safety warning');
-    check(messages.length === 1, 'Extra typed input');
+    check(messages.length === (PLANNER ? 0 : 1), 'Extra typed input');
     await disconnect(s);
+    check(el('plannerPanel').hidden && !el('plannerActivity').children.length, 'Stale planner controls');
     button.dispatchEvent(new MouseEvent('click', {detail:2}));
     check(!current, 'Double-clicking Stop started another session');
     check(!el('notice').textContent, 'Warning remained after Stop');
@@ -111,6 +160,10 @@ async function checkStop() {
   }
 }
 async function offline() {
+  if (PLANNER) {
+    check(!el('micEnabled').checked, 'Planner enabled the microphone by default');
+    check(el('promptInput').placeholder.includes('planner'), 'Missing planner prompt');
+  }
   const icon = new Image();
   icon.src = document.querySelector('link[rel="icon"]').href;
   await Promise.all([icon.decode(), document.querySelector('#topbar img').decode()]);
@@ -171,6 +224,7 @@ async function offline() {
   }
   check(offers === canceled, 'Rapid disconnect left an offer running');
   await checkStop();
+  if (PLANNER) await checkStop(true);
 }
 async function live() {
   el('micEnabled').checked = false;
@@ -212,6 +266,9 @@ type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 #[derive(Parser)]
 #[command(about = "Run the actual freefall page in a disposable Chrome profile")]
 struct Args {
+    /// Exercise parent-directed text routing with the local peer.
+    #[arg(long, conflicts_with = "live")]
+    planner: bool,
     #[arg(long)]
     live: bool,
     #[arg(long, requires = "live")]
@@ -564,7 +621,7 @@ async fn check_capture_failure(binary: &Path, tmp: &Path) -> Result<()> {
     Ok(())
 }
 
-fn check_trace(trace: &Path, live: bool, voice: bool) -> Result<()> {
+fn check_trace(trace: &Path, live: bool, voice: bool, planner: bool) -> Result<()> {
     let events: Vec<Value> = fs::read_to_string(trace)?
         .lines()
         .map(serde_json::from_str)
@@ -574,7 +631,7 @@ fn check_trace(trace: &Path, live: bool, voice: bool) -> Result<()> {
     } else if live {
         2
     } else {
-        7 + RAPID_CONNECTIONS
+        7 + RAPID_CONNECTIONS + usize::from(planner)
     };
     let ends = events.iter().filter(|e| e["dir"] == "end").count();
     if ends != expected {
@@ -676,7 +733,18 @@ async fn run(args: Args) -> Result<()> {
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err));
     if !args.live {
-        server_cmd.env("CODEX_HOME", tmp);
+        let settings = tmp.join("settings.toml");
+        fs::write(&settings, "")?;
+        server_cmd
+            .env("CODEX_HOME", tmp)
+            .env("XDG_CONFIG_HOME", tmp)
+            .arg("--config")
+            .arg(settings)
+            .arg(if args.planner {
+                "--planner"
+            } else {
+                "--no-planner"
+            });
     }
     let mut server = server_cmd.spawn().context("starting freefall --ui")?;
 
@@ -739,7 +807,7 @@ async fn run(args: Args) -> Result<()> {
         "Server exited with {:?}",
         status.code()
     );
-    check_trace(&trace, args.live, args.voice)?;
+    check_trace(&trace, args.live, args.voice, args.planner)?;
     Ok(())
 }
 

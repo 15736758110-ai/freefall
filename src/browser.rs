@@ -36,6 +36,7 @@ use uuid::Uuid;
 use crate::{
     backend::{Backend, Capture},
     brand,
+    config::ConfigFile,
     ink::Tone,
     options::{Mode, Options, chrome},
     process::{command, isolate_process_group, terminate_gracefully},
@@ -63,7 +64,7 @@ fn page(opts: &Options, screen: Screen) -> String {
         .replace("@WIDTH@", &screen.width.to_string())
         .replace("@HEIGHT@", &screen.height.to_string())
         .replace("@TARGET@", &target)
-        .replace("@MIC@", &opts.ui.to_string())
+        .replace("@MIC@", &opts.browser_mic().to_string())
         .replace("@AUTO@", &connect.to_string())
         .replace("@PLANNER@", &opts.planner_enabled().to_string())
         .replace("@INK@", if screen.ink { "" } else { "disabled" })
@@ -317,7 +318,19 @@ async fn connection(
     mut backend: tokio::sync::OwnedMutexGuard<Backend>,
 ) {
     let (mut sink, stream) = socket.split();
-    let (session, events, peer) = session::pair(&app.opts, &app.trace, &backend.capture);
+    let mut opts = app.opts.clone();
+    // The control page can save timing changes between connections.
+    if opts.ui
+        && opts.planner_enabled()
+        && let Some(path) = opts.resolve_reload_path()
+        && let Ok(saved) = ConfigFile::load_from_path(&path)
+    {
+        let saved = saved.planner.unwrap_or_default();
+        let planner = opts.loaded_config.planner.get_or_insert_default();
+        planner.interval_seconds = saved.interval_seconds;
+        planner.review_on_report = saved.review_on_report;
+    }
+    let (session, events, peer) = session::pair(&opts, &app.trace, &backend.capture);
     if let Some(planner) = session.planner_client()
         && let Some(slot) = app.active.lock().unwrap().as_mut()
     {

@@ -1,7 +1,7 @@
 //! One exchange for both peers. Receiving and frame delivery keep running while
 //! a command is executing. Closing the peer drops the command future immediately.
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{self, BufRead},
     sync::atomic::{AtomicBool, Ordering},
     sync::{Arc, Mutex},
@@ -17,6 +17,7 @@ use tokio::{
 
 use crate::{
     backend::{Backend, Capture},
+    config::ReviewChange,
     demo,
     frame::{FrameEncoding, VideoFrame},
     ink::{self, Tone},
@@ -269,6 +270,7 @@ impl Drop for ConfirmGuard<'_> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlCommand {
     SubmitText(String),
+    PlannerReview(ReviewChange),
     UpdateSessionContext(String),
     ConfirmResponse {
         command_id: String,
@@ -285,12 +287,48 @@ pub enum ControlCommand {
     Disconnect,
 }
 
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct PlannerMessage {
+    pub text: String,
+    pub accepted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct PlannerReport {
+    pub directive_number: u64,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct PlannerActivity {
+    pub goal: String,
+    pub latest_update: Option<String>,
+    pub directive_number: u64,
+    pub directive: Option<PlannerMessage>,
+    pub message: Option<PlannerMessage>,
+    pub reports: Vec<PlannerReport>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct PlannerStatus {
+    pub model: String,
+    pub activity: Option<Box<PlannerActivity>>,
+    pub text: String,
+    pub paused: bool,
+    pub awaiting_reply: bool,
+    pub interval_seconds: u64,
+    pub review_on_report: bool,
+}
+
 #[derive(Clone, Debug)]
 pub enum SessionEvent {
     State(ConnectionState),
     Status { text: String, tone: Tone },
     ConfirmPrompt(Option<ConfirmRequest>),
     Reply(String),
+    Planner(PlannerStatus),
+    PlannerActivity(Box<PlannerActivity>),
+    PlannerReview(ReviewChange),
     Log(String),
     OverlayVisible(bool),
     MicLevel(f32),
@@ -396,6 +434,7 @@ enum Command {
         seq: u64,
         event: Value,
         ingress: Option<u64>,
+        directive: Option<String>,
     },
 }
 
@@ -649,6 +688,28 @@ impl Session<'_> {
                 }
                 "fatal" => bail!("{}", packet["message"].as_str().unwrap_or("Media error")),
                 "dc_open" => self.trace.record("channel", &json!({"state":"open"})),
+                "planner_setting"
+                    if self.opts.ui && self.planner.is_some() && *self.ready.borrow() =>
+                {
+                    let opts = self.opts.clone();
+                    let value = packet["change"].clone();
+                    let saved = tokio::task::spawn_blocking(move || {
+                        let change =
+                            serde_json::from_value(value).context("Invalid planner setting")?;
+                        opts.save_review_change(change)?;
+                        Ok::<_, anyhow::Error>(change)
+                    })
+                    .await?;
+                    match saved {
+                        Ok(change) => self.update_planner_review(change).await?,
+                        Err(error) => {
+                            self.send(
+                                json!({"kind":"planner_setting_error","message":error.to_string()}),
+                            )
+                            .await?
+                        }
+                    }
+                }
                 "submit_text"
                     if self.opts.transport() == Transport::Chrome
                         && self.planner.is_some()
@@ -723,6 +784,15 @@ impl Session<'_> {
                             );
                             break;
                         }
+                        "input.accepted" => {
+                            if let Some(planner) = &self.planner
+                                && let Some(id) = event["client_event_id"].as_str()
+                                && planner.accepted(id)
+                            {
+                                self.refresh_planner_activity(planner).await?;
+                            }
+                            continue;
+                        }
                         "computer.commands" => {
                             batch_seq += 1;
                             if let Some(updates) = event["updates"].as_array() {
@@ -740,6 +810,7 @@ impl Session<'_> {
                                 seq: batch_seq,
                                 event,
                                 ingress,
+                                directive: self.planner.as_ref().and_then(|p| p.directive_id()),
                             }
                         }
                         "computer.confirm.cancel" => {
@@ -757,8 +828,10 @@ impl Session<'_> {
                                 .iter()
                                 .find_map(|k| event[*k].as_str())
                                 .unwrap_or_default();
-                            if let Some(planner) = &self.planner {
-                                planner.label(text);
+                            if let Some(planner) = &self.planner
+                                && planner.label(text)
+                            {
+                                self.refresh_planner_activity(planner).await?;
                             }
                             Command::Status {
                                 text: text.to_owned(),
@@ -778,6 +851,13 @@ impl Session<'_> {
                             let blocked = event["outcome"] == "blocked";
                             if let Some(planner) = &self.planner {
                                 planner.safety_finished(blocked);
+                                if blocked {
+                                    self.confirm.resolve(None, false);
+                                    self.planner_notice(
+                                        "Safety check blocked work. Type a new goal to continue.",
+                                    )
+                                    .await?;
+                                }
                             }
                             if blocked {
                                 let why = event["explanation"].as_str().unwrap_or("Action blocked");
@@ -899,8 +979,22 @@ impl Session<'_> {
         interactive_confirm: bool,
     ) -> Result<()> {
         let mut executed = HashSet::new();
+        let mut streaming = HashMap::new();
         let mut steered = false;
-        while let Some(command) = queue.recv().await {
+        loop {
+            let command = if let Some(planner) = &self.planner {
+                tokio::select! {
+                    biased;
+                    _ = planner.release.notified() => {
+                        backend.release_inputs().await?;
+                        continue;
+                    }
+                    command = queue.recv() => command,
+                }
+            } else {
+                queue.recv().await
+            };
+            let Some(command) = command else { break };
             match command {
                 Command::Status { text, tone } => {
                     backend.status(&text, tone).await;
@@ -933,6 +1027,7 @@ impl Session<'_> {
                     seq,
                     event,
                     ingress,
+                    directive,
                 } => {
                     let mut results = Vec::new();
                     let mut stop = false;
@@ -940,17 +1035,28 @@ impl Session<'_> {
                     let updates = event["updates"]
                         .as_array()
                         .context("Missing command updates")?;
-                    for (idx, update) in updates
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, u)| u["op"] == "ready")
-                    {
+                    for (idx, update) in updates.iter().enumerate() {
+                        if update["op"] != "ready" {
+                            // A streamed command can span a change of directive.
+                            if self.planner.is_some()
+                                && matches!(update["op"].as_str(), Some("begin" | "delta"))
+                                && let Some(id) = update["command_id"].as_str()
+                                && !executed.contains(id)
+                            {
+                                streaming
+                                    .entry(id.to_owned())
+                                    .or_insert_with(|| directive.clone());
+                            }
+                            continue;
+                        }
                         let id = update["command_id"]
                             .as_str()
                             .context("Missing command id")?;
                         if !executed.insert(id.to_owned()) {
                             continue;
                         }
+                        let superseded =
+                            streaming.remove(id).is_some_and(|start| start != directive);
                         let cmd = &update["command"];
                         let kind = cmd["type"].as_str().unwrap_or_default();
                         stop |= matches!(kind, "computer.stop" | "computer.hangup");
@@ -972,9 +1078,24 @@ impl Session<'_> {
                                 | "computer.stop"
                                 | "computer.confirm.cancel"
                         );
-                        let result = if batch_denied && !always_allowed {
+                        let held = self
+                            .planner
+                            .as_ref()
+                            .is_some_and(|p| !p.permits(directive.as_deref()));
+                        if held {
+                            backend.release_inputs().await?;
+                        }
+                        let result = if (held || superseded)
+                            && !always_allowed
+                            && !matches!(kind, "computer.wait" | "computer.sleep")
+                        {
+                            Err(anyhow!("Waiting for an accepted planner directive"))
+                        } else if batch_denied && !always_allowed {
                             Err(anyhow!("Skipped after unapproved confirmation"))
                         } else if kind == "computer.confirm" {
+                            if let Some(planner) = &self.planner {
+                                planner.confirmation_started();
+                            }
                             let res = if authorized.is_ok() {
                                 if interactive_confirm {
                                     self.confirm_command(backend, id, (seq, idx), cmd).await
@@ -987,6 +1108,14 @@ impl Session<'_> {
                             if res.is_err() {
                                 batch_denied = true;
                             }
+                            if let Some(planner) = &self.planner
+                                && planner.confirmation_finished(res.is_ok())
+                            {
+                                self.planner_notice(
+                                    "Confirmation was not granted. Type a new goal to continue.",
+                                )
+                                .await?;
+                            }
                             res
                         } else if authorized.is_ok() || always_allowed {
                             backend.execute_command(cmd).await
@@ -994,12 +1123,16 @@ impl Session<'_> {
                             authorized.map(|_| false)
                         };
                         results.push(protocol::result(id, self.start, result.is_ok()));
-                        if let Some(planner) = &self.planner {
-                            if stop {
-                                planner.pause(true);
-                            }
+                        if !superseded && let Some(planner) = &self.planner {
                             let reply_text = if reply { cmd["text"].as_str() } else { None };
-                            planner.command(result.is_ok(), reply_text);
+                            if planner.command(
+                                directive.as_deref(),
+                                kind,
+                                result.is_ok(),
+                                reply_text,
+                            ) {
+                                self.refresh_planner_activity(planner).await?;
+                            }
                         }
                         match (result, action) {
                             (Err(e), _) => {
@@ -1268,13 +1401,15 @@ impl Session<'_> {
                     }
                     self.submit_text(trimmed).await?;
                 }
+                ControlCommand::PlannerReview(change) => {
+                    self.update_planner_review(change).await?;
+                }
                 ControlCommand::UpdateSessionContext(context) => {
                     if !*ready.borrow() && ready.wait_for(|r| *r).await.is_err() {
                         break;
                     }
                     let trimmed = context.trim();
-                    self.event(protocol::session_context_update_event(trimmed))
-                        .await?;
+                    self.update_session_context(trimmed).await?;
                     let summary = if trimmed.is_empty() {
                         "Injected cleared session context".to_owned()
                     } else {
@@ -1581,7 +1716,7 @@ mod tests {
             let (tx, rx) = mpsc::channel(3);
             tx.send(Command::LocalClearOverlay).await?;
             tx.send(Command::AudioClear).await?;
-            tx.send(Command::RemoteBatch { seq: 1, ingress: Some(0), event: json!({"type":"computer.commands","updates":[
+            tx.send(Command::RemoteBatch { directive: None, seq: 1, ingress: Some(0), event: json!({"type":"computer.commands","updates":[
                 {"op":"ready","command_id":"invalid","command":{"type":"computer.ink","tool":"eraser","points":[]}},
                 {"op":"ready","command_id":"pen","command":{"type":"computer.ink","tool":"pen","points":[[300,300],[360,300]]}},
                 {"op":"ready","command_id":"erase-pen","command":{"type":"computer.ink","tool":"eraser","size":20,"points":[[300,300],[360,300]]}},
@@ -1600,6 +1735,7 @@ mod tests {
             let (stop_session, _, _stop_peer) = pair(&opts, &trace, &backend.capture);
             let (tx, rx) = mpsc::channel(1);
             tx.send(Command::RemoteBatch {
+                directive: None,
                 seq: 1,
                 ingress: Some(0),
                 event: json!({"type":"computer.commands","updates":[
@@ -1639,7 +1775,7 @@ mod tests {
         session.freshness.record_delivery(0);
         {
             let (tx, rx) = mpsc::channel(1);
-            tx.send(Command::RemoteBatch { seq: 1, ingress: Some(0), event: json!({"type":"computer.commands","updates":[
+            tx.send(Command::RemoteBatch { directive: None, seq: 1, ingress: Some(0), event: json!({"type":"computer.commands","updates":[
                 {"op":"ready","command_id":"queued","command":{"type":"computer.ink","tool":"text1","points":[[64,32]],"text":"queued"}}
             ]}) }).await?;
             drop(tx);
@@ -1677,7 +1813,7 @@ mod tests {
         };
         assert_eq!(cmd["type"], "annotations.clear");
         let (tx, rx) = mpsc::channel(1);
-        tx.send(Command::RemoteBatch { seq: 2, ingress: Some(0), event: json!({"type":"computer.commands","updates":[
+        tx.send(Command::RemoteBatch { directive: None, seq: 2, ingress: Some(0), event: json!({"type":"computer.commands","updates":[
             {"op":"ready","command_id":"after","command":{"type":"computer.ink","tool":"text1","points":[[64,32]],"text":"after clear"}}
         ]}) }).await?;
         drop(tx);

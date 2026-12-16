@@ -43,7 +43,7 @@
   ```sh
   ANDROID_SERIAL=emulator-5554 freefall --mode android --interactive --timeout 60
   ```
-- **Sandbox (default mode):** Running `freefall` with no flags starts a real Skydive session against a synthetic two-button task without sharing your desktop. With `--ui`, `--mic`, or `--interactive`, the sandbox waits for your request instead. The microphone is otherwise on by default for native desktop sessions when capture is available (`pacat` on Linux); pass `--no-mic` or set `mic = false` in `config.toml` to turn it off.
+- **Sandbox (default mode):** Running `freefall` with no flags starts a real Skydive session against a synthetic two-button task without sharing your desktop. With `--ui`, `--mic`, or `--interactive`, the sandbox waits for your request instead. Outside planner mode, the microphone is on by default for native desktop sessions when capture is available (`pacat` on Linux); pass `--no-mic` or set `mic = false` in `config.toml` to turn it off.
 
 ---
 
@@ -75,7 +75,7 @@ freefall.exe --mode windows --bar
 - The window is transparent around a rounded panel. On Hyprland, add a rule such as `float`, `decorate = false`, `no_shadow`, `no_blur` for class `freefall-bar` so the compositor does not frame it.
 - **Test overlay** works offline before connecting.
 - **Connect** starts a live session; the button turns into **Cancel** while connecting and **Stop** once connected.
-- The mic button next to **Connect** is always visible and on by default. Before a session it picks whether the next session uses the microphone; during a session that started with the microphone it mutes and unmutes it live. A session started without the microphone picks it up on the next **Connect**.
+- The mic button next to **Connect** is always visible and on by default outside planner mode. Before a session it picks whether the next session uses the microphone; during a session that started with the microphone it mutes and unmutes it live. A session started without the microphone picks it up on the next **Connect**.
 - **System audio** (Linux and Windows) shares everything playing on the default output, including notifications, calls and local speech playback. It is off by default. For desktop sound alone, turn the mic off and use **Connect**. **Wake** sessions always start with the microphone and also share the desktop output if **System audio** is on. Stop the session before changing **System audio**.
 - **Wake** toggles offline hands-free voice triggering on or off (off by default): say **“hey freefall”** to start a voice session and **“stop freefall”** to immediately stop it locally, release held input, and clear the overlay.
 - Pressing `Esc` twice while the bar is focused immediately stops the session, releases any held input, and clears the overlay.
@@ -251,29 +251,46 @@ chimes = true
 
 Reply text appears immediately by default. To reveal it progressively on Wayland layer-shell desktops, turn on **Settings → General → Typewriter animation** in the bar, set `typewriter = true`, or pass `--typewriter`. The toggle applies to the current overlay and future sessions. Turning it off finishes the current reply. Use `--no-typewriter` for instant replies. On X11, the GNOME Shell extension, Windows and the sandbox, replies always appear immediately. The setting leaves speech and local action results unchanged.
 
-### Advanced · strategy planner (`--planner`)
+### Advanced · parent-directed sessions (`--planner`)
 
-The planner is **off by default** in the Rust client (including Android over ADB). Turn it on under **Settings → Planner** in the bar for the next connection, or add `--planner` for one run. Give Skydive a goal with `--prompt` or type it in the bar, `--interactive` terminal or `--ui` page.
+Open **Planner** beside **Context** in the expanded bar and turn on **Direct Skydive** before connecting, or use `--planner` for one run. Type a goal in the bar, `--interactive` terminal, `--ui` page or `--prompt`. A parent Codex model decides what to do next and checks the result. Skydive waits for a directive, chooses individual actions and reports back. Each parent turn uses **additional Codex quota**.
 
 ```sh
 freefall --mode linux --interactive --timeout 1800 --planner \
-  --prompt 'Play this practice match. Build a stable economy and reach the next age.' \
-  --planner-instructions 'Watch for idle workers, resource shortages and population limits.'
+  --prompt 'Review the open queue and identify the three most urgent items.' \
+  --planner-instructions 'Keep the queue read-only. Verify each item before summarizing.'
 ```
 
-Skydive keeps acting at its usual pace. A second Codex model reviews one shared frame at the start of the task and then at most once every 15 seconds. It keeps a short working summary and sends a `[Planner]` message when priorities change. Look for `[PLANNER]` in the log. Type a correction at any time to cancel pending advice. Use `/planner pause` and `/planner resume` during the session. A request typed while paused goes only to Skydive and retires the previous goal. After completion, a block or a planner error, the next typed request starts a fresh goal.
+The **Planner** pane in the bar and Chrome shows the goal, latest correction, active directive, follow-up message and four most recent reports. Reports carry their directive number. **Received** means Skydive acknowledged delivery. Look for a report or the parent's final summary to see what happened. Collapse the pane to keep just the summary and pause control.
 
-Each review uses **additional Codex quota** on the same account. The planner receives the sampled image (including anything visible in it), typed goal and updates, custom context, strategy notes, recent labels and replies, and command success/failure counts. It receives no audio or raw input events. Speech still goes to Skydive, so type any changes the planner should remember. Strategy notes go to the planner and can influence the guidance it sends.
+Type corrections or answer the parent in the same box. A correction puts Skydive on hold until the parent sets a new directive. **Pause** suspends work and queues typed updates for the parent. **Resume** asks it to reassess the screen. You can also type `/planner pause`, `/planner resume` or `/planner status`. Disconnect to end streaming.
 
-To save defaults in `config.toml`, use the following settings. Override them with `--planner-model`, `--planner-interval` (5–3600 seconds), `--planner-instructions` or `--no-planner`. Choose a vision model available to your Codex account.
+Change **Review every** in the pane while connected. Clicking the interval beside **Pause** also opens the pane in the bar. Choose a preset or enter 5–3600 seconds. Both interfaces save your preference. The default is 15 seconds. Skydive reports can bring a review forward to five seconds after the last review started. Turn off earlier reviews to keep a fixed interval.
+
+For a temporary change, type `/planner interval 30` and `/planner reports off` during a session. Use `/planner reports on` to restore earlier reviews. Typed corrections always request an immediate review.
+
+<details>
+<summary><strong>Planner configuration and data sharing</strong></summary>
+
+Save the parent's standing instructions in **Settings → Planner → Persistent meta prompt** or in `config.toml`. Freefall includes them in every parent turn. Task memory lasts for one goal.
 
 ```toml
 [planner]
 enabled = true
 model = "gpt-6.3-astra"
 interval_seconds = 15
-instructions = "Keep track of milestones. Let Skydive handle individual actions."
+review_on_report = true
+use_audio_settings = false
+instructions = "Keep track of milestones. Check the screen before declaring success."
 ```
+
+- To start with a fixed 30-second interval, pass `--planner-interval 30 --planner-review-on-report false`. Command-line overrides apply at the start of each connection. Use `--planner-model`, `--planner-instructions` (alias `--planner-meta-prompt`) or `--no-planner` to override other defaults.
+- Microphone, system audio and wake-word defaults are off in this mode. Opt in with the pre-connection controls, explicit native audio flags, or `use_audio_settings = true` to inherit ordinary settings. Audio goes to Skydive only. Type any changes the parent should act on.
+- The parent receives a shared frame, your goal, recent updates, context and session notes, plus Skydive reports, recent labels and ink replies, and a summary of command types and outcomes. Screenshots can contain sensitive information. The planner gets no raw keystrokes or audio.
+- Reviews stop while paused or waiting for your answer. A review error pauses work for retry. A blocked safety check or denied confirmation ends the goal.
+- See the [protocol notes](docs/protocol.md#parent-directed-sessions) for the tools, acknowledgment and feedback details.
+
+</details>
 
 ### Hands-free wake word (`--wake-word` and **Wake** toggle)
 

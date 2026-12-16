@@ -401,6 +401,18 @@ impl Backend {
         }
     }
 
+    pub(crate) async fn release_inputs(&mut self) -> Result<()> {
+        match &mut self.input {
+            Input::Linux(linux) if linux.has_holds() => {
+                linux.execute("computer.release", &Value::Null).await?
+            }
+            Input::Windows(windows) => windows.execute("computer.release", &Value::Null).await?,
+            Input::Android(device) => device.cancel_drag(),
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub async fn reset(&mut self) -> Result<()> {
         self.capture.clear_banner();
         self.discard_pending_gesture();
