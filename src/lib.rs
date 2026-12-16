@@ -1,5 +1,6 @@
 //! Shared session and desktop support for freefall.
 mod actions;
+pub(crate) mod audio_recovery;
 pub mod auth;
 pub mod backend;
 pub mod bar;

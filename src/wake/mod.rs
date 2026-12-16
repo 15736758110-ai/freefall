@@ -137,9 +137,12 @@ async fn run_listener(
         return Ok(());
     }
 
-    let mut mic = audio::MicStream::open()?;
-    let (pcm_tx, mut pcm_rx) = mpsc::channel::<Vec<f32>>(16);
-    let _ = events.send(WakeEvent::Listening);
+    let mut mic = audio::MicStream::open(cancel.clone())?;
+    enum InferenceInput {
+        Samples(Vec<f32>),
+        Reset,
+    }
+    let (pcm_tx, mut pcm_rx) = mpsc::channel::<InferenceInput>(16);
 
     let events_det = events.clone();
     let phase_det = phase.clone();
@@ -147,37 +150,67 @@ async fn run_listener(
     let inference_task = tokio::task::spawn_blocking(move || -> Result<()> {
         let mut spotter = spotter;
         let mut last_trigger: Option<Instant> = None;
-        while let Some(chunk) = pcm_rx.blocking_recv() {
+        while let Some(input) = pcm_rx.blocking_recv() {
             if cancel_det.is_cancelled() {
                 break;
             }
-            spotter.set_phase(decode_phase(phase_det.load(Ordering::Relaxed)));
-            if let Some(det) = spotter.accept_samples(&chunk)? {
-                let now = Instant::now();
-                let cooled_down = last_trigger
-                    .is_none_or(|prev| now.saturating_duration_since(prev) >= TRIGGER_COOLDOWN);
-                if cooled_down {
-                    last_trigger = Some(now);
-                    let _ = events_det.send(WakeEvent::Triggered(det));
+            match input {
+                InferenceInput::Reset => {
+                    spotter.reset_all()?;
+                }
+                InferenceInput::Samples(chunk) => {
+                    spotter.set_phase(decode_phase(phase_det.load(Ordering::Relaxed)));
+                    if let Some(det) = spotter.accept_samples(&chunk)? {
+                        let now = Instant::now();
+                        let cooled_down = last_trigger.is_none_or(|prev| {
+                            now.saturating_duration_since(prev) >= TRIGGER_COOLDOWN
+                        });
+                        if cooled_down {
+                            last_trigger = Some(now);
+                            let _ = events_det.send(WakeEvent::Triggered(det));
+                        }
+                    }
                 }
             }
         }
         Ok(())
     });
 
+    let mut mic_error: Option<String> = None;
     loop {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
-            chunk = mic.next_chunk() => {
-                let Some(chunk) = chunk else {
+            ev = mic.next_event() => {
+                let Some(ev) = ev else {
                     if !cancel.is_cancelled() {
-                        anyhow::bail!("Wake-word microphone stream closed unexpectedly");
+                        mic_error = Some("Wake-word microphone stream closed unexpectedly".into());
                     }
                     break;
                 };
-                if pcm_tx.try_send(chunk).is_err() {
-                    // Drop oldest/overflow chunks under heavy CPU load rather than stalling audio.
+                match ev {
+                    audio::MicEvent::Samples(chunk) => {
+                        if pcm_tx.try_send(InferenceInput::Samples(chunk)).is_err() {
+                            // Drop oldest/overflow chunks under heavy CPU load rather than stalling audio.
+                        }
+                    }
+                    audio::MicEvent::Reconnecting(msg) => {
+                        let _ = events.send(WakeEvent::Status(msg));
+                    }
+                    audio::MicEvent::Ready { recovered } => {
+                        if recovered {
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => break,
+                                _ = pcm_tx.send(InferenceInput::Reset) => {}
+                            }
+                        }
+                        let _ = events.send(WakeEvent::Listening);
+                    }
+                    audio::MicEvent::Failed(err) => {
+                        mic_error = Some(err);
+                        break;
+                    }
                 }
             }
         }
@@ -185,10 +218,14 @@ async fn run_listener(
 
     drop(pcm_tx);
     drop(mic);
-    match inference_task.await {
+    let inference_res = match inference_task.await {
         Ok(res) => res,
         Err(e) => Err(anyhow::anyhow!("Wake-word inference panicked: {e}")),
+    };
+    if let Some(err) = mic_error {
+        anyhow::bail!("{err}");
     }
+    inference_res
 }
 
 /// Run headless always-listening mode (`freefall --mode linux --wake-word`):
@@ -257,10 +294,17 @@ pub async fn run_headless(opts: Options) -> Result<()> {
                 match ev {
                     WakeEvent::Status(msg) => println!("[WAKE] {msg}"),
                     WakeEvent::Listening => {
-                        println!(
-                            "[WAKE] Standby — listening locally for \"{}\"",
-                            wake_cfg.primary_start_phrase()
-                        );
+                        if active.is_some() {
+                            println!(
+                                "[WAKE] Live — microphone ready, say \"{}\" to stop",
+                                wake_cfg.primary_stop_phrase()
+                            );
+                        } else {
+                            println!(
+                                "[WAKE] Standby — listening locally for \"{}\"",
+                                wake_cfg.primary_start_phrase()
+                            );
+                        }
                     }
                     WakeEvent::Error(err) => {
                         break Err(anyhow::anyhow!("Wake-word listener failed: {err}"));

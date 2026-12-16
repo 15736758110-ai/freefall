@@ -1,4 +1,7 @@
 //! Opus transport. Silence is the default. Capture, playback and recording are opt-in.
+#[path = "../../audio_recovery.rs"]
+mod recovery;
+
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter};
 #[cfg(unix)]
@@ -11,6 +14,8 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
 };
 use std::time::Duration;
+#[cfg(not(windows))]
+use std::time::Instant;
 
 #[cfg(not(windows))]
 use anyhow::bail;
@@ -18,6 +23,9 @@ use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
 use opus::{Application, Channels, Decoder, Encoder};
+use recovery::BackoffPolicy;
+#[cfg(not(windows))]
+use recovery::{RetryDecision, RetryState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 #[cfg(not(windows))]
@@ -27,6 +35,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use tokio::time::{self, MissedTickBehavior};
+use tokio_util::sync::CancellationToken;
 use webrtc::data_channel::{RTCDataChannel, data_channel_state::RTCDataChannelState};
 use webrtc::media::Sample;
 use webrtc::peer_connection::RTCPeerConnection;
@@ -121,17 +130,37 @@ fn pulse(stream: PulseStream) -> Result<Child> {
     command.spawn().context("starting pacat")
 }
 
+#[cfg(not(windows))]
+fn is_permanent_spawn_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
 #[cfg(windows)]
 mod wasapi {
     use std::collections::VecDeque;
-    use std::sync::{Arc, Mutex as StdMutex, mpsc as std_mpsc};
-    use std::thread;
+    use std::sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc as std_mpsc,
+    };
+    use std::thread::{self, JoinHandle};
+    use std::time::Instant;
 
-    use anyhow::{Context, Result, anyhow};
+    use anyhow::{Context, Result, anyhow, bail};
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{FromSample, Sample, SampleFormat, StreamConfig};
-    use tokio::sync::mpsc;
+    use tokio::sync::broadcast;
+    use tokio_util::sync::CancellationToken;
 
+    use super::recovery::{
+        ActiveStream, ActivityHeartbeat, ActivityWatchdog, BackoffPolicy, OpenFailure,
+        RecoveryAction, SupervisorEvent, SupervisorNotice, classify_cpal_error,
+        run_blocking_supervisor,
+    };
     use super::{FRAME, SPEC};
 
     struct LinearResampler {
@@ -196,28 +225,59 @@ mod wasapi {
         }
     }
 
+    fn device_label(device: &cpal::Device) -> String {
+        device
+            .description()
+            .map(|d| d.name().to_owned())
+            .unwrap_or_else(|_| "default".into())
+    }
+
+    fn open_cpal_failure(context: &str, err: cpal::Error) -> OpenFailure {
+        OpenFailure {
+            action: classify_cpal_error(&err),
+            detail: format!("{context}: {err}"),
+        }
+    }
+
     pub struct Mic {
-        rx: mpsc::Receiver<Vec<i16>>,
-        _stop: std_mpsc::Sender<()>,
+        rx: broadcast::Receiver<[i16; FRAME]>,
+        fatal: Arc<StdMutex<Option<String>>>,
+        stop: std_mpsc::Sender<SupervisorEvent>,
+        cancel_watch: tokio::task::JoinHandle<()>,
+        thread: Option<JoinHandle<()>>,
     }
 
     impl Mic {
-        pub fn open() -> Result<Self> {
-            let (frame_tx, frame_rx) = mpsc::channel::<Vec<i16>>(16);
+        pub fn open(policy: BackoffPolicy, cancel: CancellationToken) -> Result<Self> {
+            let (frame_tx, frame_rx) = broadcast::channel::<[i16; FRAME]>(8);
             let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<()>>(1);
-            let (stop_tx, stop_rx) = std_mpsc::channel::<()>();
+            let (ctrl_tx, ctrl_rx) = std_mpsc::channel::<SupervisorEvent>();
+            let fatal = Arc::new(StdMutex::new(None::<String>));
 
-            thread::Builder::new()
+            let stop_tx = ctrl_tx.clone();
+            let cancel_tx = ctrl_tx.clone();
+            let cancel_watch = tokio::spawn(async move {
+                cancel.cancelled().await;
+                let _ = cancel_tx.send(SupervisorEvent::Stop);
+            });
+
+            let fatal_bg = fatal.clone();
+            let thread = thread::Builder::new()
                 .name("wasapi-mic".into())
                 .spawn(move || {
-                    let init = || -> Result<cpal::Stream> {
+                    let epoch = Instant::now();
+                    let mut ready_tx = Some(ready_tx);
+
+                    let open_stream = |generation: u64| -> Result<ActiveStream<cpal::Stream>, OpenFailure> {
                         let host = cpal::default_host();
-                        let device = host
-                            .default_input_device()
-                            .context("No default Windows microphone found")?;
+                        let device = host.default_input_device().ok_or_else(|| OpenFailure {
+                            action: RecoveryAction::Reconnect,
+                            detail: "No default Windows microphone found".into(),
+                        })?;
+                        let label = device_label(&device);
                         let supported = device
                             .default_input_config()
-                            .context("Reading default Windows microphone config")?;
+                            .map_err(|e| open_cpal_failure("Reading default Windows microphone config", e))?;
                         let channels = usize::from(supported.channels());
                         let in_rate = supported.sample_rate();
                         let sample_format = supported.sample_format();
@@ -234,11 +294,35 @@ mod wasapi {
                             pending: Vec::new(),
                         }));
                         let tx = frame_tx.clone();
-                        let err_fn = |err| {
-                            crate::log(format!("[AUDIO] WASAPI mic error: {err}"));
+                        let heartbeat = ActivityHeartbeat::new(epoch);
+                        let hb_cb = heartbeat.clone();
+                        let active_sent = Arc::new(AtomicBool::new(false));
+                        let ctrl_active = ctrl_tx.clone();
+                        let ctrl_err = ctrl_tx.clone();
+
+                        let err_fn = move |err: cpal::Error| {
+                            let action = classify_cpal_error(&err);
+                            if action == RecoveryAction::Ignore {
+                                crate::log(format!(
+                                    "[AUDIO] WASAPI mic notice ({:?}): {err}",
+                                    err.kind()
+                                ));
+                                return;
+                            }
+                            let _ = ctrl_err.send(SupervisorEvent::StreamError {
+                                generation,
+                                action,
+                                detail: format!("{:?}: {err}", err.kind()),
+                            });
                         };
 
                         let push_mono = move |mono: &[i16], state: &StdMutex<MicState>| {
+                            hb_cb.mark();
+                            if !active_sent.load(Ordering::Relaxed)
+                                && !active_sent.swap(true, Ordering::AcqRel)
+                            {
+                                let _ = ctrl_active.send(SupervisorEvent::Active { generation });
+                            }
                             let Ok(mut guard) = state.lock() else {
                                 return;
                             };
@@ -251,8 +335,11 @@ mod wasapi {
                             resampler.push(mono, resampled);
                             pending.extend_from_slice(resampled);
                             while pending.len() >= FRAME {
-                                let frame: Vec<i16> = pending.drain(..FRAME).collect();
-                                let _ = tx.try_send(frame);
+                                let mut frame = [0i16; FRAME];
+                                for (dst, src) in frame.iter_mut().zip(pending.drain(..FRAME)) {
+                                    *dst = src;
+                                }
+                                let _ = tx.send(frame);
                             }
                         };
 
@@ -300,169 +387,445 @@ mod wasapi {
                                 )
                             }
                             other => {
-                                return Err(anyhow!(
-                                    "Unsupported WASAPI input sample format: {other:?}"
-                                ));
+                                return Err(OpenFailure {
+                                    action: RecoveryAction::Reconnect,
+                                    detail: format!(
+                                        "Unsupported WASAPI input sample format: {other:?}"
+                                    ),
+                                });
                             }
                         }
-                        .context("Opening Windows microphone stream")?;
+                        .map_err(|e| open_cpal_failure("Opening Windows microphone stream", e))?;
+
                         stream
                             .play()
-                            .context("Starting Windows microphone stream")?;
-                        Ok(stream)
+                            .map_err(|e| open_cpal_failure("Starting Windows microphone stream", e))?;
+
+                        Ok(ActiveStream {
+                            stream,
+                            label: format!("{label} ({in_rate} Hz, {channels} ch)"),
+                            heartbeat,
+                        })
                     };
 
-                    match init() {
-                        Ok(_stream) => {
-                            let _ = ready_tx.send(Ok(()));
-                            let _ = stop_rx.recv();
-                        }
-                        Err(e) => {
-                            let _ = ready_tx.send(Err(e));
-                        }
+                    let failed = run_blocking_supervisor(
+                        policy,
+                        ActivityWatchdog::DEFAULT_STALL_TIMEOUT,
+                        &ctrl_rx,
+                        open_stream,
+                        |notice| match notice {
+                            SupervisorNotice::Opened { label, recovered } => {
+                                if let Some(tx) = ready_tx.take() {
+                                    let _ = tx.send(Ok(()));
+                                }
+                                if !recovered {
+                                    crate::log(format!("[AUDIO] WASAPI mic opened on {label}"));
+                                }
+                            }
+                            SupervisorNotice::Active { label, recovered } => {
+                                if recovered {
+                                    crate::log(format!("[AUDIO] WASAPI mic recovered on {label}"));
+                                }
+                            }
+                            SupervisorNotice::Reconnecting {
+                                reason,
+                                attempt,
+                                max_retries,
+                                delay,
+                            } => {
+                                if let Some(tx) = ready_tx.take() {
+                                    let _ = tx.send(Ok(()));
+                                }
+                                crate::log(format!(
+                                    "[AUDIO] WASAPI mic disconnected ({reason}); reconnecting in {} ms (attempt {attempt}/{max_retries})",
+                                    delay.as_millis()
+                                ));
+                            }
+                            SupervisorNotice::Failed(msg) => {
+                                crate::log(format!("[AUDIO] WASAPI mic failed: {msg}"));
+                                let full = format!("WASAPI microphone failed: {msg}");
+                                if let Ok(mut guard) = fatal_bg.lock() {
+                                    *guard = Some(full.clone());
+                                }
+                                if let Some(tx) = ready_tx.take() {
+                                    let _ = tx.send(Err(anyhow!(full)));
+                                }
+                            }
+                        },
+                    );
+
+                    let _ = failed;
+                    // Ensure ready_rx never hangs if stopped before opening.
+                    if let Some(tx) = ready_tx.take() {
+                        let _ = tx.send(Ok(()));
                     }
                 })
                 .context("Spawning WASAPI microphone thread")?;
 
-            ready_rx
+            if let Err(err) = ready_rx
                 .recv()
-                .context("WASAPI microphone thread exited unexpectedly")??;
+                .context("WASAPI microphone thread exited unexpectedly")?
+            {
+                cancel_watch.abort();
+                let _ = stop_tx.send(SupervisorEvent::Stop);
+                let _ = thread.join();
+                return Err(err);
+            }
+
             Ok(Self {
                 rx: frame_rx,
-                _stop: stop_tx,
+                fatal,
+                stop: stop_tx,
+                cancel_watch,
+                thread: Some(thread),
             })
         }
 
-        pub async fn read_frame(&mut self, pcm: &mut [i16; FRAME]) -> Result<()> {
-            let frame = tokio::time::timeout(std::time::Duration::from_secs(4), self.rx.recv())
-                .await
-                .context("WASAPI microphone timed out")?
-                .context("WASAPI microphone stream closed")?;
-            pcm.copy_from_slice(&frame[..FRAME]);
-            Ok(())
+        pub fn next_frame(&mut self, pcm: &mut [i16; FRAME]) -> Result<()> {
+            use broadcast::error::TryRecvError;
+            loop {
+                match self.rx.try_recv() {
+                    Ok(frame) => {
+                        *pcm = frame;
+                        return Ok(());
+                    }
+                    Err(TryRecvError::Lagged(_)) => continue,
+                    // Emit silence while reconnecting or waiting for the next WASAPI buffer.
+                    Err(TryRecvError::Empty) => {
+                        pcm.fill(0);
+                        return Ok(());
+                    }
+                    Err(TryRecvError::Closed) => {
+                        let msg = self
+                            .fatal
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.clone())
+                            .unwrap_or_else(|| "WASAPI microphone stream closed".into());
+                        bail!("{msg}");
+                    }
+                }
+            }
+        }
+    }
+
+    impl Drop for Mic {
+        fn drop(&mut self) {
+            self.cancel_watch.abort();
+            let _ = self.stop.send(SupervisorEvent::Stop);
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    struct PlaybackBuffer {
+        queue: VecDeque<i16>,
+        resampler: LinearResampler,
+        channels: usize,
+        max_samples: usize,
+    }
+
+    impl PlaybackBuffer {
+        fn new(out_rate: u32, channels: usize) -> Self {
+            let channels = channels.max(1);
+            Self {
+                queue: VecDeque::new(),
+                resampler: LinearResampler::new(SPEC.sample_rate, out_rate),
+                channels,
+                max_samples: (out_rate as usize * channels / 2).max(FRAME * channels),
+            }
+        }
+
+        fn reconfigure(&mut self, out_rate: u32, channels: usize) {
+            let channels = channels.max(1);
+            self.queue.clear();
+            self.resampler = LinearResampler::new(SPEC.sample_rate, out_rate);
+            self.channels = channels;
+            self.max_samples = (out_rate as usize * channels / 2).max(FRAME * channels);
+        }
+
+        fn push_mono(&mut self, pcm: &[i16]) {
+            let mut resampled = Vec::with_capacity(pcm.len() + 16);
+            self.resampler.push(pcm, &mut resampled);
+            for sample in resampled {
+                for _ in 0..self.channels {
+                    if self.queue.len() >= self.max_samples {
+                        self.queue.pop_front();
+                    }
+                    self.queue.push_back(sample);
+                }
+            }
         }
     }
 
     pub struct Speaker {
-        queue: Arc<StdMutex<VecDeque<i16>>>,
-        resampler: LinearResampler,
-        channels: usize,
-        _stop: std_mpsc::Sender<()>,
+        buffer: Arc<StdMutex<PlaybackBuffer>>,
+        fatal: Arc<StdMutex<Option<String>>>,
+        stop: std_mpsc::Sender<SupervisorEvent>,
+        cancel_watch: tokio::task::JoinHandle<()>,
+        thread: Option<JoinHandle<()>>,
     }
 
     impl Speaker {
-        pub fn open() -> Result<Self> {
-            let queue = Arc::new(StdMutex::new(VecDeque::<i16>::new()));
-            let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(u32, usize)>>(1);
-            let (stop_tx, stop_rx) = std_mpsc::channel::<()>();
-            let queue_cb = queue.clone();
+        pub fn open(policy: BackoffPolicy, cancel: CancellationToken) -> Result<Self> {
+            let buffer = Arc::new(StdMutex::new(PlaybackBuffer::new(SPEC.sample_rate, 1)));
+            let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<()>>(1);
+            let (ctrl_tx, ctrl_rx) = std_mpsc::channel::<SupervisorEvent>();
+            let fatal = Arc::new(StdMutex::new(None::<String>));
 
-            thread::Builder::new()
+            let stop_tx = ctrl_tx.clone();
+            let cancel_tx = ctrl_tx.clone();
+            let cancel_watch = tokio::spawn(async move {
+                cancel.cancelled().await;
+                let _ = cancel_tx.send(SupervisorEvent::Stop);
+            });
+
+            let buffer_bg = buffer.clone();
+            let fatal_bg = fatal.clone();
+            let thread = thread::Builder::new()
                 .name("wasapi-speaker".into())
                 .spawn(move || {
-                    let init = || -> Result<(cpal::Stream, u32, usize)> {
+                    let epoch = Instant::now();
+                    let mut ready_tx = Some(ready_tx);
+
+                    let open_stream = |generation: u64| -> Result<ActiveStream<cpal::Stream>, OpenFailure> {
                         let host = cpal::default_host();
-                        let device = host
-                            .default_output_device()
-                            .context("No default Windows audio output device found")?;
+                        let device = host.default_output_device().ok_or_else(|| OpenFailure {
+                            action: RecoveryAction::Reconnect,
+                            detail: "No default Windows audio output device found".into(),
+                        })?;
+                        let label = device_label(&device);
                         let supported = device
                             .default_output_config()
-                            .context("Reading default Windows speaker config")?;
+                            .map_err(|e| open_cpal_failure("Reading default Windows speaker config", e))?;
                         let channels = usize::from(supported.channels());
                         let out_rate = supported.sample_rate();
                         let sample_format = supported.sample_format();
                         let config: StreamConfig = supported.into();
-                        let err_fn = |err| {
-                            crate::log(format!("[AUDIO] WASAPI speaker error: {err}"));
+
+                        if let Ok(mut guard) = buffer_bg.lock() {
+                            guard.reconfigure(out_rate, channels);
+                        }
+
+                        let heartbeat = ActivityHeartbeat::new(epoch);
+                        let hb_cb = heartbeat.clone();
+                        let active_sent = Arc::new(AtomicBool::new(false));
+                        let ctrl_active = ctrl_tx.clone();
+                        let ctrl_err = ctrl_tx.clone();
+
+                        let err_fn = move |err: cpal::Error| {
+                            let action = classify_cpal_error(&err);
+                            if action == RecoveryAction::Ignore {
+                                crate::log(format!(
+                                    "[AUDIO] WASAPI speaker notice ({:?}): {err}",
+                                    err.kind()
+                                ));
+                                return;
+                            }
+                            let _ = ctrl_err.send(SupervisorEvent::StreamError {
+                                generation,
+                                action,
+                                detail: format!("{:?}: {err}", err.kind()),
+                            });
                         };
 
-                        fn fill_output<T>(out: &mut [T], queue: &StdMutex<VecDeque<i16>>)
-                        where
+                        fn fill_output<T>(
+                            out: &mut [T],
+                            buffer: &StdMutex<PlaybackBuffer>,
+                            heartbeat: &ActivityHeartbeat,
+                            active_sent: &AtomicBool,
+                            ctrl_active: &std_mpsc::Sender<SupervisorEvent>,
+                            generation: u64,
+                        ) where
                             T: Sample + FromSample<i16>,
                         {
-                            let mut guard = queue.lock().ok();
+                            heartbeat.mark();
+                            if !active_sent.load(Ordering::Relaxed)
+                                && !active_sent.swap(true, Ordering::AcqRel)
+                            {
+                                let _ = ctrl_active.send(SupervisorEvent::Active { generation });
+                            }
+                            let mut guard = buffer.lock().ok();
                             for slot in out.iter_mut() {
-                                let sample =
-                                    guard.as_mut().and_then(|q| q.pop_front()).unwrap_or(0);
+                                let sample = guard
+                                    .as_mut()
+                                    .and_then(|b| b.queue.pop_front())
+                                    .unwrap_or(0);
                                 *slot = T::from_sample(sample);
                             }
                         }
 
                         let stream = match sample_format {
                             SampleFormat::F32 => {
-                                let q = queue_cb.clone();
+                                let b = buffer_bg.clone();
                                 device.build_output_stream(
                                     config,
-                                    move |data: &mut [f32], _| fill_output(data, &q),
+                                    move |data: &mut [f32], _| {
+                                        fill_output(
+                                            data,
+                                            &b,
+                                            &hb_cb,
+                                            &active_sent,
+                                            &ctrl_active,
+                                            generation,
+                                        );
+                                    },
                                     err_fn,
                                     None,
                                 )
                             }
                             SampleFormat::I16 => {
-                                let q = queue_cb.clone();
+                                let b = buffer_bg.clone();
                                 device.build_output_stream(
                                     config,
-                                    move |data: &mut [i16], _| fill_output(data, &q),
+                                    move |data: &mut [i16], _| {
+                                        fill_output(
+                                            data,
+                                            &b,
+                                            &hb_cb,
+                                            &active_sent,
+                                            &ctrl_active,
+                                            generation,
+                                        );
+                                    },
                                     err_fn,
                                     None,
                                 )
                             }
                             SampleFormat::U16 => {
-                                let q = queue_cb.clone();
+                                let b = buffer_bg.clone();
                                 device.build_output_stream(
                                     config,
-                                    move |data: &mut [u16], _| fill_output(data, &q),
+                                    move |data: &mut [u16], _| {
+                                        fill_output(
+                                            data,
+                                            &b,
+                                            &hb_cb,
+                                            &active_sent,
+                                            &ctrl_active,
+                                            generation,
+                                        );
+                                    },
                                     err_fn,
                                     None,
                                 )
                             }
                             other => {
-                                return Err(anyhow!(
-                                    "Unsupported WASAPI output sample format: {other:?}"
-                                ));
+                                return Err(OpenFailure {
+                                    action: RecoveryAction::Reconnect,
+                                    detail: format!(
+                                        "Unsupported WASAPI output sample format: {other:?}"
+                                    ),
+                                });
                             }
                         }
-                        .context("Opening Windows speaker stream")?;
-                        stream.play().context("Starting Windows speaker stream")?;
-                        Ok((stream, out_rate, channels))
+                        .map_err(|e| open_cpal_failure("Opening Windows speaker stream", e))?;
+
+                        stream
+                            .play()
+                            .map_err(|e| open_cpal_failure("Starting Windows speaker stream", e))?;
+
+                        Ok(ActiveStream {
+                            stream,
+                            label: format!("{label} ({out_rate} Hz, {channels} ch)"),
+                            heartbeat,
+                        })
                     };
 
-                    match init() {
-                        Ok((_stream, out_rate, channels)) => {
-                            let _ = ready_tx.send(Ok((out_rate, channels)));
-                            let _ = stop_rx.recv();
-                        }
-                        Err(e) => {
-                            let _ = ready_tx.send(Err(e));
-                        }
+                    let failed = run_blocking_supervisor(
+                        policy,
+                        ActivityWatchdog::DEFAULT_STALL_TIMEOUT,
+                        &ctrl_rx,
+                        open_stream,
+                        |notice| match notice {
+                            SupervisorNotice::Opened { label, recovered } => {
+                                if let Some(tx) = ready_tx.take() {
+                                    let _ = tx.send(Ok(()));
+                                }
+                                if !recovered {
+                                    crate::log(format!(
+                                        "[AUDIO] WASAPI speaker opened on {label}"
+                                    ));
+                                }
+                            }
+                            SupervisorNotice::Active { label, recovered } => {
+                                if recovered {
+                                    crate::log(format!(
+                                        "[AUDIO] WASAPI speaker recovered on {label}"
+                                    ));
+                                }
+                            }
+                            SupervisorNotice::Reconnecting {
+                                reason,
+                                attempt,
+                                max_retries,
+                                delay,
+                            } => {
+                                if let Some(tx) = ready_tx.take() {
+                                    let _ = tx.send(Ok(()));
+                                }
+                                crate::log(format!(
+                                    "[AUDIO] WASAPI speaker disconnected ({reason}); reconnecting in {} ms (attempt {attempt}/{max_retries})",
+                                    delay.as_millis()
+                                ));
+                            }
+                            SupervisorNotice::Failed(msg) => {
+                                crate::log(format!("[AUDIO] WASAPI speaker failed: {msg}"));
+                                let full = format!("WASAPI speaker failed: {msg}");
+                                if let Ok(mut guard) = fatal_bg.lock() {
+                                    *guard = Some(full.clone());
+                                }
+                                if let Some(tx) = ready_tx.take() {
+                                    let _ = tx.send(Err(anyhow!(full)));
+                                }
+                            }
+                        },
+                    );
+
+                    let _ = failed;
+                    if let Some(tx) = ready_tx.take() {
+                        let _ = tx.send(Ok(()));
                     }
                 })
                 .context("Spawning WASAPI speaker thread")?;
 
-            let (out_rate, channels) = ready_rx
+            if let Err(err) = ready_rx
                 .recv()
-                .context("WASAPI speaker thread exited unexpectedly")??;
+                .context("WASAPI speaker thread exited unexpectedly")?
+            {
+                cancel_watch.abort();
+                let _ = stop_tx.send(SupervisorEvent::Stop);
+                let _ = thread.join();
+                return Err(err);
+            }
+
             Ok(Self {
-                queue,
-                resampler: LinearResampler::new(SPEC.sample_rate, out_rate),
-                channels: channels.max(1),
-                _stop: stop_tx,
+                buffer,
+                fatal,
+                stop: stop_tx,
+                cancel_watch,
+                thread: Some(thread),
             })
         }
 
-        pub fn write(&mut self, pcm: &[i16]) {
-            let mut resampled = Vec::with_capacity(pcm.len() + 16);
-            self.resampler.push(pcm, &mut resampled);
-            if let Ok(mut queue) = self.queue.lock() {
-                let max_samples = 48_000 * self.channels / 2;
-                for sample in resampled {
-                    for _ in 0..self.channels {
-                        if queue.len() >= max_samples {
-                            queue.pop_front();
-                        }
-                        queue.push_back(sample);
-                    }
-                }
+        pub fn write(&mut self, pcm: &[i16]) -> Result<()> {
+            if let Some(msg) = self.fatal.lock().ok().and_then(|g| g.clone()) {
+                bail!("{msg}");
+            }
+            if let Ok(mut buffer) = self.buffer.lock() {
+                buffer.push_mono(pcm);
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for Speaker {
+        fn drop(&mut self) {
+            self.cancel_watch.abort();
+            let _ = self.stop.send(SupervisorEvent::Stop);
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
             }
         }
     }
@@ -473,27 +836,166 @@ struct PulseCapture(tokio::sync::broadcast::Receiver<Result<[i16; FRAME], String
 
 #[cfg(not(windows))]
 impl PulseCapture {
-    fn start(stream: PulseStream, readers: &mut JoinSet<()>) -> Result<Self> {
-        let mut child = pulse(stream).with_context(|| format!("Opening {stream:?}"))?;
-        let mut stdout = child.stdout.take().context("Missing audio capture pipe")?;
+    fn start(
+        stream: PulseStream,
+        policy: BackoffPolicy,
+        cancel: CancellationToken,
+        readers: &mut JoinSet<()>,
+    ) -> Result<Self> {
+        let (initial_child, initial_err) = match pulse(stream) {
+            Ok(child) => (Some(child), None),
+            Err(err) if is_permanent_spawn_error(&err) => {
+                return Err(err).with_context(|| format!("Opening {stream:?}"));
+            }
+            Err(err) => (None, Some(err)),
+        };
+
         // Pulse sources have independent clocks. Keep up to 160 ms per source
         // and drop the oldest frames when capture runs ahead of the Opus clock.
         let (tx, rx) = tokio::sync::broadcast::channel(8);
         readers.spawn(async move {
-            // Keep the kill-on-drop process alive for the lifetime of this reader.
-            let _child = child;
+            #[cfg(target_os = "linux")]
+            let allow_idle_stability = matches!(stream, PulseStream::Monitor);
+            #[cfg(not(target_os = "linux"))]
+            let allow_idle_stability = false;
+
+            let mut retry = RetryState::new(policy).with_idle_stability(allow_idle_stability);
+            let mut recovering = false;
+            let mut pending_child = initial_child;
+            let mut pending_err = initial_err;
             let mut raw = [0; FRAME * 2];
+
             loop {
-                if let Err(e) = stdout.read_exact(&mut raw).await {
-                    let _ = tx.send(Err(format!("pacat {stream:?} capture stopped: {e}")));
+                if cancel.is_cancelled() || tx.receiver_count() == 0 {
                     break;
                 }
-                let mut pcm = [0; FRAME];
-                for (sample, pair) in pcm.iter_mut().zip(raw.as_chunks::<2>().0) {
-                    *sample = i16::from_le_bytes(*pair);
-                }
-                if tx.send(Ok(pcm)).is_err() {
+
+                let child = if let Some(err) = pending_err.take() {
+                    Err(err)
+                } else if let Some(child) = pending_child.take() {
+                    Ok(child)
+                } else {
+                    pulse(stream)
+                };
+
+                let mut child = match child {
+                    Ok(child) => child,
+                    Err(err) => {
+                        if is_permanent_spawn_error(&err) {
+                            let _ = tx.send(Err(format!(
+                                "pacat {stream:?} capture unavailable: {err:#}"
+                            )));
+                            break;
+                        }
+                        match retry.on_failure(Instant::now()) {
+                            RetryDecision::Retry {
+                                attempt,
+                                max_retries,
+                                delay,
+                            } => {
+                                recovering = true;
+                                log(format!(
+                                    "[AUDIO] pacat {stream:?} open failed ({err:#}); reconnecting in {} ms (attempt {attempt}/{max_retries})",
+                                    delay.as_millis()
+                                ));
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => break,
+                                    _ = time::sleep(delay) => {}
+                                }
+                                continue;
+                            }
+                            RetryDecision::Exhausted { attempts } => {
+                                log(format!(
+                                    "[AUDIO] pacat {stream:?} capture recovery exhausted after {attempts} attempts: {err:#}"
+                                ));
+                                let _ = tx.send(Err(format!(
+                                    "pacat {stream:?} capture stopped after {attempts} reconnect attempts: {err:#}"
+                                )));
+                                break;
+                            }
+                        }
+                    }
+                };
+
+                let Some(mut stdout) = child.stdout.take() else {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    let _ = tx.send(Err(format!(
+                        "pacat {stream:?} capture stopped: missing stdout pipe"
+                    )));
                     break;
+                };
+
+                retry.mark_connected(Instant::now());
+
+                let read_err = loop {
+                    let read_res = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            drop(stdout);
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            return;
+                        }
+                        res = stdout.read_exact(&mut raw) => res,
+                    };
+                    match read_res {
+                        Ok(_) => {
+                            retry.mark_activity(Instant::now());
+                            if recovering {
+                                recovering = false;
+                                log(format!("[AUDIO] pacat {stream:?} capture recovered"));
+                            }
+                            let mut pcm = [0; FRAME];
+                            for (sample, pair) in pcm.iter_mut().zip(raw.as_chunks::<2>().0) {
+                                *sample = i16::from_le_bytes(*pair);
+                            }
+                            if tx.send(Ok(pcm)).is_err() {
+                                drop(stdout);
+                                let _ = child.kill().await;
+                                let _ = child.wait().await;
+                                return;
+                            }
+                        }
+                        Err(e) => break e,
+                    }
+                };
+
+                drop(stdout);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+
+                if cancel.is_cancelled() || tx.receiver_count() == 0 {
+                    break;
+                }
+
+                match retry.on_failure(Instant::now()) {
+                    RetryDecision::Retry {
+                        attempt,
+                        max_retries,
+                        delay,
+                    } => {
+                        recovering = true;
+                        log(format!(
+                            "[AUDIO] pacat {stream:?} capture stopped ({read_err}); reconnecting in {} ms (attempt {attempt}/{max_retries})",
+                            delay.as_millis()
+                        ));
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => break,
+                            _ = time::sleep(delay) => {}
+                        }
+                    }
+                    RetryDecision::Exhausted { attempts } => {
+                        log(format!(
+                            "[AUDIO] pacat {stream:?} capture recovery exhausted after {attempts} attempts: {read_err}"
+                        ));
+                        let _ = tx.send(Err(format!(
+                            "pacat {stream:?} capture stopped after {attempts} reconnect attempts: {read_err}"
+                        )));
+                        break;
+                    }
                 }
             }
         });
@@ -506,7 +1008,7 @@ impl PulseCapture {
             match self.0.try_recv() {
                 Ok(frame) => return frame.map_err(anyhow::Error::msg),
                 Err(TryRecvError::Lagged(_)) => continue,
-                // A suspended output monitor can remain silent indefinitely.
+                // A suspended output monitor or a stream in reconnect backoff emits silence.
                 Err(TryRecvError::Empty) => return Ok([0; FRAME]),
                 Err(TryRecvError::Closed) => bail!("Audio capture reader stopped"),
             }
@@ -611,26 +1113,54 @@ impl Source {
     }
 
     async fn transmit(
+        self,
+        track: Arc<TrackLocalStaticSample>,
+        stats: Arc<Stats>,
+        mic_muted: Arc<AtomicBool>,
+        cancel: CancellationToken,
+    ) -> Result<()> {
+        self.transmit_with_policy(track, stats, mic_muted, cancel, BackoffPolicy::RTC)
+            .await
+    }
+
+    async fn transmit_with_policy(
         mut self,
         track: Arc<TrackLocalStaticSample>,
         stats: Arc<Stats>,
         mic_muted: Arc<AtomicBool>,
+        cancel: CancellationToken,
+        policy: BackoffPolicy,
     ) -> Result<()> {
         #[cfg(not(windows))]
         let mut readers = JoinSet::new();
         #[cfg(not(windows))]
         let mut input = match self {
-            Self::Mic => Some(PulseCapture::start(PulseStream::Microphone, &mut readers)?),
+            Self::Mic => Some(PulseCapture::start(
+                PulseStream::Microphone,
+                policy,
+                cancel.clone(),
+                &mut readers,
+            )?),
             #[cfg(target_os = "linux")]
-            Self::Monitor => Some(PulseCapture::start(PulseStream::Monitor, &mut readers)?),
+            Self::Monitor => Some(PulseCapture::start(
+                PulseStream::Monitor,
+                policy,
+                cancel.clone(),
+                &mut readers,
+            )?),
             #[cfg(target_os = "linux")]
-            Self::MicPriority => Some(PulseCapture::start(PulseStream::Microphone, &mut readers)?),
+            Self::MicPriority => Some(PulseCapture::start(
+                PulseStream::Microphone,
+                policy,
+                cancel.clone(),
+                &mut readers,
+            )?),
             _ => None,
         };
         #[cfg(target_os = "linux")]
         let mut priority = if matches!(self, Self::MicPriority) {
             Some((
-                PulseCapture::start(PulseStream::Monitor, &mut readers)?,
+                PulseCapture::start(PulseStream::Monitor, policy, cancel.clone(), &mut readers)?,
                 MicPriority::default(),
             ))
         } else {
@@ -638,7 +1168,7 @@ impl Source {
         };
         #[cfg(windows)]
         let mut mic = if matches!(self, Self::Mic) {
-            Some(wasapi::Mic::open()?)
+            Some(wasapi::Mic::open(policy, cancel.clone())?)
         } else {
             None
         };
@@ -648,17 +1178,20 @@ impl Source {
         let mut pcm = [0i16; FRAME];
         #[cfg(target_os = "linux")]
         let mic_source = matches!(self, Self::Mic | Self::MicPriority);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(all(not(target_os = "linux"), not(windows)))]
         let mic_source = matches!(self, Self::Mic);
         loop {
-            clock.tick().await;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = clock.tick() => {}
+            }
             match &mut self {
                 #[cfg(windows)]
                 Self::Mic => {
                     mic.as_mut()
                         .context("WASAPI mic unavailable")?
-                        .read_frame(&mut pcm)
-                        .await?;
+                        .next_frame(&mut pcm)?;
                     if mic_muted.load(Relaxed) {
                         pcm.fill(0);
                     }
@@ -690,33 +1223,189 @@ impl Source {
                 }
             }
             let data = Bytes::from(codec.encode_vec(&pcm, 4000)?);
-            track
-                .write_sample(&Sample {
-                    data,
-                    duration: PERIOD,
-                    ..Default::default()
-                })
-                .await?;
+            let sample = Sample {
+                data,
+                duration: PERIOD,
+                ..Default::default()
+            };
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                res = track.write_sample(&sample) => res?,
+            }
             stats.outgoing_peak.fetch_max(peak(&pcm), Relaxed);
             let count = stats.sent.fetch_add(1, Relaxed) + 1;
             if count == 50 || count.is_multiple_of(250) {
                 send(stats.snapshot(false));
             }
         }
+        #[cfg(not(windows))]
+        readers.shutdown().await;
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+struct PulseSpeaker {
+    child: Option<Child>,
+    retry: RetryState,
+    next_retry_at: Option<Instant>,
+    recovering: bool,
+    writes_since_open: usize,
+    cancel: CancellationToken,
+}
+
+#[cfg(not(windows))]
+impl PulseSpeaker {
+    fn new(policy: BackoffPolicy, cancel: CancellationToken) -> Self {
+        Self {
+            child: None,
+            retry: RetryState::new(policy),
+            next_retry_at: None,
+            recovering: false,
+            writes_since_open: 0,
+            cancel,
+        }
+    }
+
+    async fn write(&mut self, pcm: &[i16]) -> Result<()> {
+        if self.cancel.is_cancelled() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if self.next_retry_at.is_some_and(|at| now < at) {
+            return Ok(());
+        }
+
+        if self.child.is_none() {
+            match pulse(PulseStream::Playback) {
+                Ok(child) => {
+                    self.child = Some(child);
+                    self.next_retry_at = None;
+                    self.writes_since_open = 0;
+                    self.retry.mark_connected(now);
+                }
+                Err(err) if is_permanent_spawn_error(&err) => return Err(err),
+                Err(err) => return self.handle_failure(now, format!("{err:#}")),
+            }
+        }
+
+        if let Some(child) = self.child.as_mut()
+            && let Ok(Some(status)) = child.try_wait()
+        {
+            self.drop_child().await;
+            return self.handle_failure(
+                Instant::now(),
+                format!("pacat playback exited with {status}"),
+            );
+        }
+
+        let Some(output) = self.child.as_mut().and_then(|c| c.stdin.as_mut()) else {
+            self.drop_child().await;
+            return self.handle_failure(Instant::now(), "speaker pipe closed".into());
+        };
+        let bytes: Vec<_> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let write_res = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return Ok(()),
+            res = time::timeout(Duration::from_secs(1), output.write_all(&bytes)) => res,
+        };
+        match write_res {
+            Ok(Ok(())) => {
+                self.writes_since_open = self.writes_since_open.saturating_add(1);
+                if self.writes_since_open >= 3 {
+                    self.retry.mark_activity(Instant::now());
+                    if self.recovering {
+                        self.recovering = false;
+                        log("[AUDIO] pacat Playback recovered");
+                    }
+                }
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                self.drop_child().await;
+                if self.cancel.is_cancelled() {
+                    return Ok(());
+                }
+                self.handle_failure(Instant::now(), e.to_string())
+            }
+            Err(_) => {
+                self.drop_child().await;
+                if self.cancel.is_cancelled() {
+                    return Ok(());
+                }
+                self.handle_failure(Instant::now(), "playback write timed out".into())
+            }
+        }
+    }
+
+    async fn drop_child(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            drop(child.stdin.take());
+            let _ = child.start_kill();
+            let _ = time::timeout(Duration::from_millis(100), child.wait()).await;
+        }
+    }
+
+    fn handle_failure(&mut self, now: Instant, reason: String) -> Result<()> {
+        match self.retry.on_failure(now) {
+            RetryDecision::Retry {
+                attempt,
+                max_retries,
+                delay,
+            } => {
+                self.recovering = true;
+                self.next_retry_at = Some(now + delay);
+                log(format!(
+                    "[AUDIO] pacat Playback failed ({reason}); reconnecting in {} ms (attempt {attempt}/{max_retries})",
+                    delay.as_millis()
+                ));
+                Ok(())
+            }
+            RetryDecision::Exhausted { attempts } => {
+                log(format!(
+                    "[AUDIO] pacat Playback recovery exhausted after {attempts} attempts: {reason}"
+                ));
+                bail!("Audio playback failed after {attempts} reconnect attempts: {reason}")
+            }
+        }
+    }
+
+    async fn finish(&mut self) -> Result<()> {
+        if let Some(mut speaker) = self.child.take() {
+            drop(speaker.stdin.take());
+            if let Ok(result) = time::timeout(Duration::from_millis(750), speaker.wait()).await
+                && !result?.success()
+                && !self.recovering
+            {
+                bail!("audio playback failed");
+            }
+        }
+        Ok(())
     }
 }
 
 struct Sink {
     play: bool,
+    cancel: CancellationToken,
+    policy: BackoffPolicy,
     #[cfg(not(windows))]
-    speaker: Option<Child>,
+    speaker: Option<PulseSpeaker>,
     #[cfg(windows)]
     speaker: Option<wasapi::Speaker>,
     file: Option<WavWriter<BufWriter<File>>>,
 }
 
 impl Sink {
-    fn open(options: &Options) -> Result<Self> {
+    fn open(options: &Options, cancel: CancellationToken) -> Result<Self> {
+        Self::open_with_policy(options, cancel, BackoffPolicy::RTC)
+    }
+
+    fn open_with_policy(
+        options: &Options,
+        cancel: CancellationToken,
+        policy: BackoffPolicy,
+    ) -> Result<Self> {
         let file = if let Some(path) = &options.output {
             let mut open = OpenOptions::new();
             open.write(true).create_new(true);
@@ -729,6 +1418,8 @@ impl Sink {
         };
         Ok(Self {
             play: options.play,
+            cancel,
+            policy,
             speaker: None,
             file,
         })
@@ -740,27 +1431,21 @@ impl Sink {
                 file.write_sample(*sample)?;
             }
         }
-        if self.play {
+        if self.play && !self.cancel.is_cancelled() {
             #[cfg(not(windows))]
             {
-                if self.speaker.is_none() {
-                    self.speaker = Some(pulse(PulseStream::Playback)?);
-                }
-                let output = self
+                let speaker = self
                     .speaker
-                    .as_mut()
-                    .and_then(|c| c.stdin.as_mut())
-                    .context("speaker pipe closed")?;
-                let bytes: Vec<_> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
-                time::timeout(Duration::from_secs(1), output.write_all(&bytes)).await??;
+                    .get_or_insert_with(|| PulseSpeaker::new(self.policy, self.cancel.clone()));
+                speaker.write(pcm).await?;
             }
             #[cfg(windows)]
             {
                 if self.speaker.is_none() {
-                    self.speaker = Some(wasapi::Speaker::open()?);
+                    self.speaker = Some(wasapi::Speaker::open(self.policy, self.cancel.clone())?);
                 }
                 if let Some(speaker) = &mut self.speaker {
-                    speaker.write(pcm);
+                    speaker.write(pcm)?;
                 }
             }
         }
@@ -773,12 +1458,7 @@ impl Sink {
         }
         #[cfg(not(windows))]
         if let Some(mut speaker) = self.speaker.take() {
-            drop(speaker.stdin.take());
-            if let Ok(result) = time::timeout(Duration::from_millis(750), speaker.wait()).await
-                && !result?.success()
-            {
-                bail!("audio playback failed");
-            }
+            speaker.finish().await?;
         }
         #[cfg(windows)]
         {
@@ -793,16 +1473,19 @@ pub struct Audio {
     sink: Arc<Mutex<Sink>>,
     stats: Arc<Stats>,
     mic_muted: Arc<AtomicBool>,
+    cancel: CancellationToken,
     tx: JoinSet<()>,
 }
 
 impl Audio {
     pub fn open(options: &Options) -> Result<Self> {
+        let cancel = CancellationToken::new();
         Ok(Self {
             sources: Source::open(options)?,
-            sink: Arc::new(Mutex::new(Sink::open(options)?)),
+            sink: Arc::new(Mutex::new(Sink::open(options, cancel.clone())?)),
             stats: Arc::default(),
             mic_muted: Arc::default(),
+            cancel,
             tx: JoinSet::new(),
         })
     }
@@ -820,9 +1503,11 @@ impl Audio {
     pub fn receive(&self, pc: &RTCPeerConnection) {
         let sink = self.sink.clone();
         let stats = self.stats.clone();
+        let cancel = self.cancel.clone();
         pc.on_track(Box::new(move |track, _, _| {
             let sink = sink.clone();
             let stats = stats.clone();
+            let cancel = cancel.clone();
             Box::pin(async move {
                 if track.kind() != RTPCodecType::Audio {
                     return;
@@ -830,7 +1515,15 @@ impl Audio {
                 let result: Result<()> = async {
                     let mut decoder = Decoder::new(48000, Channels::Mono)?;
                     let mut pcm = [0i16; 5760];
-                    while let Ok((packet, _)) = track.read_rtp().await {
+                    loop {
+                        let packet = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => break,
+                            res = track.read_rtp() => match res {
+                                Ok((packet, _)) => packet,
+                                Err(_) => break,
+                            },
+                        };
                         stats.received.fetch_add(1, Relaxed);
                         let samples = decoder.decode(&packet.payload, &mut pcm, false)?;
                         stats
@@ -842,7 +1535,9 @@ impl Audio {
                     Ok(())
                 }
                 .await;
-                if let Err(e) = result {
+                if let Err(e) = result
+                    && !cancel.is_cancelled()
+                {
                     send(json!({"kind":"fatal","message":format!("Audio receive failed: {e:#}")}));
                 }
             })
@@ -923,12 +1618,21 @@ impl Audio {
         for (source, track) in self.sources.drain(..).zip(tracks) {
             let stats = self.stats.clone();
             let mic_muted = self.mic_muted.clone();
+            let cancel = self.cancel.clone();
             let dc = dc.clone();
             self.tx.spawn(async move {
                 while dc.ready_state() != RTCDataChannelState::Open {
-                    time::sleep(PERIOD).await;
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return,
+                        _ = time::sleep(PERIOD) => {}
+                    }
                 }
-                if let Err(e) = source.transmit(track, stats, mic_muted).await {
+                if let Err(e) = source
+                    .transmit(track, stats, mic_muted, cancel.clone())
+                    .await
+                    && !cancel.is_cancelled()
+                {
                     send(json!({"kind":"fatal","message":format!("Audio input failed: {e:#}")}));
                 }
             });
@@ -936,6 +1640,7 @@ impl Audio {
     }
 
     pub async fn finish(&mut self) -> Result<()> {
+        self.cancel.cancel();
         self.tx.shutdown().await;
         self.sink.lock().await.finish().await?;
         send(self.stats.snapshot(true));
@@ -999,11 +1704,23 @@ mod tests {
                 &pacat,
                 r#"#!/bin/sh
 case "$*" in
+    *--playback*)
+        if test -e "stop-playback"; then exit 1; fi
+        if test -e "fail-once-playback"; then
+            "$RM" -f "fail-once-playback"
+            exit 1
+        fi
+        exec "$CAT" > playback.raw
+        ;;
     *--device=@DEFAULT_MONITOR@*) source=speaker ;;
     *--record*) source=mic ;;
     *) exit 1 ;;
 esac
 if test -e "stop-$source"; then exit 1; fi
+if test -e "fail-once-$source"; then
+    "$RM" -f "fail-once-$source"
+    exit 1
+fi
 if test -e "idle-$source"; then exec "$SLEEP" 10; fi
 while "$CAT" "$source.pcm"; do "$SLEEP" 0.095; done
 "#,
@@ -1030,6 +1747,10 @@ while "$CAT" "$source.pcm"; do "$SLEEP" 0.095; done
                 .env(
                     "CAT",
                     freefall::options::executable("cat").context("missing cat")?,
+                )
+                .env(
+                    "RM",
+                    freefall::options::executable("rm").context("missing rm")?,
                 )
                 .env(
                     "SLEEP",
@@ -1069,10 +1790,62 @@ while "$CAT" "$source.pcm"; do "$SLEEP" 0.095; done
         )
         .await??;
         assert!(peak(&pcm) < 100, "idle monitor should send silence");
+        let _ = std::fs::remove_file("idle-speaker");
+
+        // Transient capture disconnect: emits silence while reconnecting, then recovers.
+        let fast_policy = BackoffPolicy {
+            initial_delay: Duration::from_millis(30),
+            max_delay: Duration::from_millis(60),
+            max_retries: 3,
+            stable_reset: Duration::from_secs(5),
+        };
+        std::fs::write("fail-once-speaker", "")?;
+        {
+            let cancel = CancellationToken::new();
+            let mut readers = JoinSet::new();
+            let mut capture = PulseCapture::start(
+                PulseStream::Monitor,
+                fast_policy,
+                cancel.clone(),
+                &mut readers,
+            )?;
+            // During reconnect backoff, frame() returns silence instead of failing.
+            let initial = capture.frame()?;
+            assert_eq!(initial, [0; FRAME]);
+            let mut recovered_peak = 0u64;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                let pcm = capture.frame()?;
+                recovered_peak = recovered_peak.max(peak(&pcm));
+                if recovered_peak > 5000 {
+                    break;
+                }
+                time::sleep(PERIOD).await;
+            }
+            assert!(
+                recovered_peak > 5000,
+                "expected monitor capture to recover after transient exit (peak={recovered_peak})"
+            );
+            cancel.cancel();
+            readers.shutdown().await;
+        }
+
+        // Permanent capture failure: sends silence during retries, then exhausts with error.
         std::fs::write("stop-speaker", "")?;
+        let (sender, receiver, opus) = loopback_peers().await?;
+        let track = add_track(&sender, opus, "audio", RTCRtpTransceiverDirection::Sendrecv).await?;
+        connect(&sender, &receiver).await?;
+        let stats = Arc::new(Stats::default());
+        let cancel = CancellationToken::new();
         let error = time::timeout(
             Duration::from_secs(3),
-            round_trip(Source::Monitor, "stopped-monitor.wav".into()),
+            Source::Monitor.transmit_with_policy(
+                track,
+                stats.clone(),
+                Arc::default(),
+                cancel,
+                fast_policy,
+            ),
         )
         .await?
         .unwrap_err();
@@ -1080,6 +1853,88 @@ while "$CAT" "$source.pcm"; do "$SLEEP" 0.095; done
             error.to_string().contains("Monitor capture stopped"),
             "{error}"
         );
+        assert!(
+            stats.sent.load(Relaxed) > 0,
+            "expected silence frames to be sent while retrying before failing"
+        );
+        assert_eq!(
+            stats.outgoing_peak.load(Relaxed),
+            0,
+            "expected only silence during reconnect backoff"
+        );
+        sender.close().await?;
+        receiver.close().await?;
+
+        // Immediate cancellation mid-backoff must not hang waiting for a long retry delay.
+        {
+            let slow_policy = BackoffPolicy {
+                initial_delay: Duration::from_secs(30),
+                max_delay: Duration::from_secs(60),
+                max_retries: 4,
+                stable_reset: Duration::from_secs(5),
+            };
+            let cancel = CancellationToken::new();
+            let mut readers = JoinSet::new();
+            let _capture = PulseCapture::start(
+                PulseStream::Monitor,
+                slow_policy,
+                cancel.clone(),
+                &mut readers,
+            )?;
+            time::sleep(Duration::from_millis(40)).await;
+            let started = Instant::now();
+            cancel.cancel();
+            time::timeout(Duration::from_secs(1), readers.shutdown()).await?;
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "capture cancellation hung in backoff"
+            );
+        }
+
+        // Playback recovery: survives transient broken pipe and resumes writing audio,
+        // then fails cleanly once retries are permanently exhausted.
+        {
+            let cancel = CancellationToken::new();
+            let mut speaker = PulseSpeaker::new(fast_policy, cancel.clone());
+            let tone = [2_000i16; FRAME];
+            std::fs::write("fail-once-playback", "")?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut recovered = false;
+            while Instant::now() < deadline {
+                speaker.write(&tone).await?;
+                if std::fs::metadata("playback.raw").is_ok_and(|m| m.len() >= (FRAME * 2) as u64) {
+                    recovered = true;
+                    break;
+                }
+                time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(
+                recovered,
+                "expected playback to recover after transient exit"
+            );
+            speaker.finish().await?;
+
+            // Permanent playback failure exhausts bounded retries.
+            std::fs::write("stop-playback", "")?;
+            let mut broken = PulseSpeaker::new(fast_policy, cancel);
+            let mut playback_err = None;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if let Err(err) = broken.write(&tone).await {
+                    playback_err = Some(err);
+                    break;
+                }
+                time::sleep(Duration::from_millis(15)).await;
+            }
+            let err =
+                playback_err.context("expected permanent playback failure to exhaust retries")?;
+            assert!(
+                err.to_string()
+                    .contains("Audio playback failed after 3 reconnect attempts"),
+                "{err}"
+            );
+        }
+
         Ok(())
     }
 
@@ -1121,8 +1976,9 @@ while "$CAT" "$source.pcm"; do "$SLEEP" 0.095; done
         let tracks = sound.negotiate(tracks, &answer)?;
         assert_eq!(tracks.len(), 2);
         let mut tasks = JoinSet::new();
+        let cancel = CancellationToken::new();
         for (source, track) in sound.sources.drain(..).zip(tracks) {
-            tasks.spawn(source.transmit(track, Arc::default(), Arc::default()));
+            tasks.spawn(source.transmit(track, Arc::default(), Arc::default(), cancel.clone()));
         }
         let mut received = std::collections::HashSet::new();
         for _ in 0..2 {
@@ -1268,7 +2124,9 @@ while "$CAT" "$source.pcm"; do "$SLEEP" 0.095; done
         sound.receive(&receiver);
         let track = add_track(&sender, opus, "audio", RTCRtpTransceiverDirection::Sendrecv).await?;
         connect(&sender, &receiver).await?;
-        let tx = tokio::spawn(source.transmit(track, Arc::default(), Arc::default()));
+        let cancel = CancellationToken::new();
+        let tx =
+            tokio::spawn(source.transmit(track, Arc::default(), Arc::default(), cancel.clone()));
         while sound.stats.rx_samples.load(Relaxed) < 16_000 {
             if tx.is_finished() {
                 tx.await??;
@@ -1276,7 +2134,8 @@ while "$CAT" "$source.pcm"; do "$SLEEP" 0.095; done
             }
             time::sleep(PERIOD).await;
         }
-        tx.abort();
+        cancel.cancel();
+        let _ = time::timeout(Duration::from_secs(1), tx).await;
         sender.close().await?;
         receiver.close().await?;
         sound.finish().await?;
