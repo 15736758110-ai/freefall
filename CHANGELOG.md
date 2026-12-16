@@ -2,6 +2,15 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.5.0]
+
+### Added
+- Parent-directed planner: typed goals route through a tool-using planner that issues acknowledged directives to Skydive, collects progress reports, and holds the operator during corrections and human decisions.
+- Dedicated planner session pane, text input by default in planner sessions, and live review-timing changes from the bar, Chrome, or the terminal.
+
+### Fixed
+- Wake-word microphone status and samples are now delivered in order on Linux, so recovery resets no longer race stale samples from a disconnected device.
+
 ## [0.4.2]
 
 ### Fixed

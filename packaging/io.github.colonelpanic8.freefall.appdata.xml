@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.5.0" date="2026-12-15">
+      <description>
+        <p>Added a parent planner that directs Skydive from a dedicated session pane, and fixed ordering of wake-word microphone recovery events on Linux.</p>
+      </description>
+    </release>
     <release version="0.4.2" date="2026-12-15">
       <description>
         <p>Fixed Linux release desktop/AppStream metadata validation on Ubuntu 22.04, Windows single-instance named-pipe reacquisition, and Linux CI APT setup.</p>
