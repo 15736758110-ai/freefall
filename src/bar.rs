@@ -2588,6 +2588,23 @@ async fn cancel_auth_probe(probe: &mut Option<tokio::task::JoinHandle<()>>) {
     }
 }
 
+fn reload_accounts_with(
+    requested: &mut Option<String>,
+    load: impl Fn(Option<&str>) -> Result<auth::Accounts>,
+) -> (Option<auth::Accounts>, Option<String>) {
+    match load(requested.as_deref()) {
+        Ok(accounts) => (Some(accounts), None),
+        Err(err) if requested.is_some() => match load(None) {
+            Ok(fallback) => {
+                *requested = None;
+                (Some(fallback), Some(format!("{err:#}")))
+            }
+            Err(_) => (None, Some(format!("{err:#}"))),
+        },
+        Err(err) => (None, Some(format!("{err:#}"))),
+    }
+}
+
 fn spawn_auth_probe(
     accounts: &auth::Accounts,
     events: &mpsc::UnboundedSender<BarEvent>,
@@ -2681,9 +2698,7 @@ fn spawn_driver(
                                 if let Some(w) = &wake {
                                     w.set_phase(WakePhase::Standby);
                                 }
-                                if let Some(probe) = auth_probe.take() {
-                                    probe.abort();
-                                }
+                                cancel_auth_probe(&mut auth_probe).await;
                                 auth_probe = Some(spawn_auth_probe(&base_opts.accounts, &events, &repaint));
                             }
                             ConnectionState::Connecting => {
@@ -3307,21 +3322,41 @@ fn spawn_driver(
                             auth_probe = Some(spawn_auth_probe(&base_opts.accounts, &events, &repaint));
                         }
                         action @ (BarAction::RefreshAuth | BarAction::EditAccount(_)) => {
-                            let busy = active.is_some() || active_sign_in.as_ref().is_some_and(|s| !s.task.is_finished());
-                            let result = match action {
-                                BarAction::EditAccount(_) if busy => Err(anyhow::anyhow!("Disconnect or finish signing in before switching accounts.")),
-                                BarAction::EditAccount(edit) => base_opts.accounts.edit(edit).inspect(|_| base_opts.account = None),
-                                _ if busy => Ok(base_opts.accounts.clone()),
-                                _ => auth::Accounts::load(base_opts.account.as_deref(), false),
-                            };
-                            match result {
-                                Ok(accounts) => {
-                                    cancel_auth_probe(&mut auth_probe).await;
-                                    base_opts.accounts = accounts.clone();
-                                    emit(&events, &repaint, BarEvent::AccountsChanged(Ok(accounts)));
-                                    auth_probe = Some(spawn_auth_probe(&base_opts.accounts, &events, &repaint));
+                            let busy = active.is_some()
+                                || active_sign_in
+                                    .as_ref()
+                                    .is_some_and(|s| !s.task.is_finished());
+                            let (next, error) = match action {
+                                BarAction::EditAccount(_) if busy => (
+                                    None,
+                                    Some(
+                                        "Disconnect or finish signing in before switching accounts."
+                                            .into(),
+                                    ),
+                                ),
+                                BarAction::EditAccount(edit) => {
+                                    match base_opts.accounts.edit(edit) {
+                                        Ok(accounts) => {
+                                            base_opts.account = None;
+                                            (Some(accounts), None)
+                                        }
+                                        Err(e) => (None, Some(format!("{e:#}"))),
+                                    }
                                 }
-                                Err(e) => emit(&events, &repaint, BarEvent::AccountsChanged(Err(format!("{e:#}")))),
+                                _ if busy => (Some(base_opts.accounts.clone()), None),
+                                _ => reload_accounts_with(&mut base_opts.account, |name| {
+                                    auth::Accounts::load(name, false)
+                                }),
+                            };
+                            if let Some(accounts) = next {
+                                cancel_auth_probe(&mut auth_probe).await;
+                                base_opts.accounts = accounts.clone();
+                                emit(&events, &repaint, BarEvent::AccountsChanged(Ok(accounts)));
+                                auth_probe =
+                                    Some(spawn_auth_probe(&base_opts.accounts, &events, &repaint));
+                            }
+                            if let Some(err) = error {
+                                emit(&events, &repaint, BarEvent::AccountsChanged(Err(err)));
                             }
                         }
                         BarAction::Shutdown => {
@@ -9690,6 +9725,42 @@ mod tests {
         assert_eq!(original.accounts.label(), "Default");
         state.apply_bar_event(BarEvent::AccountsChanged(Err("save failed".into())));
         assert_eq!(state.session_options(None).accounts, accounts);
+        Ok(())
+    }
+
+    #[test]
+    fn reload_accounts_recovers_when_cli_override_profile_is_removed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("auth.json");
+        let work =
+            auth::Accounts::default().edit_at(&path, auth::AccountEdit::Add("Work".into()))?;
+        let _empty = work.edit_at(&path, auth::AccountEdit::RemoveCurrent)?;
+
+        let mut requested = Some("Work".to_owned());
+        let (next, err) = reload_accounts_with(&mut requested, |name| {
+            auth::Accounts::load_at(Some(&path), name, false)
+        });
+        assert_eq!(requested, None);
+        assert_eq!(next, Some(auth::Accounts::default()));
+        assert!(err.as_deref().is_some_and(|e| e.contains("Work")));
+
+        // If the underlying store itself is unreadable, keep the override intact and report error.
+        let mut corrupt_requested = Some("Work".to_owned());
+        std::fs::write(&path, "{not valid json")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        let (next, err) = reload_accounts_with(&mut corrupt_requested, |name| {
+            auth::Accounts::load_at(Some(&path), name, false)
+        });
+        assert_eq!(corrupt_requested.as_deref(), Some("Work"));
+        assert_eq!(next, None);
+        assert!(
+            err.as_deref()
+                .is_some_and(|e| e.contains("Invalid Freefall auth file"))
+        );
         Ok(())
     }
 

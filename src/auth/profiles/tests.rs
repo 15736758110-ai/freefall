@@ -125,21 +125,58 @@ fn reject_ambiguous_names_and_invalid_store_without_replacing_data() -> Result<(
     Ok(())
 }
 
+#[test]
+fn brief_lock_contention_retries_and_succeeds() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("freefall/auth.json");
+    let first = Accounts::default().edit_at(&path, AccountEdit::Add("Work".into()))?;
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .open(path.with_file_name(".auth.lock"))?;
+    lock.try_lock()?;
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(35));
+        drop(lock);
+    });
+    let second = first.edit_at(&path, AccountEdit::Add("Personal".into()))?;
+    releaser.join().unwrap();
+    assert_eq!(second.profiles.len(), 2);
+    assert_eq!(Accounts::load_at(Some(&path), None, false)?, second);
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn reject_shared_or_linked_auth_files() -> Result<()> {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("freefall/auth.json");
-    Accounts::default().edit_at(&path, AccountEdit::Add("Test".into()))?;
+    let accounts = Accounts::default().edit_at(&path, AccountEdit::Add("Test".into()))?;
     let link = dir.path().join("reference");
     symlink(&path, &link)?;
     assert!(Store::read(&link).is_err());
     fs::remove_file(&link)?;
     fs::hard_link(&path, &link)?;
     assert!(Store::read(&path).is_err());
-    fs::remove_file(link)?;
+    fs::remove_file(&link)?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
     assert!(Store::read(&path).is_err());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+
+    // Lock file must also reject symlinks and shared permissions.
+    let lock_path = path.with_file_name(".auth.lock");
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o644))?;
+    assert!(
+        accounts
+            .edit_at(&path, AccountEdit::Add("Other".into()))
+            .is_err()
+    );
+    fs::remove_file(&lock_path)?;
+    symlink(&path, &lock_path)?;
+    assert!(
+        accounts
+            .edit_at(&path, AccountEdit::Add("Other".into()))
+            .is_err()
+    );
     Ok(())
 }

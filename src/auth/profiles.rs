@@ -55,6 +55,43 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+const LOCK_RETRY_TIMEOUT: Duration = Duration::from_millis(250);
+const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+
+fn validate_private_file(file: &fs::File, label: &str) -> Result<()> {
+    let meta = file.metadata()?;
+    ensure!(meta.is_file(), "Expected a regular {label}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            meta.nlink() == 1
+                && meta.mode() & 0o077 == 0
+                && meta.uid() == rustix::process::geteuid().as_raw(),
+            "{label} must be private and owned by this user (0600)"
+        );
+    }
+    Ok(())
+}
+
+fn acquire_lock(lock: &fs::File) -> Result<()> {
+    let deadline = std::time::Instant::now() + LOCK_RETRY_TIMEOUT;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    bail!("Another process is updating accounts. Try again.");
+                }
+                std::thread::sleep(LOCK_RETRY_INTERVAL);
+            }
+            Err(std::fs::TryLockError::Error(err)) => {
+                return Err(err).context("Locking Freefall auth file");
+            }
+        }
+    }
+}
+
 impl Store {
     fn read(path: &Path) -> Result<Self> {
         // Preserve the original, single-account format until a profile is added.
@@ -86,18 +123,7 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             result => result.context("Checking Freefall auth file")?,
         };
-        let meta = file.metadata()?;
-        ensure!(meta.is_file(), "Expected a regular Freefall auth file");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            ensure!(
-                meta.nlink() == 1
-                    && meta.mode() & 0o077 == 0
-                    && meta.uid() == rustix::process::geteuid().as_raw(),
-                "Freefall auth file must be private and owned by this user (0600)"
-            );
-        }
+        validate_private_file(&file, "Freefall auth file")?;
         let mut data = Vec::new();
         file.read_to_end(&mut data)
             .context("Reading Freefall auth file")?;
@@ -147,15 +173,21 @@ impl Store {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options
-                .mode(0o600)
-                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+            options.mode(0o600).custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+            );
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_FLAG_OPEN_REPARSE_POINT prevents following a link for the lock file.
+            options.custom_flags(0x0020_0000);
         }
         let lock = options
             .open(parent.join(".auth.lock"))
             .context("Opening sign-in lock")?;
-        lock.try_lock()
-            .context("Another process is updating accounts. Try again.")?;
+        validate_private_file(&lock, "Freefall sign-in lock")?;
+        acquire_lock(&lock)?;
         let mut store = Self::read(path)?;
         let result = edit(&mut store)?;
         store.save(path)?;
@@ -208,7 +240,7 @@ impl Accounts {
         Self::load_at(freefall_auth_path().as_deref(), requested, login)
     }
 
-    pub(super) fn load_at(
+    pub(crate) fn load_at(
         path: Option<&Path>,
         requested: Option<&str>,
         login: bool,
@@ -320,9 +352,10 @@ impl TokenSlot<'_> {
         Store::update(self.path, |store| {
             let slot = store.slot(self.profile)?;
             ensure!(
-                slot.as_ref()
-                    .is_some_and(|s| s.refresh_token.trim() == previous.refresh_token
-                        && s.access_token.trim() == previous.access_token),
+                slot.as_ref().is_some_and(|s| {
+                    s.refresh_token.trim() == previous.refresh_token.trim()
+                        && s.access_token.trim() == previous.access_token.trim()
+                }),
                 "Account changed during token refresh. Please reconnect."
             );
             *slot = Some(next.clone());
