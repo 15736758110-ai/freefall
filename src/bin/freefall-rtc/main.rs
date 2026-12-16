@@ -174,7 +174,7 @@ async fn run(
         serde_json::from_slice(&read_message(&mut reader)?.context("missing answer")?)?;
     let sdp = answer["sdp"].as_str().context("expected SDP answer")?;
     let answer = RTCSessionDescription::answer(sdp.to_string())?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     let audio = match sound.negotiate(audio, &answer) {
         Ok(tracks) => tracks,
         Err(e) => {
