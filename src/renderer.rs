@@ -56,8 +56,10 @@ impl Renderer {
                             sandbox.ink.set_status(text, tone);
                             let _ = reply.send(Ok(()));
                         }
-                        Request::Visible(_visible, reply) => {
-                            let _ = reply.send(Ok(()));
+                        Request::Visible(_, reply) => {
+                            let _ = reply.send(Err(anyhow::anyhow!(
+                                "Overlay visibility toggle is not supported in sandbox mode"
+                            )));
                         }
                         #[cfg(target_os = "linux")]
                         Request::Retarget(_, reply) => {
@@ -76,71 +78,22 @@ impl Renderer {
 
     #[cfg(target_os = "linux")]
     pub async fn x11(screen: Screen, offset: (i32, i32), size: (u32, u32)) -> Result<Self> {
-        use crate::{ink::Ink, x11_overlay::X11Overlay};
-        use tiny_skia::Pixmap;
-
-        let (renderer, mut requests) = Self::channel();
+        let (renderer, requests) = Self::channel();
         let (started, ready) = oneshot::channel();
         thread::Builder::new()
             .name("x11-overlay".into())
-            .spawn(move || {
-                let mut overlay = match X11Overlay::open(offset, size) {
-                    Ok(overlay) => overlay,
+            .spawn(
+                move || match crate::x11_overlay::X11Overlay::open(offset, size) {
+                    Ok(overlay) => {
+                        if started.send(Ok(())).is_ok() {
+                            overlay.run(screen, requests);
+                        }
+                    }
                     Err(e) => {
                         let _ = started.send(Err(e));
-                        return;
                     }
-                };
-                if started.send(Ok(())).is_err() {
-                    return;
-                }
-                let mut ink = Ink::new(screen.width, screen.height);
-                let mut visible = true;
-                let redraw = |overlay: &mut X11Overlay, ink: &Ink, visible: bool| -> Result<()> {
-                    if !visible {
-                        return overlay.hide();
-                    }
-                    let mut pixels =
-                        Pixmap::new(size.0, size.1).context("Cannot allocate X11 ink buffer")?;
-                    ink.paint(&mut pixels, size.0 as i32, size.1 as i32)?;
-                    overlay.present(pixels.data_mut())
-                };
-                while let Some(request) = requests.blocking_recv() {
-                    match request {
-                        Request::Apply(cmd, reply) => {
-                            let result = ink.apply(&cmd).and_then(|cleared| {
-                                redraw(&mut overlay, &ink, visible)?;
-                                Ok(Applied { cleared, step: 0 })
-                            });
-                            let _ = reply.send(result);
-                        }
-                        Request::Status(text, tone, reply) => {
-                            ink.set_status(text, tone);
-                            let _ = reply.send(redraw(&mut overlay, &ink, visible));
-                        }
-                        Request::Visible(next, reply) => {
-                            let result = redraw(&mut overlay, &ink, next);
-                            if result.is_ok() {
-                                visible = next;
-                            }
-                            let _ = reply.send(result);
-                        }
-                        Request::Retarget(_, reply) => {
-                            let _ = reply.send(Err(anyhow::anyhow!(
-                                "Cannot move an X11 overlay to a Wayland output"
-                            )));
-                        }
-                        Request::Reset(reply) => {
-                            ink.reset();
-                            let _ = reply.send(overlay.hide());
-                        }
-                        Request::Frame(reply) => {
-                            let _ = reply
-                                .send(Err(anyhow::anyhow!("Use X11 screen capture for frames")));
-                        }
-                    }
-                }
-            })?;
+                },
+            )?;
         timeout(Duration::from_secs(4), ready)
             .await
             .context("X11 overlay startup timed out")???;

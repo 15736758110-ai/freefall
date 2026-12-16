@@ -48,6 +48,13 @@ async fn main() -> Result<()> {
                 .context("Missing overlay")?
                 .retarget("HEADLESS-1")
                 .await
+        } else if cmd["reset_overlay"] == true {
+            backend
+                .renderer
+                .as_ref()
+                .context("Missing overlay")?
+                .reset()
+                .await
         } else {
             backend.execute(&cmd).await
         };

@@ -20,7 +20,7 @@ use tokio::time::sleep;
 use crate::{
     actions::Actions,
     ink::{Tone, is_drawing},
-    options::{Mode, Options, Transport},
+    options::{Mode, Options},
     overlay::OutputTarget,
     protocol::Screen,
     renderer::Renderer,
@@ -45,7 +45,6 @@ pub struct Backend {
     pub renderer: Option<Renderer>,
     input: Input,
     actions: Actions,
-    transport: Transport,
     pub step: u8,
 }
 
@@ -198,7 +197,6 @@ impl Backend {
             renderer,
             input,
             actions: opts.actions.clone(),
-            transport: opts.transport(),
             step: 1,
         })
     }
@@ -220,6 +218,10 @@ impl Backend {
     }
 
     pub async fn execute(&mut self, cmd: &Value) -> Result<()> {
+        self.execute_command(cmd).await.map(|_| ())
+    }
+
+    pub(crate) async fn execute_command(&mut self, cmd: &Value) -> Result<bool> {
         let kind = cmd["type"].as_str().context("Missing command type")?;
         if is_drawing(kind) {
             let applied = self
@@ -228,13 +230,10 @@ impl Backend {
                 .context("Overlay unavailable")?
                 .apply(cmd)
                 .await?;
-            if applied.cleared {
-                self.transport.clear_speech();
-            }
-            return Ok(());
+            return Ok(applied.cleared);
         }
         match kind {
-            "computer.stop" | "computer.hangup" => return Ok(()),
+            "computer.stop" | "computer.hangup" => return Ok(false),
             "computer.wait" | "computer.sleep" => {
                 let seconds = cmd["duration"]
                     .as_f64()
@@ -247,7 +246,7 @@ impl Backend {
                         }) / 1000.0
                     });
                 sleep(Duration::from_secs_f64(seconds.clamp(0.0, 2.0))).await;
-                return Ok(());
+                return Ok(false);
             }
             "computer.confirm" => {
                 let title = cmd["title"]
@@ -260,7 +259,7 @@ impl Backend {
             }
             "computer.confirm.cancel" => {
                 self.status("", Tone::Info).await;
-                return Ok(());
+                return Ok(false);
             }
             _ => {}
         }
@@ -304,7 +303,7 @@ impl Backend {
             }
             Input::Android(android) => android.execute(kind, cmd).await?,
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(crate) fn discard_pending_gesture(&mut self) {
@@ -314,7 +313,6 @@ impl Backend {
     }
 
     pub async fn reset(&mut self) {
-        self.transport.clear_speech();
         self.discard_pending_gesture();
         match &mut self.input {
             Input::Linux(linux) => linux.reset().await,
@@ -407,7 +405,6 @@ mod tests {
                 renderer: None,
                 input: Input::Linux(Box::new(Linux::new(monitor))),
                 actions: Actions::default(),
-                transport: Transport::Rust,
                 step: 1,
             };
             assert!(backend.modifiers().is_empty());

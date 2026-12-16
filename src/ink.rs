@@ -319,11 +319,13 @@ fn arc_path(cx: f64, cy: f64, r: f64, start: f64, end: f64) -> Option<Path> {
 }
 
 fn erase_replies(surface: &mut Pixmap, path: &[Point], width: f32, paint: &Paint<'_>) -> bool {
-    // Clear only reduces alpha. Restrict both reads to rows touched by the eraser.
-    let radius = f64::from(width) / 2.0;
+    // Clear only reduces alpha. Restrict both reads to rows touched by the eraser
+    // (including 1 px for anti-aliased stroke edges).
+    let radius = f64::from(width) / 2.0 + 1.0;
     let top = path.iter().map(|p| p.1).fold(f64::INFINITY, f64::min) - radius;
     let bottom = path.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max) + radius;
-    let row = |y: f64| (y as usize).min(surface.height() as usize) * surface.width() as usize;
+    let row =
+        |y: f64| (y.max(0.0) as usize).min(surface.height() as usize) * surface.width() as usize;
     let area = row(top.floor())..row(bottom.ceil());
     let alpha = |image: &Pixmap| {
         image.pixels()[area.clone()]
@@ -332,6 +334,9 @@ fn erase_replies(surface: &mut Pixmap, path: &[Point], width: f32, paint: &Paint
             .sum::<u64>()
     };
     let before = alpha(surface);
+    if before == 0 {
+        return false;
+    }
     stroke_path(surface, path, width, paint, Transform::identity());
     before != alpha(surface)
 }
@@ -413,6 +418,14 @@ pub fn is_drawing(kind: &str) -> bool {
     )
 }
 
+pub fn is_reply(cmd: &Value) -> bool {
+    let Some(kind) = cmd["type"].as_str() else {
+        return false;
+    };
+    let short = kind.rsplit('.').next().unwrap_or_default();
+    (short == "ink" && cmd["tool"] == "text1") || (short == "text1" && cmd["points"].is_array())
+}
+
 impl Ink {
     pub fn new(width: u32, height: u32) -> Self {
         Self {
@@ -424,6 +437,10 @@ impl Ink {
             shapes: vec![],
             status: None,
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.surface.is_none() && self.shapes.is_empty() && self.status.is_none()
     }
 
     pub fn reset(&mut self) {
@@ -484,6 +501,13 @@ impl Ink {
             "Invalid ink size"
         );
         let path = points(&cmd["points"], self.positions.get(tool).copied())?;
+        let text = if tool == "text1" {
+            let text = cmd["text"].as_str().context("Missing ink text")?;
+            ensure!(!text.trim().is_empty(), "Empty ink text");
+            Some(text)
+        } else {
+            None
+        };
         let color = Color::parse(cmd["color"].as_str().unwrap_or("primary"));
         if self.surface.is_none() {
             self.surface = Some(
@@ -493,8 +517,7 @@ impl Ink {
         }
         let surface = self.surface.as_mut().unwrap();
         let mut cleared = false;
-        if tool == "text1" {
-            let text = cmd["text"].as_str().context("Missing ink text")?;
+        if let Some(text) = text {
             if self.replies.is_none() {
                 self.replies = Some(
                     Pixmap::new(surface.width(), surface.height())
@@ -930,6 +953,97 @@ mod tests {
         assert!((image[40 * 320 + 55] >> 16) & 255 > 200);
         ink.apply(&json!({"type":"annotations.clear"}))?;
         assert!(ink.shapes.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn reply_erasure_ignores_pen_strokes_misses_and_repeated_passes() -> Result<()> {
+        assert!(is_reply(
+            &json!({"type":"computer.ink","tool":"text1","points":[[10,10]],"text":"hi"})
+        ));
+        assert!(is_reply(
+            &json!({"type":"text1","points":[[10,10]],"text":"hi"})
+        ));
+        assert!(!is_reply(
+            &json!({"type":"text1","x":10,"y":10,"text":"legacy shape"})
+        ));
+        assert!(!is_reply(
+            &json!({"type":"computer.ink","tool":"pen","points":[[10,10]]})
+        ));
+
+        let mut ink = Ink::new(640, 480);
+        assert!(ink.is_empty());
+
+        // Invalid empty text1 must not allocate surfaces or reply coverage.
+        assert!(
+            ink.apply(
+                &json!({"type":"computer.ink","tool":"text1","points":[[64,32]],"text":"   "})
+            )
+            .is_err()
+        );
+        assert!(ink.is_empty());
+        assert!(ink.surface.is_none() && ink.replies.is_none());
+
+        // Erasing a pen stroke must not report a reply clear.
+        assert!(!ink.apply(&outline())?);
+        assert!(!ink.is_empty());
+        assert!(ink.replies.is_none());
+        assert!(!ink.apply(&json!({
+            "type": "computer.ink",
+            "tool": "eraser",
+            "size": 40,
+            "points": ["156,288", "464,288"]
+        }))?);
+
+        // Erasing far from or off-canvas relative to a reply does not clear it.
+        assert!(!ink.apply(&json!({
+            "type": "computer.ink",
+            "tool": "text1",
+            "points": [[64, 32]],
+            "text": "hello"
+        }))?);
+        assert!(!ink.apply(&json!({
+            "type": "computer.ink",
+            "tool": "eraser",
+            "size": 20,
+            "points": [[500, 400]]
+        }))?);
+        assert!(!ink.apply(&json!({
+            "type": "computer.ink",
+            "tool": "eraser",
+            "size": 20,
+            "points": [[80, -40]]
+        }))?);
+
+        // Erasing a reply reports cleared once; repeating the same pass does not.
+        let hit = json!({
+            "type": "computer.ink",
+            "tool": "eraser",
+            "size": 120,
+            "points": [[80, 45]]
+        });
+        assert!(ink.apply(&hit)?);
+        assert!(!ink.apply(&hit)?);
+
+        // Shorthand text1 is also tracked and cleared by drawing.eraser or annotations.clear.
+        assert!(!ink.apply(&json!({
+            "type": "text1",
+            "points": [[64, 160]],
+            "text": "second"
+        }))?);
+        assert!(ink.apply(&json!({
+            "type": "drawing.eraser",
+            "size": 40,
+            "points": [[80, 175]]
+        }))?);
+        assert!(ink.apply(&json!({"type":"annotations.clear"}))?);
+        assert!(ink.is_empty());
+        assert!(ink.replies.is_none());
+
+        ink.set_status("Working".into(), Tone::Info);
+        assert!(!ink.is_empty());
+        ink.reset();
+        assert!(ink.is_empty());
         Ok(())
     }
 }

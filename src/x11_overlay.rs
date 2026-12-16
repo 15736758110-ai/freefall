@@ -1,7 +1,9 @@
 //! A dedicated X connection owns all overlay resources. No input events, grabs or focus requests.
 //! SHAPE Input is empty before the first map. A separate bounding mask clips out every empty
 //! pixel, even on a server without a compositing manager or when the compositor restarts.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
+use tiny_skia::Pixmap;
+use tokio::sync::mpsc;
 use x11rb::{
     connection::Connection,
     protocol::{
@@ -14,6 +16,12 @@ use x11rb::{
     },
     rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
+};
+
+use crate::{
+    ink::Ink,
+    protocol,
+    renderer::{Applied, Request},
 };
 
 const PUT_IMAGE_HEADER: usize = 24;
@@ -314,6 +322,72 @@ impl<C: Connection> X11Overlay<C> {
         }
         c.clear_area(false, self.window, 0, 0, 0, 0)?.check()?;
         Ok(())
+    }
+
+    fn redraw(&mut self, ink: &Ink, visible: bool) -> Result<()> {
+        if !visible || ink.is_empty() {
+            return self.hide();
+        }
+        let width = u32::from(self.layout.width);
+        let height = u32::from(self.layout.height);
+        let mut pixels = Pixmap::new(width, height).context("Cannot allocate X11 ink buffer")?;
+        ink.paint(&mut pixels, width as i32, height as i32)?;
+        self.present(pixels.data_mut())
+    }
+
+    fn handle_request(&mut self, request: Request, ink: &mut Ink, visible: &mut bool) {
+        match request {
+            Request::Apply(cmd, reply) => {
+                let result = ink.apply(&cmd).and_then(|cleared| {
+                    if *visible {
+                        self.redraw(ink, true)?;
+                    }
+                    Ok(Applied { cleared, step: 0 })
+                });
+                let _ = reply.send(result);
+            }
+            Request::Status(text, tone, reply) => {
+                ink.set_status(text, tone);
+                let result = if *visible {
+                    self.redraw(ink, true)
+                } else {
+                    Ok(())
+                };
+                let _ = reply.send(result);
+            }
+            Request::Visible(next, reply) => {
+                let result = if *visible == next {
+                    Ok(())
+                } else {
+                    self.redraw(ink, next)
+                };
+                if result.is_ok() {
+                    *visible = next;
+                }
+                let _ = reply.send(result);
+            }
+            Request::Retarget(_, reply) => {
+                let _ = reply.send(Err(anyhow!(
+                    "Cannot move an X11 overlay to a Wayland output"
+                )));
+            }
+            Request::Reset(reply) => {
+                ink.reset();
+                *visible = true;
+                let _ = reply.send(self.hide());
+            }
+            Request::Frame(reply) => {
+                let _ = reply.send(Err(anyhow!("Use X11 screen capture for frames")));
+            }
+        }
+    }
+
+    pub(crate) fn run(mut self, screen: protocol::Screen, mut requests: mpsc::Receiver<Request>) {
+        let mut ink = Ink::new(screen.width, screen.height);
+        let mut visible = true;
+        while let Some(request) = requests.blocking_recv() {
+            self.handle_request(request, &mut ink, &mut visible);
+        }
     }
 }
 

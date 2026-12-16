@@ -296,7 +296,7 @@ mod linux {
             Some(dir) => tempfile::tempfile_in(dir)?,
             None => tempfile::tempfile()?,
         };
-        if visible {
+        if visible && !ink.is_empty() {
             let mut pixmap =
                 Pixmap::new(width, height).context("Failed to allocate overlay buffer")?;
             ink.paint(&mut pixmap, width as i32, height as i32)?;
@@ -522,7 +522,14 @@ mod linux {
                             }
                             Some(Request::Reset(reply)) => {
                                 self.ink.reset();
-                                let _ = reply.send(self.redraw_ink());
+                                let was_visible = self.visible;
+                                self.visible = true;
+                                let result = if was_visible {
+                                    self.redraw(true)
+                                } else {
+                                    Ok(())
+                                };
+                                let _ = reply.send(result);
                             }
                             Some(Request::Frame(reply)) => {
                                 let _ = reply.send(Err(anyhow!("Use grim or PipeWire for Wayland capture")));
@@ -599,6 +606,39 @@ mod linux {
             assert_eq!(scaled_buffer_size(1920, 1080, 180), (2880, 1620));
             assert_eq!(scaled_buffer_size(1920, 1080, 240), (3840, 2160));
         }
+
+        #[test]
+        fn hidden_or_empty_frame_file_is_transparent() -> Result<()> {
+            use std::io::{Read, Seek, SeekFrom};
+
+            let read_all = |mut file: File| -> Result<Vec<u8>> {
+                file.seek(SeekFrom::Start(0))?;
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                Ok(bytes)
+            };
+
+            let mut ink = Ink::new(64, 32);
+            let empty = read_all(frame_file(&ink, true, 64, 32)?)?;
+            assert_eq!(empty.len(), 64 * 32 * 4);
+            assert!(empty.iter().all(|&b| b == 0));
+
+            ink.apply(&serde_json::json!({
+                "type": "computer.ink",
+                "tool": "pen",
+                "color": "cyan",
+                "size": 6,
+                "points": ["8,8", "56,24"]
+            }))?;
+            let hidden = read_all(frame_file(&ink, false, 64, 32)?)?;
+            assert_eq!(hidden.len(), 64 * 32 * 4);
+            assert!(hidden.iter().all(|&b| b == 0));
+
+            let shown = read_all(frame_file(&ink, true, 64, 32)?)?;
+            assert_eq!(shown.len(), 64 * 32 * 4);
+            assert!(shown.iter().any(|&b| b != 0));
+            Ok(())
+        }
     }
 }
 
@@ -626,7 +666,7 @@ mod windows_overlay {
         UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
             HTTRANSPARENT, HWND_TOPMOST, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-            SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
+            SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
             TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_CLOSE, WM_DESTROY,
             WM_NCHITTEST, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
             WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -674,6 +714,7 @@ mod windows_overlay {
         offset: (i32, i32),
         dimensions: (u32, u32),
         ink: Ink,
+        visible: bool,
     }
 
     impl WinOverlay {
@@ -742,9 +783,35 @@ mod windows_overlay {
                 offset,
                 dimensions,
                 ink: Ink::new(screen.width, screen.height),
+                visible: true,
             };
             overlay.redraw()?;
             Ok(overlay)
+        }
+
+        fn redraw_ink(&mut self) -> Result<()> {
+            if self.visible {
+                self.redraw()?;
+            }
+            Ok(())
+        }
+
+        fn set_visible(&mut self, visible: bool) -> Result<()> {
+            if self.visible == visible {
+                return Ok(());
+            }
+            if visible {
+                self.redraw()?;
+                unsafe {
+                    ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                }
+            } else {
+                unsafe {
+                    ShowWindow(self.hwnd, SW_HIDE);
+                }
+            }
+            self.visible = visible;
+            Ok(())
         }
 
         fn redraw(&mut self) -> Result<()> {
@@ -852,21 +919,27 @@ mod windows_overlay {
                             match request {
                                 Request::Apply(cmd, reply) => {
                                     let result = self.ink.apply(&cmd).and_then(|cleared| {
-                                        self.redraw()
+                                        self.redraw_ink()
                                             .map(|_| crate::renderer::Applied { cleared, step: 0 })
                                     });
                                     let _ = reply.send(result);
                                 }
                                 Request::Status(text, tone, reply) => {
                                     self.ink.set_status(text, tone);
-                                    let _ = reply.send(self.redraw());
+                                    let _ = reply.send(self.redraw_ink());
                                 }
-                                Request::Visible(_, reply) => {
-                                    let _ = reply.send(Ok(()));
+                                Request::Visible(visible, reply) => {
+                                    let _ = reply.send(self.set_visible(visible));
                                 }
                                 Request::Reset(reply) => {
                                     self.ink.reset();
-                                    let _ = reply.send(self.redraw());
+                                    let was_visible = self.visible;
+                                    self.visible = true;
+                                    let result = self.redraw();
+                                    if result.is_ok() && !was_visible {
+                                        ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                                    }
+                                    let _ = reply.send(result);
                                 }
                                 Request::Frame(reply) => {
                                     let _ =

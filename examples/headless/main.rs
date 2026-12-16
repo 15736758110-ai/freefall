@@ -1076,6 +1076,21 @@ mod linux {
                 bbox_rgb(&crop_rgb(&diff, 130, 200, 500, 460)).is_none(),
                 "Clear left marks"
             );
+            // Resetting a hidden overlay clears ink and restores visibility for future drawings.
+            replay.perform(json!({"overlay_visible":false})).await?;
+            replay.perform(box_cmd.clone()).await?;
+            replay.perform(json!({"reset_overlay":true})).await?;
+            sleep(Duration::from_millis(150)).await;
+            let reset_diff = difference_rgb(&desktop.capture()?, &before);
+            ensure!(
+                bbox_rgb(&crop_rgb(&reset_diff, 130, 200, 500, 460)).is_none(),
+                "Reset left marks"
+            );
+            replay.perform(box_cmd.clone()).await?;
+            sleep(Duration::from_millis(150)).await;
+            check_box(&cyan(&desktop.capture()?), points)?;
+            replay.perform(json!({"type": "annotations.clear"})).await?;
+            sleep(Duration::from_millis(150)).await;
             replay.close().await?;
         }
         Ok(())
