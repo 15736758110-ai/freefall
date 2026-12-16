@@ -563,7 +563,7 @@ mod tests {
                             panic!()
                         };
                         assert_eq!(cmd["type"], kind);
-                        reply.send(Ok(0)).unwrap();
+                        reply.send(Ok(crate::renderer::Applied::default())).unwrap();
                     }
                     let Some(Request::Status(_, _, reply)) = requests.recv().await else {
                         panic!()

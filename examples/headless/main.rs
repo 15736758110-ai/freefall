@@ -1043,13 +1043,37 @@ mod linux {
             sleep(Duration::from_millis(200)).await;
             let before = desktop.capture()?;
             replay.perform(box_cmd.clone()).await?;
+            let points = box_cmd["points"].as_array().context("box points")?;
+            sleep(Duration::from_millis(150)).await;
+            check_box(&cyan(&desktop.capture()?), points)?;
+            replay.perform(json!({"overlay_visible":false})).await?;
+            sleep(Duration::from_millis(150)).await;
+            let hidden = difference_rgb(&desktop.capture()?, &before);
+            ensure!(
+                bbox_rgb(&crop_rgb(&hidden, 130, 200, 500, 460)).is_none(),
+                "Hiding ink failed"
+            );
+            replay.perform(json!({"overlay_visible":true})).await?;
+            sleep(Duration::from_millis(150)).await;
+            check_box(&cyan(&desktop.capture()?), points)?;
+            replay.perform(json!({"overlay_visible":false})).await?;
+            replay.perform(json!({"reopen_overlay":true})).await?;
+            replay.perform(box_cmd.clone()).await?;
             replay.perform(label_cmd.clone()).await?;
+            sleep(Duration::from_millis(150)).await;
+            let hidden = difference_rgb(&desktop.capture()?, &before);
+            ensure!(
+                bbox_rgb(&crop_rgb(&hidden, 130, 200, 500, 460)).is_none(),
+                "Hidden overlay still visible"
+            );
+            replay.perform(json!({"overlay_visible":true})).await?;
             sleep(Duration::from_millis(150)).await;
             let frame = desktop.capture()?;
             frame.save(output.join("ink.png"))?;
             let mask = cyan(&frame);
-            check_box(&mask, box_cmd["points"].as_array().context("box points")?)?;
+            check_box(&mask, points)?;
             check_label(&mask, &label_cmd, "Hello World")?;
+            println!("Verified hiding and restoring ink, including a label added while hidden");
             replay.perform(json!({"type": "annotations.clear"})).await?;
             sleep(Duration::from_millis(150)).await;
             let diff = difference_rgb(&desktop.capture()?, &before);
@@ -1057,6 +1081,21 @@ mod linux {
                 bbox_rgb(&crop_rgb(&diff, 130, 200, 500, 460)).is_none(),
                 "Clear left marks"
             );
+            // Resetting a hidden overlay clears ink and restores visibility for future drawings.
+            replay.perform(json!({"overlay_visible":false})).await?;
+            replay.perform(box_cmd.clone()).await?;
+            replay.perform(json!({"reset_overlay":true})).await?;
+            sleep(Duration::from_millis(150)).await;
+            let reset_diff = difference_rgb(&desktop.capture()?, &before);
+            ensure!(
+                bbox_rgb(&crop_rgb(&reset_diff, 130, 200, 500, 460)).is_none(),
+                "Reset left marks"
+            );
+            replay.perform(box_cmd.clone()).await?;
+            sleep(Duration::from_millis(150)).await;
+            check_box(&cyan(&desktop.capture()?), points)?;
+            replay.perform(json!({"type": "annotations.clear"})).await?;
+            sleep(Duration::from_millis(150)).await;
             replay.close().await?;
         }
         Ok(())

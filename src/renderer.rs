@@ -13,9 +13,16 @@ use tokio::{
 
 use crate::{ink::Tone, overlay::OutputTarget, protocol::Screen, sandbox::Sandbox};
 
+#[derive(Debug, Default)]
+pub struct Applied {
+    pub step: u8,
+    pub cleared: bool,
+}
+
 pub(crate) enum Request {
-    Apply(Value, oneshot::Sender<Result<u8>>),
+    Apply(Value, oneshot::Sender<Result<Applied>>),
     Status(String, Tone, oneshot::Sender<Result<()>>),
+    Visible(bool, oneshot::Sender<Result<()>>),
     Reset(oneshot::Sender<Result<()>>),
     #[cfg(target_os = "linux")]
     Retarget(String, oneshot::Sender<Result<()>>),
@@ -26,13 +33,13 @@ pub(crate) enum Request {
 pub struct Renderer(mpsc::Sender<Request>);
 
 impl Renderer {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+
     pub(crate) fn channel() -> (Self, mpsc::Receiver<Request>) {
         let (send, requests) = mpsc::channel(8);
         (Self(send), requests)
-    }
-
-    pub(crate) fn is_closed(&self) -> bool {
-        self.0.is_closed()
     }
 
     pub fn sandbox(demo: bool) -> Result<Self> {
@@ -53,6 +60,11 @@ impl Renderer {
                             sandbox.ink.set_status(text, tone);
                             let _ = reply.send(Ok(()));
                         }
+                        Request::Visible(_, reply) => {
+                            let _ = reply.send(Err(anyhow::anyhow!(
+                                "Overlay visibility toggle is not supported in sandbox mode"
+                            )));
+                        }
                         #[cfg(target_os = "linux")]
                         Request::Retarget(_, reply) => {
                             let _ =
@@ -70,57 +82,22 @@ impl Renderer {
 
     #[cfg(target_os = "linux")]
     pub async fn x11(screen: Screen, offset: (i32, i32), size: (u32, u32)) -> Result<Self> {
-        use crate::{ink::Ink, x11_overlay::X11Overlay};
-        use tiny_skia::Pixmap;
-
-        let (renderer, mut requests) = Self::channel();
+        let (renderer, requests) = Self::channel();
         let (started, ready) = oneshot::channel();
         thread::Builder::new()
             .name("x11-overlay".into())
-            .spawn(move || {
-                let mut overlay = match X11Overlay::open(offset, size) {
-                    Ok(overlay) => overlay,
+            .spawn(
+                move || match crate::x11_overlay::X11Overlay::open(offset, size) {
+                    Ok(overlay) => {
+                        if started.send(Ok(())).is_ok() {
+                            overlay.run(screen, requests);
+                        }
+                    }
                     Err(e) => {
                         let _ = started.send(Err(e));
-                        return;
                     }
-                };
-                if started.send(Ok(())).is_err() {
-                    return;
-                }
-                let mut ink = Ink::new(screen.width, screen.height);
-                let redraw = |overlay: &mut X11Overlay, ink: &Ink| -> Result<()> {
-                    let mut pixels =
-                        Pixmap::new(size.0, size.1).context("Cannot allocate X11 ink buffer")?;
-                    ink.paint(&mut pixels, size.0 as i32, size.1 as i32)?;
-                    overlay.present(pixels.data_mut())
-                };
-                while let Some(request) = requests.blocking_recv() {
-                    match request {
-                        Request::Apply(cmd, reply) => {
-                            let result = ink.apply(&cmd).and_then(|_| redraw(&mut overlay, &ink));
-                            let _ = reply.send(result.map(|()| 0));
-                        }
-                        Request::Status(text, tone, reply) => {
-                            ink.set_status(text, tone);
-                            let _ = reply.send(redraw(&mut overlay, &ink));
-                        }
-                        Request::Retarget(_, reply) => {
-                            let _ = reply.send(Err(anyhow::anyhow!(
-                                "Cannot move an X11 overlay to a Wayland output"
-                            )));
-                        }
-                        Request::Reset(reply) => {
-                            ink.reset();
-                            let _ = reply.send(overlay.hide());
-                        }
-                        Request::Frame(reply) => {
-                            let _ = reply
-                                .send(Err(anyhow::anyhow!("Use X11 screen capture for frames")));
-                        }
-                    }
-                }
-            })?;
+                },
+            )?;
         timeout(Duration::from_secs(4), ready)
             .await
             .context("X11 overlay startup timed out")???;
@@ -135,7 +112,7 @@ impl Renderer {
         thread::Builder::new()
             .name("overlay".into())
             .spawn(
-                move || match crate::overlay::Overlay::open(screen, target.as_ref()) {
+                move || match crate::overlay::Overlay::open(screen, target.as_ref(), true) {
                     Ok(overlay) => {
                         if started.send(Ok(())).is_ok()
                             && let Err(e) = runtime.block_on(overlay.run(screen, requests))
@@ -246,7 +223,7 @@ impl Renderer {
         .context("Renderer timed out")?
     }
 
-    pub async fn apply(&self, cmd: &Value) -> Result<u8> {
+    pub async fn apply(&self, cmd: &Value) -> Result<Applied> {
         self.request(|reply| Request::Apply(cmd.clone(), reply))
             .await
     }
@@ -256,11 +233,15 @@ impl Renderer {
             .await
     }
 
+    pub async fn set_visible(&self, visible: bool) -> Result<()> {
+        self.request(|reply| Request::Visible(visible, reply)).await
+    }
+
     pub async fn frame(&self) -> Result<Vec<u8>> {
         self.request(Request::Frame).await
     }
 
-    pub(crate) async fn retarget(&self, output: &str) -> Result<()> {
+    pub async fn retarget(&self, output: &str) -> Result<()> {
         #[cfg(target_os = "linux")]
         return self
             .request(|reply| Request::Retarget(output.to_owned(), reply))

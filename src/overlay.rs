@@ -24,6 +24,7 @@ pub use windows_overlay::WinOverlay;
 mod linux {
     use std::{
         env,
+        fs::File,
         io::{ErrorKind, Write},
         os::fd::AsFd,
     };
@@ -353,6 +354,7 @@ mod linux {
         fractional: Option<WpFractionalScaleV1>,
         shm: WlShm,
         ink: Ink,
+        visible: bool,
     }
 
     pub fn layer_shell_version() -> Result<u32> {
@@ -366,8 +368,26 @@ mod linux {
         })
     }
 
+    fn frame_file(ink: &Ink, visible: bool, width: u32, height: u32) -> Result<File> {
+        let mut file = match env::var_os("XDG_RUNTIME_DIR") {
+            Some(dir) => tempfile::tempfile_in(dir)?,
+            None => tempfile::tempfile()?,
+        };
+        if visible && !ink.is_empty() {
+            let mut pixmap =
+                Pixmap::new(width, height).context("Failed to allocate overlay buffer")?;
+            ink.paint(&mut pixmap, width as i32, height as i32)?;
+            pixmap_to_bgra_in_place(&mut pixmap);
+            file.write_all(pixmap.data())?;
+        } else {
+            // A fresh file reads as transparent ARGB without painting or copying pixels.
+            file.set_len(u64::from(width) * u64::from(height) * 4)?;
+        }
+        Ok(file)
+    }
+
     impl Overlay {
-        pub fn open(screen: Screen, target: Option<&OutputTarget>) -> Result<Self> {
+        pub fn open(screen: Screen, target: Option<&OutputTarget>, visible: bool) -> Result<Self> {
             let conn = Connection::connect_to_env()?;
             let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
             let q = queue.handle();
@@ -432,14 +452,22 @@ mod linux {
                 fractional,
                 shm,
                 ink: Ink::new(screen.width, screen.height),
+                visible,
             };
-            overlay.redraw()?;
+            overlay.redraw(visible)?;
             overlay.queue.roundtrip(&mut overlay.state)?;
             ensure!(!overlay.state.closed, "Compositor rejected the overlay");
             Ok(overlay)
         }
 
-        fn redraw(&mut self) -> Result<()> {
+        fn redraw_ink(&mut self) -> Result<()> {
+            if self.visible {
+                self.redraw(true)?;
+            }
+            Ok(())
+        }
+
+        fn redraw(&mut self, visible: bool) -> Result<()> {
             let (logical_w, logical_h) = self.state.dimensions;
             ensure!(
                 logical_w > 0
@@ -458,21 +486,10 @@ mod linux {
                 "Invalid scaled overlay dimensions"
             );
             let (w, h) = (buf_w as i32, buf_h as i32);
-            let mut pixmap =
-                Pixmap::new(buf_w, buf_h).context("Failed to allocate overlay buffer")?;
-            self.ink.paint(&mut pixmap, w, h)?;
-            pixmap_to_bgra_in_place(&mut pixmap);
-            let data = pixmap.data();
+            let file = frame_file(&self.ink, visible, buf_w, buf_h)?;
             let stride = w * 4;
-            let mut file = match env::var_os("XDG_RUNTIME_DIR") {
-                Some(dir) => tempfile::tempfile_in(dir)?,
-                None => tempfile::tempfile()?,
-            };
-            file.write_all(data)?;
             let q = self.queue.handle();
-            let pool = self
-                .shm
-                .create_pool(file.as_fd(), data.len() as i32, &q, ());
+            let pool = self.shm.create_pool(file.as_fd(), stride * h, &q, ());
             let buffer = pool.create_buffer(0, w, h, stride, wl_shm::Format::Argb8888, &q, ());
             pool.destroy();
             self.surface.attach(Some(&buffer), 0, 0);
@@ -480,6 +497,7 @@ mod linux {
                 .damage(0, 0, logical_w as i32, logical_h as i32);
             self.surface.commit();
             self.queue.flush()?;
+            self.visible = visible;
             self.state.resized = false;
             Ok(())
         }
@@ -491,7 +509,7 @@ mod linux {
         ) -> Result<()> {
             // Keep the command queue across surfaces so every renderer clone follows the switch.
             while let Some((name, reply)) = self.serve(&mut requests).await? {
-                match Self::open(screen, Some(&OutputTarget::Name(name))) {
+                match Self::open(screen, Some(&OutputTarget::Name(name)), self.visible) {
                     Ok(next) => {
                         self = next;
                         let _ = reply.send(Ok(()));
@@ -506,7 +524,7 @@ mod linux {
         }
 
         async fn serve(
-            mut self,
+            &mut self,
             requests: &mut mpsc::Receiver<Request>,
         ) -> Result<Option<(String, oneshot::Sender<Result<()>>)>> {
             let fd = self.conn.as_fd().try_clone_to_owned()?;
@@ -516,7 +534,7 @@ mod linux {
                 self.queue.dispatch_pending(&mut self.state)?;
                 ensure!(!self.state.closed, "Overlay closed by the compositor");
                 if self.state.resized {
-                    self.redraw()?;
+                    self.redraw(self.visible)?;
                 }
                 self.queue.flush()?;
                 let Some(read) = self.queue.prepare_read() else {
@@ -538,17 +556,28 @@ mod linux {
                         match request {
                             None => break None,
                             Some(Request::Retarget(name,reply)) => break Some((name,reply)),
+                            Some(Request::Visible(visible,reply)) => {
+                                let result = if self.visible == visible { Ok(()) } else { self.redraw(visible) };
+                                let _ = reply.send(result);
+                            }
                             Some(Request::Apply(cmd,reply)) => {
-                                let result = self.ink.apply(&cmd).and_then(|_|self.redraw()).map(|_|0);
+                                let result = self.ink.apply(&cmd).and_then(|cleared| self.redraw_ink().map(|_| crate::renderer::Applied { cleared, step: 0 }));
                                 let _ = reply.send(result);
                             }
                             Some(Request::Status(text,tone,reply)) => {
                                 self.ink.set_status(text,tone);
-                                let _ = reply.send(self.redraw());
+                                let _ = reply.send(self.redraw_ink());
                             }
                             Some(Request::Reset(reply)) => {
                                 self.ink.reset();
-                                let _ = reply.send(self.redraw());
+                                let was_visible = self.visible;
+                                self.visible = true;
+                                let result = if was_visible {
+                                    self.redraw(true)
+                                } else {
+                                    Ok(())
+                                };
+                                let _ = reply.send(result);
                             }
                             Some(Request::Frame(reply)) => {
                                 let _ = reply.send(Err(anyhow!("Use grim or PipeWire for Wayland capture")));
@@ -625,6 +654,39 @@ mod linux {
             assert_eq!(scaled_buffer_size(1920, 1080, 180), (2880, 1620));
             assert_eq!(scaled_buffer_size(1920, 1080, 240), (3840, 2160));
         }
+
+        #[test]
+        fn hidden_or_empty_frame_file_is_transparent() -> Result<()> {
+            use std::io::{Read, Seek, SeekFrom};
+
+            let read_all = |mut file: File| -> Result<Vec<u8>> {
+                file.seek(SeekFrom::Start(0))?;
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                Ok(bytes)
+            };
+
+            let mut ink = Ink::new(64, 32);
+            let empty = read_all(frame_file(&ink, true, 64, 32)?)?;
+            assert_eq!(empty.len(), 64 * 32 * 4);
+            assert!(empty.iter().all(|&b| b == 0));
+
+            ink.apply(&serde_json::json!({
+                "type": "computer.ink",
+                "tool": "pen",
+                "color": "cyan",
+                "size": 6,
+                "points": ["8,8", "56,24"]
+            }))?;
+            let hidden = read_all(frame_file(&ink, false, 64, 32)?)?;
+            assert_eq!(hidden.len(), 64 * 32 * 4);
+            assert!(hidden.iter().all(|&b| b == 0));
+
+            let shown = read_all(frame_file(&ink, true, 64, 32)?)?;
+            assert_eq!(shown.len(), 64 * 32 * 4);
+            assert!(shown.iter().any(|&b| b != 0));
+            Ok(())
+        }
     }
 }
 
@@ -652,7 +714,7 @@ mod windows_overlay {
         UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
             HTTRANSPARENT, HWND_TOPMOST, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-            SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
+            SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
             TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_CLOSE, WM_DESTROY,
             WM_NCHITTEST, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
             WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -700,6 +762,7 @@ mod windows_overlay {
         offset: (i32, i32),
         dimensions: (u32, u32),
         ink: Ink,
+        visible: bool,
     }
 
     impl WinOverlay {
@@ -768,9 +831,35 @@ mod windows_overlay {
                 offset,
                 dimensions,
                 ink: Ink::new(screen.width, screen.height),
+                visible: true,
             };
             overlay.redraw()?;
             Ok(overlay)
+        }
+
+        fn redraw_ink(&mut self) -> Result<()> {
+            if self.visible {
+                self.redraw()?;
+            }
+            Ok(())
+        }
+
+        fn set_visible(&mut self, visible: bool) -> Result<()> {
+            if self.visible == visible {
+                return Ok(());
+            }
+            if visible {
+                self.redraw()?;
+                unsafe {
+                    ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                }
+            } else {
+                unsafe {
+                    ShowWindow(self.hwnd, SW_HIDE);
+                }
+            }
+            self.visible = visible;
+            Ok(())
         }
 
         fn redraw(&mut self) -> Result<()> {
@@ -778,8 +867,10 @@ mod windows_overlay {
             let (w, h) = (width as i32, height as i32);
             let mut pixmap =
                 Pixmap::new(width, height).context("Failed to allocate overlay buffer")?;
-            self.ink.paint(&mut pixmap, w, h)?;
-            pixmap_to_bgra_in_place(&mut pixmap);
+            if !self.ink.is_empty() {
+                self.ink.paint(&mut pixmap, w, h)?;
+                pixmap_to_bgra_in_place(&mut pixmap);
+            }
             let bgra = pixmap.data();
 
             unsafe {
@@ -878,17 +969,28 @@ mod windows_overlay {
                         while let Ok(request) = rx.try_recv() {
                             match request {
                                 Request::Apply(cmd, reply) => {
-                                    let result =
-                                        self.ink.apply(&cmd).and_then(|_| self.redraw()).map(|_| 0);
+                                    let result = self.ink.apply(&cmd).and_then(|cleared| {
+                                        self.redraw_ink()
+                                            .map(|_| crate::renderer::Applied { cleared, step: 0 })
+                                    });
                                     let _ = reply.send(result);
                                 }
                                 Request::Status(text, tone, reply) => {
                                     self.ink.set_status(text, tone);
-                                    let _ = reply.send(self.redraw());
+                                    let _ = reply.send(self.redraw_ink());
+                                }
+                                Request::Visible(visible, reply) => {
+                                    let _ = reply.send(self.set_visible(visible));
                                 }
                                 Request::Reset(reply) => {
                                     self.ink.reset();
-                                    let _ = reply.send(self.redraw());
+                                    let was_visible = self.visible;
+                                    self.visible = true;
+                                    let result = self.redraw();
+                                    if result.is_ok() && !was_visible {
+                                        ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                                    }
+                                    let _ = reply.send(result);
                                 }
                                 Request::Frame(reply) => {
                                     let _ =

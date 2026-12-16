@@ -220,6 +220,7 @@ fn premul_rgba_to_straight_rgba(premul: &[u8]) -> Vec<u8> {
 pub struct GnomeOverlay {
     conn: Connection,
     ink: Ink,
+    visible: bool,
     width: u32,
     height: u32,
     png_path: PathBuf,
@@ -275,6 +276,7 @@ impl GnomeOverlay {
         let overlay = Self {
             conn,
             ink: Ink::new(screen.width, screen.height),
+            visible: true,
             width: render_w.clamp(1, 8192),
             height: render_h.clamp(1, 8192),
             png_path,
@@ -295,6 +297,9 @@ impl GnomeOverlay {
     }
 
     async fn redraw(&self) -> Result<()> {
+        if self.ink.is_empty() {
+            return self.clear_remote().await;
+        }
         let mut pixmap =
             Pixmap::new(self.width, self.height).context("Failed to allocate overlay buffer")?;
         self.ink
@@ -337,20 +342,43 @@ impl GnomeOverlay {
             match request {
                 Request::Apply(cmd, reply) => {
                     let res = match self.ink.apply(&cmd) {
-                        Ok(()) => self.redraw().await.map(|()| 0),
+                        Ok(cleared) if self.visible => self
+                            .redraw()
+                            .await
+                            .map(|()| crate::renderer::Applied { cleared, step: 0 }),
+                        Ok(cleared) => Ok(crate::renderer::Applied { cleared, step: 0 }),
                         Err(e) => Err(e),
                     };
                     let _ = reply.send(res);
                 }
                 Request::Status(text, tone, reply) => {
                     self.ink.set_status(text, tone);
-                    let _ = reply.send(self.redraw().await);
+                    let res = if self.visible {
+                        self.redraw().await
+                    } else {
+                        Ok(())
+                    };
+                    let _ = reply.send(res);
+                }
+                Request::Visible(next, reply) => {
+                    let res = if self.visible == next {
+                        Ok(())
+                    } else if next {
+                        self.redraw().await
+                    } else {
+                        self.clear_remote().await
+                    };
+                    if res.is_ok() {
+                        self.visible = next;
+                    }
+                    let _ = reply.send(res);
                 }
                 Request::Retarget(_, reply) => {
                     let _ = reply.send(Err(anyhow!("Cannot move a GNOME overlay to Niri")));
                 }
                 Request::Reset(reply) => {
                     self.ink.reset();
+                    self.visible = true;
                     let _ = reply.send(self.clear_remote().await);
                 }
                 Request::Frame(reply) => {

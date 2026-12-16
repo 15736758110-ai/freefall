@@ -151,6 +151,9 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
         drained.context("Timed out stopping freefall-rtc")?
     };
     let (closed, reset) = tokio::join!(close, backend.reset());
+    if *ready.borrow() {
+        session::clear_speech(opts.transport());
+    }
     if let Err(e) = &result
         && reset.is_err()
     {
@@ -289,6 +292,9 @@ pub async fn run_controlled(
         drained.context("Timed out stopping freefall-rtc")?
     };
     let (closed, reset) = tokio::join!(close, backend.reset());
+    if *ready.borrow() {
+        session::clear_speech(opts.transport());
+    }
 
     if let Err(e) = &result {
         let _ = observer.send(SessionEvent::Log(format!("Session error: {e:#}")));

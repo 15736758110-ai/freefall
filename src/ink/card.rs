@@ -12,7 +12,7 @@ pub(super) struct Card {
     width: f32,
     placement: Transform,
     above: Vec<Rect>,
-    erasers: Vec<EraserStroke>,
+    erasers: Vec<Eraser>,
 }
 
 impl Card {
@@ -175,7 +175,7 @@ impl Card {
             },
         )?;
         for eraser in &self.erasers {
-            eraser.apply(pixmap, transform);
+            eraser.apply(pixmap, transform, true);
         }
         Ok(())
     }
@@ -209,29 +209,35 @@ impl Card {
         Ok(())
     }
 
+    pub(super) fn coverage(&self) -> Result<Pixmap> {
+        let bounds = self.bounds();
+        let mut mask = Pixmap::new(bounds.width() as u32, bounds.height() as u32)
+            .context("Failed to allocate reply coverage")?;
+        let offset = Transform::from_translate(-bounds.left(), -bounds.top());
+        // Padded glyphs are inside the background. Hard edges keep repeated erasures
+        // from retriggering speech clears on partially transparent fringe pixels.
+        self.paint_background_only(&mut mask, offset);
+        for existing in &self.erasers {
+            existing.apply(&mut mask, offset, false);
+        }
+        Ok(mask)
+    }
+
     pub(super) fn erase(&mut self, points: &[Point], eraser: &Eraser) -> Result<EraseOutcome> {
         let bounds = self.bounds();
-        let radius = eraser.stroke.width / 2.0 + 1.0;
+        let radius = eraser.width / 2.0 + 1.0;
         let target = bounds
             .outset(radius, radius)
             .context("Invalid eraser bounds")?;
         if !intersects(points, target) {
             return Ok(EraseOutcome::Missed);
         }
-        let Some(mut check) = Pixmap::new(bounds.width() as u32, bounds.height() as u32) else {
-            return Ok(EraseOutcome::Missed);
-        };
+        let mut check = self.coverage()?;
         let offset = Transform::from_translate(-bounds.left(), -bounds.top());
-        // The rounded card background encloses all padded glyphs, so alpha coverage matches
-        // without locking the font engine or re-rasterizing text during eraser hit-tests.
-        self.paint_background_only(&mut check, offset);
-        for existing in &self.erasers {
-            existing.apply(&mut check, offset);
-        }
-        if !eraser.erase_region(&mut check, offset) {
+        if !eraser.erase_region(&mut check, offset, false) {
             return Ok(EraseOutcome::Missed);
         }
-        self.erasers.push(eraser.to_stroke());
+        self.erasers.push(eraser.clone());
         if empty(&check) {
             Ok(EraseOutcome::Cleared)
         } else {

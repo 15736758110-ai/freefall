@@ -285,3 +285,120 @@ fn click_through_before_mapping_tiled_upload_clear_redraw_and_close() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn visibility_toggle_skips_hidden_work_restores_ink_and_resets_cleanly() -> Result<()> {
+    use crate::ink::Tone;
+    use serde_json::json;
+    use tokio::sync::oneshot;
+
+    let server = Rc::new(RefCell::new(Server {
+        composited: true,
+        ..Server::default()
+    }));
+    let mut overlay = connect(&server)?;
+    let mut ink = Ink::new(1400, 7);
+    let mut visible = true;
+
+    let send_apply = |overlay: &mut X11Overlay<RustConnection<MemoryStream>>,
+                      ink: &mut Ink,
+                      visible: &mut bool,
+                      cmd: serde_json::Value|
+     -> Result<Applied> {
+        let (tx, mut rx) = oneshot::channel();
+        overlay.handle_request(Request::Apply(cmd, tx), ink, visible);
+        rx.try_recv()?
+    };
+    let send_visible = |overlay: &mut X11Overlay<RustConnection<MemoryStream>>,
+                        ink: &mut Ink,
+                        visible: &mut bool,
+                        next: bool|
+     -> Result<()> {
+        let (tx, mut rx) = oneshot::channel();
+        overlay.handle_request(Request::Visible(next, tx), ink, visible);
+        rx.try_recv()?
+    };
+
+    let pen = json!({"type":"computer.ink","tool":"pen","color":"cyan","size":4,"points":["10,3","40,3"]});
+    let reply = json!({"type":"computer.ink","tool":"text1","color":"cyan","size":6,"points":["60,1"],"text":"hi"});
+    let clear = json!({"type":"annotations.clear"});
+
+    // Drawing while visible uploads and maps the window.
+    assert!(!send_apply(&mut overlay, &mut ink, &mut visible, pen.clone())?.cleared);
+    assert!(overlay.mapped);
+    assert!(visible);
+
+    // Repeating Visible(true) is a no-op with zero X11 traffic.
+    let before_noop = server.borrow().requests.len();
+    send_visible(&mut overlay, &mut ink, &mut visible, true)?;
+    assert_eq!(server.borrow().requests.len(), before_noop);
+
+    // Hiding unmaps the window while retaining ink.
+    send_visible(&mut overlay, &mut ink, &mut visible, false)?;
+    assert!(!overlay.mapped);
+    assert!(!visible);
+
+    // Repeating Visible(false) and receiving ink or status while hidden do zero X11 work.
+    let hidden_requests = server.borrow().requests.len();
+    send_visible(&mut overlay, &mut ink, &mut visible, false)?;
+    assert!(!send_apply(&mut overlay, &mut ink, &mut visible, reply)?.cleared);
+    let (tx, mut rx) = oneshot::channel();
+    overlay.handle_request(
+        Request::Status("Hidden status".into(), Tone::Info, tx),
+        &mut ink,
+        &mut visible,
+    );
+    rx.try_recv()??;
+    assert_eq!(server.borrow().requests.len(), hidden_requests);
+    assert!(!overlay.mapped);
+
+    // Showing again paints and maps all ink accumulated while hidden.
+    send_visible(&mut overlay, &mut ink, &mut visible, true)?;
+    assert!(overlay.mapped);
+    assert!(visible);
+    assert!(
+        server.borrow().requests[hidden_requests..]
+            .iter()
+            .any(|r| r[0] == PUT_IMAGE_REQUEST)
+    );
+    assert!(
+        server.borrow().requests[hidden_requests..]
+            .iter()
+            .any(|r| r[0] == MAP_WINDOW_REQUEST)
+    );
+
+    // Clearing while hidden does zero X11 work, and showing afterwards stays unmapped.
+    send_visible(&mut overlay, &mut ink, &mut visible, false)?;
+    assert!(!overlay.mapped);
+    let cleared_requests = server.borrow().requests.len();
+    assert!(send_apply(&mut overlay, &mut ink, &mut visible, clear)?.cleared);
+    let (tx, mut rx) = oneshot::channel();
+    overlay.handle_request(
+        Request::Status(String::new(), Tone::Info, tx),
+        &mut ink,
+        &mut visible,
+    );
+    rx.try_recv()??;
+    assert_eq!(server.borrow().requests.len(), cleared_requests);
+    send_visible(&mut overlay, &mut ink, &mut visible, true)?;
+    assert!(!overlay.mapped);
+    assert_eq!(server.borrow().requests.len(), cleared_requests);
+
+    // Resetting while hidden restores visible=true so the next session's ink renders.
+    send_visible(&mut overlay, &mut ink, &mut visible, false)?;
+    assert!(!visible);
+    let (tx, mut rx) = oneshot::channel();
+    overlay.handle_request(Request::Reset(tx), &mut ink, &mut visible);
+    rx.try_recv()??;
+    assert!(visible);
+    assert!(!overlay.mapped);
+    send_apply(&mut overlay, &mut ink, &mut visible, pen)?;
+    assert!(overlay.mapped);
+
+    // Retarget is rejected on X11.
+    let (tx, mut rx) = oneshot::channel();
+    overlay.handle_request(Request::Retarget("DP-1".into(), tx), &mut ink, &mut visible);
+    assert!(rx.try_recv()?.is_err());
+
+    Ok(())
+}

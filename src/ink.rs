@@ -2,7 +2,7 @@
 use std::{
     collections::HashMap,
     f64::consts::{FRAC_PI_2, PI},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -489,15 +489,16 @@ enum EraseOutcome {
 }
 
 #[derive(Clone)]
-struct EraserStroke {
-    path: Path,
+struct Eraser {
+    path: Arc<Path>,
     width: f32,
 }
 
-impl EraserStroke {
-    fn apply(&self, surface: &mut Pixmap, transform: Transform) {
+impl Eraser {
+    fn apply(&self, surface: &mut Pixmap, transform: Transform, anti_alias: bool) {
         let paint = Paint {
             blend_mode: BlendMode::Clear,
+            anti_alias,
             ..Paint::default()
         };
         surface.stroke_path(
@@ -508,29 +509,10 @@ impl EraserStroke {
             None,
         );
     }
-}
 
-struct Eraser {
-    path: Path,
-    stroke: Stroke,
-    paint: Paint<'static>,
-}
-
-impl Eraser {
-    fn to_stroke(&self) -> EraserStroke {
-        EraserStroke {
-            path: self.path.clone(),
-            width: self.stroke.width,
-        }
-    }
-
-    fn apply(&self, surface: &mut Pixmap, offset: Transform) {
-        surface.stroke_path(&self.path, &self.paint, &self.stroke, offset, None);
-    }
-
-    fn erase_region(&self, surface: &mut Pixmap, offset: Transform) -> bool {
+    fn erase_region(&self, surface: &mut Pixmap, offset: Transform, anti_alias: bool) -> bool {
         // Clear can only reduce alpha. Compare the affected rows without copying the surface.
-        let radius = self.stroke.width / 2.0 + 1.0;
+        let radius = self.width / 2.0 + 1.0;
         let canvas =
             Rect::from_xywh(0.0, 0.0, surface.width() as f32, surface.height() as f32).unwrap();
         let Some(area) = self
@@ -552,7 +534,7 @@ impl Eraser {
                 .sum::<u64>()
         };
         let before = alpha(surface);
-        self.apply(surface, offset);
+        self.apply(surface, offset, anti_alias);
         before != alpha(surface)
     }
 }
@@ -562,7 +544,7 @@ struct PenStroke {
     bounds: Rect,
     width: f32,
     color: Color,
-    erasers: Vec<EraserStroke>,
+    erasers: Vec<Eraser>,
 }
 
 impl PenStroke {
@@ -613,7 +595,7 @@ impl PenStroke {
                 transform.post_translate(-out_bounds.left() as f32, -out_bounds.top() as f32);
             scratch.stroke_path(&self.path, &paint, &stroke, local, None);
             for eraser in &self.erasers {
-                eraser.apply(&mut scratch, local);
+                eraser.apply(&mut scratch, local, true);
             }
             pixmap.draw_pixmap(
                 out_bounds.left(),
@@ -638,7 +620,7 @@ impl PenStroke {
                 Transform::from_translate(-vid_bounds.left() as f32, -vid_bounds.top() as f32);
             scratch.stroke_path(&self.path, &paint, &stroke, local, None);
             for eraser in &self.erasers {
-                eraser.apply(&mut scratch, local);
+                eraser.apply(&mut scratch, local, true);
             }
             draw_raster(
                 pixmap,
@@ -656,7 +638,7 @@ impl PenStroke {
         canvas_w: i32,
         canvas_h: i32,
     ) -> Result<EraseOutcome> {
-        let radius = eraser.stroke.width / 2.0 + 1.0;
+        let radius = eraser.width / 2.0 + 1.0;
         let target = self
             .bounds
             .outset(radius, radius)
@@ -684,12 +666,12 @@ impl PenStroke {
             None,
         );
         for existing in &self.erasers {
-            existing.apply(&mut check, offset);
+            existing.apply(&mut check, offset, true);
         }
-        if !eraser.erase_region(&mut check, offset) {
+        if !eraser.erase_region(&mut check, offset, true) {
             return Ok(EraseOutcome::Missed);
         }
-        self.erasers.push(eraser.to_stroke());
+        self.erasers.push(eraser.clone());
         if empty(&check) {
             Ok(EraseOutcome::Cleared)
         } else {
@@ -755,6 +737,8 @@ pub struct Ink {
     width: i32,
     height: i32,
     base_raster: Option<Pixmap>,
+    // Only compacted cards need separate coverage to distinguish reply erasures from pen erasures.
+    base_replies: Option<Pixmap>,
     items: Vec<InkItem>,
     can_stack: bool,
     positions: HashMap<String, Point>,
@@ -793,18 +777,34 @@ pub fn is_drawing(kind: &str) -> bool {
     )
 }
 
+pub fn is_reply(cmd: &Value) -> bool {
+    let Some(kind) = cmd["type"].as_str() else {
+        return false;
+    };
+    let short = kind.rsplit('.').next().unwrap_or_default();
+    (short == "ink" && cmd["tool"] == "text1") || (short == "text1" && cmd["points"].is_array())
+}
+
 impl Ink {
     pub fn new(width: u32, height: u32) -> Self {
         Self {
             width: width as i32,
             height: height as i32,
             base_raster: None,
+            base_replies: None,
             items: vec![],
             can_stack: false,
             positions: HashMap::new(),
             shapes: vec![],
             status: None,
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.base_raster.is_none()
+            && self.items.is_empty()
+            && self.shapes.is_empty()
+            && self.status.is_none()
     }
 
     pub fn reset(&mut self) {
@@ -816,13 +816,14 @@ impl Ink {
             .then(|| (text.chars().take(500).collect(), tone));
     }
 
-    pub fn apply(&mut self, cmd: &Value) -> Result<()> {
+    pub fn apply(&mut self, cmd: &Value) -> Result<bool> {
         let kind = cmd["type"].as_str().context("Missing drawing type")?;
         ensure!(is_drawing(kind), "Unsupported drawing type");
         let short = kind.rsplit('.').next().unwrap_or_default();
         match short {
             "clear" => {
                 self.base_raster = None;
+                self.base_replies = None;
                 self.items.clear();
                 self.positions.clear();
                 self.shapes.clear();
@@ -847,10 +848,11 @@ impl Ink {
             }
         }
         self.can_stack = false;
-        Ok(())
+        Ok(short == "clear")
     }
 
-    fn draw_ink(&mut self, cmd: &Value, tool: &str) -> Result<()> {
+    fn draw_ink(&mut self, cmd: &Value, tool: &str) -> Result<bool> {
+        let mut cleared = false;
         ensure!(
             matches!(
                 tool,
@@ -872,15 +874,17 @@ impl Ink {
             self.add_card(path[0], size, color, text)?;
         } else if tool == "eraser" {
             let eraser = Eraser {
-                path: polyline(&path)?,
-                stroke: round_stroke(size as f32),
-                paint: Paint {
-                    blend_mode: BlendMode::Clear,
-                    ..Paint::default()
-                },
+                path: Arc::new(polyline(&path)?),
+                width: size as f32,
             };
+            if let Some(replies) = &mut self.base_replies {
+                cleared = eraser.erase_region(replies, Transform::identity(), false);
+                if cleared && empty(replies) {
+                    self.base_replies = None;
+                }
+            }
             if let Some(raster) = &mut self.base_raster {
-                eraser.apply(raster, Transform::identity());
+                eraser.apply(raster, Transform::identity(), true);
                 if empty(raster) {
                     self.base_raster = None;
                 }
@@ -891,7 +895,11 @@ impl Ink {
                     InkItem::Pen(stroke) => {
                         stroke.erase(&path, &eraser, self.width, self.height)?
                     }
-                    InkItem::Card(card) => card.erase(&path, &eraser)?,
+                    InkItem::Card(card) => {
+                        let outcome = card.erase(&path, &eraser)?;
+                        cleared |= outcome != EraseOutcome::Missed;
+                        outcome
+                    }
                 };
                 if outcome != EraseOutcome::Cleared {
                     keep.push(item);
@@ -906,7 +914,7 @@ impl Ink {
         self.compact_if_needed()?;
         self.positions
             .insert(tool.to_owned(), *path.last().unwrap());
-        Ok(())
+        Ok(cleared)
     }
 
     fn surface(&self) -> Result<Pixmap> {
@@ -936,7 +944,26 @@ impl Ink {
             Some(existing) => existing,
             None => self.surface()?,
         };
+        if self.base_replies.is_none()
+            && self.items[..compact_end]
+                .iter()
+                .any(|item| matches!(item, InkItem::Card(_)))
+        {
+            self.base_replies = Some(self.surface()?);
+        }
         for item in self.items.drain(..compact_end) {
+            if let (InkItem::Card(card), Some(coverage)) = (&item, &mut self.base_replies) {
+                let bounds = card.bounds();
+                let mask = card.coverage()?;
+                coverage.draw_pixmap(
+                    bounds.left() as i32,
+                    bounds.top() as i32,
+                    mask.as_ref(),
+                    &PixmapPaint::default(),
+                    Transform::identity(),
+                    None,
+                );
+            }
             item.paint(&mut raster, Transform::identity(), self.width, self.height)?;
         }
         if !empty(&raster) {
@@ -2085,6 +2112,128 @@ mod tests {
         assert!((image[40 * 320 + 55] >> 16) & 255 > 200);
         ink.apply(&json!({"type":"annotations.clear"}))?;
         assert!(ink.shapes.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn partial_reply_erase_survives_compaction_and_scaled_redraw() -> Result<()> {
+        for compact in [false, true] {
+            let mut ink = Ink::new(480, 240);
+            ink.apply(
+                &json!({"type":"text1","points":[[96,40]],"text":"first line\nsecond line"}),
+            )?;
+            ink.apply(
+                &json!({"type":"pen","size":20,"color":"#ff0000ff","points":[[25,60],[150,60]]}),
+            )?;
+            if compact {
+                for _ in 0..MAX_VECTOR_ITEMS {
+                    ink.apply(&json!({"type":"pen","points":[[320,30],[360,30]]}))?;
+                }
+                assert!(ink.base_replies.is_some());
+            }
+            let erase = |x, size| json!({"type":"eraser","points":[[x,60]],"size":size});
+            assert!(!ink.apply(&erase(40, 12))?);
+            assert!(ink.apply(&erase(110, 20))?);
+            assert!(!ink.apply(&erase(110, 20))?);
+            assert!(!ink.apply(&erase(110, 6))?);
+            for (w, h) in [(480, 240), (720, 360), (960, 480)] {
+                let mut frame = Pixmap::new(w, h).unwrap();
+                ink.paint(&mut frame, w as i32, h as i32)?;
+                let at = |x, y| frame.pixel(x * w / 480, y * h / 240).unwrap();
+                assert_eq!(at(110, 60).alpha(), 0);
+                assert_eq!(at(140, 60).red(), 255);
+                assert_ne!(at(110, 100).alpha(), 0);
+            }
+            assert!(ink.apply(&erase(140, 10))?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reply_erasure_ignores_pen_strokes_misses_and_repeated_passes() -> Result<()> {
+        assert!(is_reply(
+            &json!({"type":"computer.ink","tool":"text1","points":[[10,10]],"text":"hi"})
+        ));
+        assert!(is_reply(
+            &json!({"type":"text1","points":[[10,10]],"text":"hi"})
+        ));
+        assert!(!is_reply(
+            &json!({"type":"text1","x":10,"y":10,"text":"legacy shape"})
+        ));
+        assert!(!is_reply(
+            &json!({"type":"computer.ink","tool":"pen","points":[[10,10]]})
+        ));
+
+        let mut ink = Ink::new(640, 480);
+        assert!(ink.is_empty());
+
+        assert!(
+            ink.apply(
+                &json!({"type":"computer.ink","tool":"text1","points":[[64,32]],"text":"   "})
+            )
+            .is_err()
+        );
+        assert!(ink.is_empty());
+
+        // Erasing a pen stroke must not report a reply clear.
+        assert!(!ink.apply(&outline())?);
+        assert!(!ink.is_empty());
+        assert!(ink.base_replies.is_none());
+        assert!(!ink.apply(&json!({
+            "type": "computer.ink",
+            "tool": "eraser",
+            "size": 40,
+            "points": ["156,288", "464,288"]
+        }))?);
+
+        // Erasing far from or off-canvas relative to a reply does not clear it.
+        assert!(!ink.apply(&json!({
+            "type": "computer.ink",
+            "tool": "text1",
+            "points": [[64, 32]],
+            "text": "hello"
+        }))?);
+        assert!(!ink.apply(&json!({
+            "type": "computer.ink",
+            "tool": "eraser",
+            "size": 20,
+            "points": [[500, 400]]
+        }))?);
+        assert!(!ink.apply(&json!({
+            "type": "computer.ink",
+            "tool": "eraser",
+            "size": 20,
+            "points": [[80, -40]]
+        }))?);
+
+        // Erasing a reply reports cleared once; repeating the same pass does not.
+        let hit = json!({
+            "type": "computer.ink",
+            "tool": "eraser",
+            "size": 120,
+            "points": [[80, 45]]
+        });
+        assert!(ink.apply(&hit)?);
+        assert!(!ink.apply(&hit)?);
+
+        // Shorthand text1 is also tracked and cleared by drawing.eraser or annotations.clear.
+        assert!(!ink.apply(&json!({
+            "type": "text1",
+            "points": [[64, 160]],
+            "text": "second"
+        }))?);
+        assert!(ink.apply(&json!({
+            "type": "drawing.eraser",
+            "size": 40,
+            "points": [[80, 175]]
+        }))?);
+        assert!(ink.apply(&json!({"type":"annotations.clear"}))?);
+        assert!(ink.is_empty());
+        assert!(ink.base_replies.is_none());
+
+        ink.set_status("Working".into(), Tone::Info);
+        assert!(!ink.is_empty());
+        ink.reset();
+        assert!(ink.is_empty());
         Ok(())
     }
 }

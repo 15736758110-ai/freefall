@@ -162,7 +162,7 @@ pub struct Options {
     /// WebRTC peer. Defaults to Rust or Chrome with --ui.
     #[arg(long, value_enum)]
     transport: Option<Transport>,
-    /// Send instructions on stdin. /clear erases ink. /quit or EOF disconnects.
+    /// Send instructions on stdin. /overlay off|on hides/shows ink. /clear erases ink. /quit or EOF disconnects.
     #[arg(long)]
     pub interactive: bool,
     /// Send the default system microphone (Rust: PulseAudio/PipeWire on Linux, WASAPI on Windows).

@@ -240,6 +240,10 @@ impl Backend {
     }
 
     pub async fn execute(&mut self, cmd: &Value) -> Result<()> {
+        self.execute_command(cmd).await.map(|_| ())
+    }
+
+    pub(crate) async fn execute_command(&mut self, cmd: &Value) -> Result<bool> {
         self.check_input()?;
         let kind = cmd["type"].as_str().context("Missing command type")?;
         if let Some(name) = self.action_request(cmd) {
@@ -260,21 +264,23 @@ impl Backend {
             } else {
                 Err(anyhow::anyhow!("Unknown Freefall action"))
             };
-            return Actions::show_result(name, result, &self.capture, revision);
+            Actions::show_result(name, result, &self.capture, revision)?;
+            return Ok(false);
         }
         if !matches!(kind, "computer.wait" | "computer.sleep") && self.capture.has_banner() {
             self.capture.clear_banner();
         }
         if is_drawing(kind) {
-            self.renderer
+            let applied = self
+                .renderer
                 .as_ref()
                 .context("Overlay unavailable")?
                 .apply(cmd)
                 .await?;
-            return Ok(());
+            return Ok(applied.cleared);
         }
         match kind {
-            "computer.stop" | "computer.hangup" => return Ok(()),
+            "computer.stop" | "computer.hangup" => return Ok(false),
             "computer.wait" | "computer.sleep" => {
                 let seconds = cmd["duration"]
                     .as_f64()
@@ -287,7 +293,7 @@ impl Backend {
                         }) / 1000.0
                     });
                 sleep(Duration::from_secs_f64(seconds.clamp(0.0, 2.0))).await;
-                return Ok(());
+                return Ok(false);
             }
             "computer.confirm" => {
                 let title = cmd["title"]
@@ -300,7 +306,7 @@ impl Backend {
             }
             "computer.confirm.cancel" => {
                 self.status("", Tone::Info).await;
-                return Ok(());
+                return Ok(false);
             }
             _ => {}
         }
@@ -312,12 +318,13 @@ impl Backend {
                     .context("Sandbox missing")?
                     .apply(cmd)
                     .await?
+                    .step
             }
             Input::Linux(linux) => linux.execute(kind, cmd).await?,
             Input::Windows(windows) => windows.execute(kind, cmd).await?,
             Input::Android(android) => android.execute(kind, cmd).await?,
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(crate) fn discard_pending_gesture(&mut self) {
