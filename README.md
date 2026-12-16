@@ -126,7 +126,11 @@ Download the package for your `x86_64` system from the [latest GitHub Release](h
   chmod +x Freefall-*-x86_64.AppImage
   ./Freefall-*-x86_64.AppImage
   ```
-- **Arch Linux (AUR `freefall-bin`)**: The `freefall-*-aur.tar.gz` archive contains a `PKGBUILD` and `.SRCINFO` targeting the release tarball (`freefall-*-linux-x86_64.tar.gz`), including desktop entry, SVG/PNG icons, and AppStream metadata.
+- **Arch Linux (AUR [`freefall-bin`](https://aur.archlinux.org/packages/freefall-bin))**:
+  ```sh
+  yay -S freefall-bin
+  # or: paru -S freefall-bin
+  ```
 - **Nix Flake**:
   ```sh
   nix run github:colonelpanic8/freefall -- --mode linux --bar

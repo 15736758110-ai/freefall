@@ -515,3 +515,70 @@ jobs:
             "freefall.json" \
             "freefall-${TAG}-winget.zip" \
             "freefall.apk" SHA256SUMS
+
+  publish-aur:
+    name: Publish AUR package (freefall-bin)
+    needs: [metadata, publish]
+    if: needs.metadata.outputs.publish == 'true' && !contains(needs.metadata.outputs.tag, '-')
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: publish-aur
+      cancel-in-progress: false
+    steps:
+      - name: Download AUR artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: freefall-${{ needs.metadata.outputs.tag }}-linux-x86_64
+          pattern: freefall-*-aur.tar.gz
+          path: dist
+
+      - name: Push PKGBUILD and .SRCINFO to AUR
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          TAG: ${{ needs.metadata.outputs.tag }}
+          VERSION: ${{ needs.metadata.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${AUR_SSH_PRIVATE_KEY}" ]]; then
+            echo "AUR_SSH_PRIVATE_KEY secret is not configured; skipping AUR publish."
+            exit 0
+          fi
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${AUR_SSH_PRIVATE_KEY}" > ~/.ssh/aur_ed25519
+          chmod 600 ~/.ssh/aur_ed25519
+          cat >> ~/.ssh/known_hosts <<'EOF'
+          aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN
+          EOF
+          chmod 644 ~/.ssh/known_hosts
+
+          export GIT_SSH_COMMAND="ssh -i ${HOME}/.ssh/aur_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+
+          retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then
+                return 0
+              fi
+              echo "Attempt ${attempt} failed; retrying..." >&2
+              sleep 3
+            done
+            return 1
+          }
+
+          retry git clone ssh://aur@aur.archlinux.org/freefall-bin.git aur-repo
+          tar -xzf "dist/freefall-${TAG}-aur.tar.gz" -C aur-repo PKGBUILD .SRCINFO
+
+          cd aur-repo
+          git checkout -B master
+          git config user.name "Ivan Malison"
+          git config user.email "IvanMalison@gmail.com"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR freefall-bin is already up to date for ${TAG}."
+            exit 0
+          fi
+
+          git commit -m "Update freefall-bin to ${VERSION}"
+          retry git push origin master
