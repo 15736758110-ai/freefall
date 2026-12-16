@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     actions::Actions,
     config::{
-        ConfigFile, DEFAULT_FPS, DEFAULT_REASONING_EFFORT, resolve_load_path_in, resolve_save_path,
+        ConfigFile, DEFAULT_FPS, DEFAULT_REASONING_EFFORT, default_config_dir,
+        resolve_load_path_in, resolve_save_path_in,
     },
 };
 
@@ -162,8 +163,6 @@ pub struct Options {
     /// Color scheme for --bar (defaults to config.toml or light).
     #[arg(long, value_enum, requires = "bar")]
     bar_theme: Option<BarTheme>,
-    #[arg(skip)]
-    config_bar_theme: Option<BarTheme>,
     /// WebRTC peer. Defaults to Rust or Chrome with --ui.
     #[arg(long, value_enum)]
     transport: Option<Transport>,
@@ -172,11 +171,12 @@ pub struct Options {
     pub interactive: bool,
     /// Send the default system microphone (Rust: PulseAudio/PipeWire on Linux, WASAPI on Windows).
     #[arg(long, conflicts_with = "audio_input")]
-    pub mic: bool,
+    mic: bool,
     /// Share the default Linux output. With --mic, use separate tracks or prioritize speech.
     #[cfg_attr(target_os = "linux", arg(long, conflicts_with = "audio_input"))]
     #[cfg_attr(not(target_os = "linux"), arg(skip))]
-    pub system_audio: bool,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    system_audio: bool,
     /// Send a 48 kHz mono PCM16 WAV once (Rust).
     #[arg(long, value_name = "WAV")]
     pub audio_input: Option<PathBuf>,
@@ -185,34 +185,32 @@ pub struct Options {
     pub audio_output: Option<PathBuf>,
     /// Play incoming WebRTC audio through the default speaker (Rust).
     #[arg(long)]
-    pub play_audio: bool,
+    play_audio: bool,
     /// Read ink labels locally (eSpeak NG on Linux, Windows Speech API on Windows).
     #[arg(long)]
-    pub speak_labels: bool,
+    speak_labels: bool,
     /// Listen locally on the microphone for a wake word (default: "hey freefall") to start
     /// sessions and a stop phrase (default: "stop freefall") to end them hands-free.
     #[arg(long, conflicts_with_all = ["no_wake_word", "audio_input"])]
-    pub wake_word: bool,
+    wake_word: bool,
     /// Disable always-listening wake-word mode (overrides config.toml / session.json).
     #[arg(long, conflicts_with = "wake_word")]
-    pub no_wake_word: bool,
+    no_wake_word: bool,
     /// Spoken phrase(s) that start a session when wake-word mode is active (repeatable).
     #[arg(long, value_name = "PHRASE")]
-    pub wake_phrase: Vec<String>,
+    wake_phrase: Vec<String>,
     /// Spoken phrase(s) that immediately stop an active session locally (repeatable).
     #[arg(long, value_name = "PHRASE")]
-    pub stop_phrase: Vec<String>,
+    stop_phrase: Vec<String>,
     /// Detection threshold (0.05..=0.95) for local wake/stop-word spotting (default: 0.25).
     #[arg(long, value_name = "SCORE")]
-    pub wake_threshold: Option<f32>,
+    wake_threshold: Option<f32>,
     /// Directory containing the offline Zipformer KWS ONNX model files.
     #[arg(long, value_name = "DIR")]
-    pub wake_model_dir: Option<PathBuf>,
+    wake_model_dir: Option<PathBuf>,
     /// Disable local audio chimes when wake-word triggers start, connect, or stop a session.
     #[arg(long)]
-    pub no_wake_chimes: bool,
-    #[arg(skip)]
-    config_wake_word: WakeConfig,
+    no_wake_chimes: bool,
     /// Capture target.
     #[arg(long, value_enum, default_value = "sandbox")]
     pub mode: Mode,
@@ -221,28 +219,22 @@ pub struct Options {
     prompt: Option<String>,
     /// Extra session instructions, separate from the initial user message.
     #[arg(long, value_name = "TEXT")]
-    pub context: Option<String>,
+    context: Option<String>,
     /// Show the session instructions locally without signaling or sending input.
     #[arg(long, conflicts_with_all = ["login", "probe", "demo"])]
     pub print_context: bool,
     /// Share described Hyprland Super shortcuts in session context (default on Hyprland).
     #[arg(long, conflicts_with = "no_hyprland_bindings")]
-    pub hyprland_bindings: bool,
+    hyprland_bindings: bool,
     /// Disable sharing described Hyprland Super shortcuts in session context.
     #[arg(long, conflicts_with = "hyprland_bindings")]
-    pub no_hyprland_bindings: bool,
-    #[arg(skip)]
-    config_hyprland_bindings: Option<bool>,
+    no_hyprland_bindings: bool,
     /// Portal input transport on GNOME and KDE Wayland (default: auto).
     #[arg(long, value_enum, value_name = "TRANSPORT")]
     portal_input: Option<PortalInputMode>,
-    #[arg(skip)]
-    config_portal_input: Option<PortalInputMode>,
     /// Hyprland monitors to share (default: focused, or `monitors` in config.toml).
     #[arg(long, value_enum, value_name = "WHICH")]
     monitors: Option<Monitors>,
-    #[arg(skip)]
-    config_monitors: Option<Monitors>,
     /// Read settings from TOML or JSON instead of $XDG_CONFIG_HOME/freefall/config.toml (fallback: session.json).
     #[arg(long, visible_alias = "config", value_name = "FILE")]
     pub session_config: Option<PathBuf>,
@@ -252,19 +244,25 @@ pub struct Options {
     pub loaded_config: ConfigFile,
     #[arg(skip)]
     pub loaded_config_path: Option<PathBuf>,
+    #[arg(skip)]
+    config_dir_override: Option<Option<PathBuf>>,
+    #[arg(skip)]
+    session_mic: Option<bool>,
+    #[arg(skip)]
+    session_system_audio: Option<bool>,
+    #[arg(skip)]
+    session_overlay: Option<bool>,
+    #[arg(skip)]
+    session_hyprland_bindings: Option<bool>,
     /// Send an additional instruction on reaching the second sandbox button.
     #[arg(long, default_value = "")]
     pub steer_on_step2: String,
     /// Model reasoning effort (defaults to config.toml or low).
     #[arg(long, value_parser = ["none", "xlow", "low", "medium", "high"])]
     reasoning_effort: Option<String>,
-    #[arg(skip)]
-    config_reasoning_effort: Option<String>,
     /// Screen captures per second, up to 30 (defaults to config.toml or 10).
     #[arg(long)]
     fps: Option<f64>,
-    #[arg(skip)]
-    config_fps: Option<f64>,
     /// Session limit in seconds. Defaults to 35, unlimited with --ui.
     #[arg(long, value_name = "SECONDS")]
     timeout: Option<f64>,
@@ -276,48 +274,131 @@ pub struct Options {
     pub ui: bool,
     /// Connect immediately when the control bar or control page opens.
     #[arg(long)]
-    pub auto_connect: bool,
+    auto_connect: bool,
     /// Disable the transparent click-through annotation layer.
     #[arg(long)]
-    pub no_overlay: bool,
+    no_overlay: bool,
     /// Reveal reply text progressively on Wayland layer-shell overlays.
     #[arg(long, conflicts_with = "no_typewriter")]
-    pub typewriter: bool,
+    typewriter: bool,
     /// Show replies immediately, overriding the typewriter setting.
     #[arg(long, conflicts_with = "typewriter")]
-    pub no_typewriter: bool,
+    no_typewriter: bool,
     /// Append private session events to a JSONL file.
     #[arg(long, value_name = "FILE")]
     pub trace: Option<PathBuf>,
 }
 
 impl Options {
+    fn native_audio_ok(&self) -> bool {
+        self.transport() == Transport::Rust && self.audio_input.is_none()
+    }
+
     pub(crate) fn has_local_actions(&self) -> bool {
         self.mode.is_desktop() && !self.actions.is_empty()
     }
 
+    pub fn mic(&self) -> bool {
+        if let Some(enabled) = self.session_mic {
+            return enabled;
+        }
+        if self.mic {
+            true
+        } else {
+            self.native_audio_ok() && self.loaded_config.mic.unwrap_or(false)
+        }
+    }
+
+    pub fn set_mic(&mut self, enabled: bool) {
+        self.session_mic = Some(enabled);
+    }
+
+    pub fn system_audio(&self) -> bool {
+        if let Some(enabled) = self.session_system_audio {
+            return enabled;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if self.system_audio {
+                true
+            } else {
+                self.native_audio_ok()
+                    && self.mode == Mode::Linux
+                    && self.loaded_config.system_audio.unwrap_or(false)
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = self;
+            false
+        }
+    }
+
+    pub fn set_system_audio(&mut self, enabled: bool) {
+        self.session_system_audio = Some(enabled);
+    }
+
+    pub fn play_audio(&self) -> bool {
+        if self.play_audio {
+            true
+        } else {
+            self.native_audio_ok() && self.loaded_config.play_audio.unwrap_or(false)
+        }
+    }
+
+    pub fn speak_labels(&self) -> bool {
+        self.speak_labels || self.loaded_config.speak_labels.unwrap_or(false)
+    }
+
+    pub fn auto_connect(&self) -> bool {
+        self.auto_connect || self.loaded_config.auto_connect.unwrap_or(false)
+    }
+
+    pub fn overlay(&self) -> bool {
+        if let Some(enabled) = self.session_overlay {
+            return enabled;
+        }
+        if self.no_overlay {
+            false
+        } else {
+            self.loaded_config.overlay.unwrap_or(true)
+        }
+    }
+
+    pub fn no_overlay(&self) -> bool {
+        !self.overlay()
+    }
+
+    pub fn set_overlay(&mut self, enabled: bool) {
+        self.session_overlay = Some(enabled);
+    }
+
     pub fn share_hyprland_bindings(&self) -> bool {
+        if let Some(enabled) = self.session_hyprland_bindings {
+            return enabled;
+        }
         if self.no_hyprland_bindings {
             false
         } else if self.hyprland_bindings {
             true
         } else {
-            self.config_hyprland_bindings.unwrap_or(true)
+            self.loaded_config.hyprland_bindings.unwrap_or(true)
         }
     }
 
     pub fn monitors(&self) -> Monitors {
-        self.monitors.or(self.config_monitors).unwrap_or_default()
+        self.monitors
+            .or(self.loaded_config.monitors)
+            .unwrap_or_default()
     }
 
     pub fn set_share_hyprland_bindings(&mut self, enabled: bool) {
-        self.hyprland_bindings = enabled;
-        self.no_hyprland_bindings = !enabled;
+        self.session_hyprland_bindings = Some(enabled);
     }
 
     pub fn portal_input(&self) -> PortalInputMode {
         self.portal_input
-            .or(self.config_portal_input)
+            .or(self.loaded_config.portal_input)
             .unwrap_or_default()
     }
 
@@ -341,12 +422,12 @@ impl Options {
         {
             false
         } else {
-            self.config_wake_word.enabled
+            self.loaded_config.resolved_wake_config().enabled
         }
     }
 
     pub fn wake_config(&self) -> WakeConfig {
-        let mut cfg = self.config_wake_word.clone();
+        let mut cfg = self.loaded_config.resolved_wake_config();
         cfg.enabled = self.wake_word_enabled();
         if !self.wake_phrase.is_empty() {
             cfg.start_phrases = self
@@ -375,38 +456,94 @@ impl Options {
     }
 
     pub fn bar_theme(&self) -> BarTheme {
-        self.bar_theme.or(self.config_bar_theme).unwrap_or_default()
-    }
-
-    pub fn set_bar_theme(&mut self, theme: BarTheme) {
-        self.bar_theme = Some(theme);
-        self.config_bar_theme = Some(theme);
+        self.bar_theme
+            .or(self.loaded_config.bar_theme)
+            .unwrap_or_default()
     }
 
     pub fn reasoning_effort(&self) -> &str {
         self.reasoning_effort
             .as_deref()
-            .or(self.config_reasoning_effort.as_deref())
+            .or(self.loaded_config.reasoning_effort.as_deref())
             .unwrap_or(DEFAULT_REASONING_EFFORT)
     }
 
     pub fn fps(&self) -> f64 {
-        self.fps.or(self.config_fps).unwrap_or(DEFAULT_FPS)
+        self.fps.or(self.loaded_config.fps).unwrap_or(DEFAULT_FPS)
     }
 
     pub fn timeout_secs(&self) -> Option<f64> {
-        self.timeout
+        self.timeout.or(self.loaded_config.timeout)
+    }
+
+    pub fn context(&self) -> Option<&str> {
+        self.context
+            .as_deref()
+            .or(self.loaded_config.context.as_deref())
+    }
+
+    /// CLI flag names currently overriding persistent config values for this process.
+    pub fn cli_config_override_flags(&self) -> Vec<&'static str> {
+        [
+            (self.bar_theme.is_some(), "--bar-theme"),
+            (self.mic, "--mic"),
+            #[cfg(target_os = "linux")]
+            (self.system_audio, "--system-audio"),
+            (self.no_overlay, "--no-overlay"),
+            (self.hyprland_bindings, "--hyprland-bindings"),
+            (self.no_hyprland_bindings, "--no-hyprland-bindings"),
+            (self.portal_input.is_some(), "--portal-input"),
+            (self.monitors.is_some(), "--monitors"),
+            (self.typewriter, "--typewriter"),
+            (self.no_typewriter, "--no-typewriter"),
+            (self.auto_connect, "--auto-connect"),
+            (self.play_audio, "--play-audio"),
+            (self.speak_labels, "--speak-labels"),
+            (self.reasoning_effort.is_some(), "--reasoning-effort"),
+            (self.fps.is_some(), "--fps"),
+            (self.timeout.is_some(), "--timeout"),
+            (self.context.is_some(), "--context"),
+            (self.wake_word, "--wake-word"),
+            (self.no_wake_word, "--no-wake-word"),
+            (!self.wake_phrase.is_empty(), "--wake-phrase"),
+            (!self.stop_phrase.is_empty(), "--stop-phrase"),
+            (self.wake_threshold.is_some(), "--wake-threshold"),
+            (self.wake_model_dir.is_some(), "--wake-model-dir"),
+            (self.no_wake_chimes, "--no-wake-chimes"),
+        ]
+        .into_iter()
+        .filter_map(|(set, flag)| set.then_some(flag))
+        .collect()
+    }
+
+    fn effective_config_dir(&self) -> Option<PathBuf> {
+        match &self.config_dir_override {
+            Some(dir) => dir.clone(),
+            None => default_config_dir(),
+        }
     }
 
     pub fn save_config_path(&self) -> Result<PathBuf> {
-        resolve_save_path(self.session_config.as_deref())
+        let dir = self.effective_config_dir();
+        resolve_save_path_in(dir.as_deref(), self.session_config.as_deref())
+    }
+
+    pub fn resolve_reload_path(&self) -> Option<PathBuf> {
+        let dir = self.effective_config_dir();
+        resolve_load_path_in(dir.as_deref(), self.session_config.as_deref())
     }
 
     pub fn load_session_config(&mut self) -> Result<()> {
-        self.load_session_config_in(crate::config::default_config_dir().as_deref())
+        let dir = default_config_dir();
+        self.load_session_config_from(dir.as_deref())
     }
 
     pub fn load_session_config_in(&mut self, config_dir: Option<&Path>) -> Result<()> {
+        self.config_dir_override = Some(config_dir.map(Path::to_path_buf));
+        self.load_session_config_from(config_dir)
+    }
+
+    fn load_session_config_from(&mut self, config_dir: Option<&Path>) -> Result<()> {
         if self.login || self.probe || self.install_gnome_extension {
             return Ok(());
         }
@@ -418,89 +555,16 @@ impl Options {
             self.loaded_config.typewriter = config.typewriter;
             return Ok(());
         }
-        self.loaded_config = config.clone();
         self.loaded_config_path = Some(path);
-        self.actions = config.actions;
-        self.context = self.context.take().or(config.context);
-        self.config_hyprland_bindings = config.hyprland_bindings;
-        self.config_portal_input = config.portal_input;
-        self.config_monitors = config.monitors;
-        self.config_bar_theme = config.bar_theme;
-        self.config_reasoning_effort = config.reasoning_effort;
-        self.config_fps = config.fps;
-        if self.timeout.is_none() {
-            self.timeout = config.timeout;
-        }
-        if !self.no_overlay && config.overlay == Some(false) {
-            self.no_overlay = true;
-        }
-        if !self.auto_connect && config.auto_connect == Some(true) {
-            self.auto_connect = true;
-        }
-        if !self.speak_labels && config.speak_labels == Some(true) {
-            self.speak_labels = true;
-        }
-        let native_audio_ok = self.transport() == Transport::Rust && self.audio_input.is_none();
-        if !self.mic && config.mic == Some(true) && native_audio_ok {
-            self.mic = true;
-        }
-        if !self.play_audio && config.play_audio == Some(true) && native_audio_ok {
-            self.play_audio = true;
-        }
-        #[cfg(target_os = "linux")]
-        if !self.system_audio
-            && config.system_audio == Some(true)
-            && native_audio_ok
-            && self.mode == Mode::Linux
-        {
-            self.system_audio = true;
-        }
-        if let Some(setting) = config.wake_word {
-            let wake = setting.into_wake_config();
-            wake.validate()?;
-            self.config_wake_word = wake;
-        }
+        self.apply_config(&config);
         Ok(())
     }
 
     /// Apply a freshly edited `ConfigFile` onto live options (e.g. from `--bar` Settings).
+    /// Explicit CLI flags retain precedence over `cfg`.
     pub fn apply_config(&mut self, cfg: &ConfigFile) {
         self.loaded_config = cfg.clone();
         self.actions = cfg.actions.clone();
-        self.context = cfg.context.clone();
-        self.config_hyprland_bindings = cfg.hyprland_bindings;
-        self.set_share_hyprland_bindings(cfg.hyprland_bindings.unwrap_or(true));
-        self.portal_input = None;
-        self.config_portal_input = cfg.portal_input;
-        self.monitors = None;
-        self.config_monitors = cfg.monitors;
-        self.bar_theme = None;
-        self.config_bar_theme = cfg.bar_theme;
-        self.reasoning_effort = None;
-        self.config_reasoning_effort = cfg.reasoning_effort.clone();
-        self.fps = None;
-        self.config_fps = cfg.fps;
-        self.timeout = cfg.timeout;
-        self.no_overlay = !cfg.overlay.unwrap_or(true);
-        self.auto_connect = cfg.auto_connect.unwrap_or(false);
-        self.speak_labels = cfg.speak_labels.unwrap_or(false);
-        let native_audio_ok = self.transport() == Transport::Rust && self.audio_input.is_none();
-        if native_audio_ok {
-            self.mic = cfg.mic.unwrap_or(false);
-            self.play_audio = cfg.play_audio.unwrap_or(false);
-            #[cfg(target_os = "linux")]
-            {
-                self.system_audio = self.mode == Mode::Linux && cfg.system_audio.unwrap_or(false);
-            }
-        }
-        self.wake_word = false;
-        self.no_wake_word = false;
-        self.wake_phrase.clear();
-        self.stop_phrase.clear();
-        self.wake_threshold = None;
-        self.wake_model_dir = None;
-        self.no_wake_chimes = false;
-        self.config_wake_word = cfg.resolved_wake_config();
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -509,7 +573,7 @@ impl Options {
             fps > 0.0 && fps <= 30.0 && Duration::try_from_secs_f64(1.0 / fps).is_ok(),
             "Use a positive frame rate up to 30"
         );
-        if let Some(seconds) = self.timeout {
+        if let Some(seconds) = self.timeout_secs() {
             ensure!(
                 Duration::try_from_secs_f64(seconds).is_ok_and(
                     |d| !d.is_zero() && std::time::Instant::now().checked_add(d).is_some()
@@ -531,7 +595,8 @@ impl Options {
             "--bar requires --transport rust"
         );
         ensure!(
-            !self.system_audio || (self.mode == Mode::Linux && self.transport() == Transport::Rust),
+            !self.system_audio()
+                || (self.mode == Mode::Linux && self.transport() == Transport::Rust),
             "--system-audio requires --mode linux and the native Rust transport"
         );
         self.wake_config().validate()?;
@@ -566,18 +631,18 @@ impl Options {
         if self.transport() == Transport::Chrome {
             ensure!(!self.interactive, "--interactive requires --transport rust");
             ensure!(
-                !self.mic
+                !self.mic()
                     && !self.wake_word
                     && self.audio_input.is_none()
                     && self.audio_output.is_none()
-                    && !self.play_audio,
+                    && !self.play_audio(),
                 "Headless audio flags require --transport rust"
             );
         }
         if let Some(path) = &self.audio_output {
             ensure!(!path.exists(), "Choose a new file for --audio-output");
         }
-        if self.speak_labels {
+        if self.speak_labels() {
             #[cfg(not(windows))]
             ensure!(
                 executable("espeak-ng").is_some(),
@@ -590,10 +655,10 @@ impl Options {
             );
         }
         #[cfg(not(windows))]
-        if self.mic
-            || self.system_audio
-            || self.play_audio
-            || self.speak_labels
+        if self.mic()
+            || self.system_audio()
+            || self.play_audio()
+            || self.speak_labels()
             || (self.wake_word_enabled() && !self.bar && !self.print_context)
         {
             ensure!(
@@ -613,9 +678,12 @@ impl Options {
     }
 
     pub fn limit(&self) -> Option<Duration> {
-        self.timeout.map(Duration::from_secs_f64).or_else(|| {
-            (!self.ui && !self.bar && !self.wake_word_enabled()).then_some(Duration::from_secs(35))
-        })
+        self.timeout_secs()
+            .map(Duration::from_secs_f64)
+            .or_else(|| {
+                (!self.ui && !self.bar && !self.wake_word_enabled())
+                    .then_some(Duration::from_secs(35))
+            })
     }
 
     pub(crate) fn demo(&self) -> bool {
@@ -625,7 +693,7 @@ impl Options {
             && !self.bar
             && !self.ui
             && !self.interactive
-            && !self.mic
+            && !self.mic()
             && !self.wake_word_enabled()
             && self.audio_input.is_none()
     }
@@ -767,7 +835,7 @@ mod tests {
         std::fs::write(&path, r#"{"context":"Speak briefly"}"#)?;
         let mut opts = parse();
         opts.load_session_config()?;
-        assert_eq!(opts.context.as_deref(), Some("Speak briefly"));
+        assert_eq!(opts.context(), Some("Speak briefly"));
         assert!(opts.share_hyprland_bindings());
 
         // Config can disable Hyprland bindings, and CLI flags override config.
@@ -815,7 +883,7 @@ mod tests {
 
         opts.context = Some("Override".into());
         opts.load_session_config()?;
-        assert_eq!(opts.context.as_deref(), Some("Override"));
+        assert_eq!(opts.context(), Some("Override"));
         std::fs::write(&path, r#"{"unknown_field":true}"#)?;
         assert!(parse().load_session_config().is_err());
         Ok(())
@@ -1111,7 +1179,7 @@ mod tests {
         std::fs::write(&json_path, r#"{"context":"from json","bar_theme":"dark"}"#)?;
         let mut from_json = Options::parse_from(["freefall", "--bar"]);
         from_json.load_session_config_in(Some(dir.path()))?;
-        assert_eq!(from_json.context.as_deref(), Some("from json"));
+        assert_eq!(from_json.context(), Some("from json"));
         assert_eq!(from_json.bar_theme(), BarTheme::Dark);
         assert_eq!(
             from_json.loaded_config_path.as_deref(),
@@ -1156,20 +1224,20 @@ argv = ["uname", "-sm"]
             Some(toml_path.as_path())
         );
         assert_eq!(from_toml.bar_theme(), BarTheme::Dark);
-        assert!(from_toml.mic);
+        assert!(from_toml.mic());
         #[cfg(target_os = "linux")]
-        assert!(from_toml.system_audio);
-        assert!(from_toml.no_overlay);
+        assert!(from_toml.system_audio());
+        assert!(from_toml.no_overlay());
         assert!(!from_toml.share_hyprland_bindings());
         assert_eq!(from_toml.portal_input(), PortalInputMode::Dbus);
         assert_eq!(from_toml.monitors(), Monitors::All);
-        assert!(from_toml.auto_connect);
-        assert!(from_toml.play_audio);
-        assert!(from_toml.speak_labels);
+        assert!(from_toml.auto_connect());
+        assert!(from_toml.play_audio());
+        assert!(from_toml.speak_labels());
         assert_eq!(from_toml.reasoning_effort(), "high");
         assert!((from_toml.fps() - 18.0).abs() < 1e-6);
         assert_eq!(from_toml.timeout_secs(), Some(90.0));
-        assert_eq!(from_toml.context.as_deref(), Some("from toml"));
+        assert_eq!(from_toml.context(), Some("from toml"));
         assert!(from_toml.wake_word_enabled());
         assert_eq!(from_toml.actions.len(), 1);
 
@@ -1201,7 +1269,7 @@ argv = ["uname", "-sm"]
         assert_eq!(overridden.reasoning_effort(), "xlow");
         assert!((overridden.fps() - 5.0).abs() < 1e-6);
         assert_eq!(overridden.timeout_secs(), Some(20.0));
-        assert_eq!(overridden.context.as_deref(), Some("cli context"));
+        assert_eq!(overridden.context(), Some("cli context"));
         assert!(overridden.share_hyprland_bindings());
         assert_eq!(overridden.portal_input(), PortalInputMode::Eis);
         assert_eq!(overridden.monitors(), Monitors::Focused);
@@ -1211,10 +1279,137 @@ argv = ["uname", "-sm"]
         let mut ui_opts =
             Options::parse_from(["freefall", "--ui", "--config", toml_path.to_str().unwrap()]);
         ui_opts.load_session_config()?;
-        assert!(!ui_opts.mic);
-        assert!(!ui_opts.play_audio);
-        assert!(!ui_opts.system_audio);
+        assert!(!ui_opts.mic());
+        assert!(!ui_opts.play_audio());
+        assert!(!ui_opts.system_audio());
         assert!(!ui_opts.wake_word_enabled());
         Ok(())
+    }
+
+    #[test]
+    fn apply_config_preserves_explicit_cli_overrides_and_updates_non_overridden_fields() {
+        let args = [
+            "freefall",
+            "--bar",
+            "--mode",
+            "linux",
+            "--bar-theme",
+            "light",
+            "--mic",
+            "--monitors",
+            "all",
+            "--no-typewriter",
+            "--no-overlay",
+            "--no-hyprland-bindings",
+            "--portal-input",
+            "eis",
+            "--auto-connect",
+            "--play-audio",
+            "--speak-labels",
+            "--reasoning-effort",
+            "high",
+            "--fps",
+            "5",
+            "--timeout",
+            "20",
+            "--context",
+            "ONESHOT DO NOT SAVE",
+            "--no-wake-word",
+            "--wake-phrase",
+            "cli start",
+            "--stop-phrase",
+            "cli stop",
+            "--wake-threshold",
+            "0.42",
+            "--wake-model-dir",
+            "/tmp/cli-kws",
+            "--no-wake-chimes",
+            #[cfg(target_os = "linux")]
+            "--system-audio",
+        ];
+
+        let mut opts = Options::parse_from(args);
+        let mut updated = ConfigFile {
+            bar_theme: Some(BarTheme::Dark),
+            mic: Some(false),
+            system_audio: Some(false),
+            overlay: Some(true),
+            monitors: Some(Monitors::Focused),
+            typewriter: Some(true),
+            hyprland_bindings: Some(true),
+            portal_input: Some(PortalInputMode::Dbus),
+            auto_connect: Some(false),
+            play_audio: Some(false),
+            speak_labels: Some(false),
+            reasoning_effort: Some("low".into()),
+            fps: Some(24.0),
+            timeout: Some(180.0),
+            context: Some("permanent context".into()),
+            wake_word: None,
+            actions: Actions::default(),
+        };
+        updated.set_wake_config(&WakeConfig {
+            enabled: true,
+            start_phrases: vec!["config start".into()],
+            stop_phrases: vec!["config stop".into()],
+            threshold: 0.25,
+            chimes: true,
+            model_dir: Some(PathBuf::from("/tmp/config-kws")),
+        });
+        updated.actions.insert(
+            "os".into(),
+            crate::actions::Action {
+                description: "Show OS".into(),
+                argv: vec!["uname".into()],
+            },
+        );
+
+        opts.apply_config(&updated);
+
+        // Every explicit CLI override must remain in force.
+        assert_eq!(opts.bar_theme(), BarTheme::Light);
+        assert!(opts.mic());
+        #[cfg(target_os = "linux")]
+        assert!(opts.system_audio());
+        assert!(!opts.overlay());
+        assert_eq!(opts.monitors(), Monitors::All);
+        assert!(!opts.typewriter_enabled());
+        assert!(!opts.share_hyprland_bindings());
+        assert_eq!(opts.portal_input(), PortalInputMode::Eis);
+        assert!(opts.auto_connect());
+        assert!(opts.play_audio());
+        assert!(opts.speak_labels());
+        assert_eq!(opts.reasoning_effort(), "high");
+        assert!((opts.fps() - 5.0).abs() < 1e-6);
+        assert_eq!(opts.timeout_secs(), Some(20.0));
+        assert_eq!(opts.context(), Some("ONESHOT DO NOT SAVE"));
+        assert!(!opts.wake_word_enabled());
+        let wake = opts.wake_config();
+        assert!(!wake.enabled);
+        assert_eq!(wake.start_phrases, vec!["cli start"]);
+        assert_eq!(wake.stop_phrases, vec!["cli stop"]);
+        assert!((wake.threshold - 0.42).abs() < 1e-6);
+        assert!(!wake.chimes);
+        assert_eq!(wake.model_dir, Some(PathBuf::from("/tmp/cli-kws")));
+        // Non-CLI config state (actions + loaded_config) still updates live.
+        assert_eq!(opts.actions.len(), 1);
+        assert_eq!(opts.loaded_config, updated);
+
+        // Without CLI overrides, apply_config updates every configurable field live.
+        let mut plain = Options::parse_from(["freefall", "--bar", "--mode", "linux"]);
+        plain.apply_config(&updated);
+        assert_eq!(plain.monitors(), Monitors::Focused);
+        assert!(plain.typewriter_enabled());
+        assert_eq!(plain.bar_theme(), BarTheme::Dark);
+        assert!(!plain.mic());
+        assert!(plain.overlay());
+        assert!(plain.share_hyprland_bindings());
+        assert_eq!(plain.portal_input(), PortalInputMode::Dbus);
+        assert_eq!(plain.reasoning_effort(), "low");
+        assert!((plain.fps() - 24.0).abs() < 1e-6);
+        assert_eq!(plain.timeout_secs(), Some(180.0));
+        assert_eq!(plain.context(), Some("permanent context"));
+        assert!(plain.wake_word_enabled());
+        assert_eq!(plain.wake_config().start_phrases, vec!["config start"]);
     }
 }

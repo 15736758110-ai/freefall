@@ -95,7 +95,7 @@ impl Screen {
         if let Some(displays) = niri {
             context.push_str(displays);
         }
-        if let Some(extra) = opts.context.as_deref() {
+        if let Some(extra) = opts.context() {
             context.push('\n');
             context.push_str(extra.trim());
         }

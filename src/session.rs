@@ -562,7 +562,7 @@ impl Session<'_> {
                                 if !text.trim().is_empty() {
                                     self.notify(SessionEvent::Reply(text.to_owned()));
                                 }
-                                if self.opts.speak_labels
+                                if self.opts.speak_labels()
                                     && let Some(mut readback) = speech
                                 {
                                     readback.get_or_insert_with(Readback::start).add(text);

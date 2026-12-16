@@ -274,7 +274,7 @@ pub async fn run_headless(opts: Options) -> Result<()> {
                             wake.set_phase(WakePhase::Active);
 
                             let mut session_opts = opts.clone();
-                            session_opts.mic = true;
+                            session_opts.set_mic(true);
                             let (ctrl_tx, ctrl_rx) = mpsc::channel(16);
                             let cancel = CancellationToken::new();
                             let cancel_child = cancel.clone();

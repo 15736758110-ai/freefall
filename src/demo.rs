@@ -227,12 +227,12 @@ pub fn script(screen: Screen) -> Vec<DemoStep> {
 /// Open a click-through overlay or an offline sandbox. Report X11 startup
 /// failures so a broken or unsafe overlay cannot pass a desktop test.
 pub async fn open_preview_renderer(opts: &Options) -> Result<(Renderer, Screen, bool)> {
-    if !opts.no_overlay && opts.mode != Mode::Android {
+    if opts.overlay() && opts.mode != Mode::Android {
         #[cfg(windows)]
         {
             let mut win_opts = opts.clone();
             win_opts.mode = Mode::Windows;
-            win_opts.no_overlay = false;
+            win_opts.set_overlay(true);
             if let Ok(backend) = Backend::open(&win_opts).await
                 && let Some(renderer) = backend.renderer
             {
@@ -246,7 +246,7 @@ pub async fn open_preview_renderer(opts: &Options) -> Result<(Renderer, Screen, 
             let mut linux_opts = opts.clone();
             linux_opts.mode = Mode::Linux;
             linux_opts.demo = true;
-            linux_opts.no_overlay = false;
+            linux_opts.set_overlay(true);
             match Backend::open(&linux_opts).await {
                 Ok(backend) => {
                     if let Some(renderer) = backend.renderer {

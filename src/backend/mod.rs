@@ -184,7 +184,7 @@ impl Backend {
                 let (monitor, portal_input) =
                     (Monitor::detect_with(compositor, monitors).await?, None);
                 let typewriter = opts.typewriter_enabled();
-                let renderer = if !opts.no_overlay {
+                let renderer = if opts.overlay() {
                     open_linux_overlay(&monitor, opts.demo, typewriter).await?
                 } else {
                     None
@@ -196,7 +196,7 @@ impl Backend {
             }
             Mode::Windows => {
                 let monitor = Monitor::detect_windows().await?;
-                let renderer = if !opts.no_overlay {
+                let renderer = if opts.overlay() {
                     let dims = *monitor.dimensions.read().unwrap();
                     match Renderer::windows(monitor.screen, monitor.offset, dims).await {
                         Ok(renderer) => {
