@@ -9,6 +9,10 @@ pub(crate) mod portal;
 #[cfg(any(windows, test))]
 pub(crate) mod win_capture;
 mod windows;
+#[cfg(target_os = "linux")]
+pub(crate) mod x11;
+#[cfg(target_os = "linux")]
+pub use x11::list as list_x11_displays;
 
 use std::{
     sync::{Arc, RwLock},
@@ -25,7 +29,7 @@ use crate::{
     options::{Mode, Options},
     overlay::{OutputTarget, WinOverlayTarget},
     protocol::Screen,
-    renderer::Renderer,
+    renderer::{Renderer, StatusKind},
     sandbox,
 };
 use android::Android;
@@ -70,18 +74,18 @@ pub struct Backend {
 
 async fn open_linux_overlay(
     monitor: &Monitor,
-    demo: bool,
+    opts: &Options,
     typewriter: bool,
 ) -> Result<Option<Renderer>> {
     #[cfg(target_os = "linux")]
     if monitor.compositor == Compositor::X11 {
-        let dimensions = *monitor.dimensions.read().unwrap();
-        return match Renderer::x11(monitor.screen, monitor.offset, dimensions).await {
+        let desktop = monitor.x11.clone().context("Missing X11 layout")?;
+        return match Renderer::x11(desktop, opts).await {
             Ok(renderer) => {
                 println!("[OVERLAY] X11 click-through overlay ready");
                 Ok(Some(renderer))
             }
-            Err(e) if demo => Err(e.context("X11 overlay failed")),
+            Err(e) if opts.demo => Err(e.context("X11 overlay failed")),
             Err(e) => {
                 eprintln!("[OVERLAY] X11 unavailable: {e:#}");
                 Ok(None)
@@ -89,7 +93,7 @@ async fn open_linux_overlay(
         };
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = demo;
+    let _ = opts;
     Ok(open_wayland_overlay(monitor, typewriter).await)
 }
 
@@ -168,9 +172,11 @@ impl Backend {
             Mode::Linux => {
                 let compositor = current_compositor();
                 let monitors = opts.monitors();
-                if !monitors.is_primary_or_focused() && compositor != Compositor::Hyprland {
+                if !monitors.is_primary_or_focused()
+                    && !matches!(compositor, Compositor::Hyprland | Compositor::X11)
+                {
                     eprintln!(
-                        "[LINUX] --monitors {monitors} is only supported on Hyprland; sharing one monitor"
+                        "[LINUX] --monitors {monitors} requires X11 or Hyprland, sharing one monitor"
                     );
                 }
                 #[cfg(target_os = "linux")]
@@ -187,7 +193,7 @@ impl Backend {
                     (Monitor::detect_with(compositor, &monitors).await?, None);
                 let typewriter = opts.typewriter_enabled();
                 let renderer = if opts.overlay() {
-                    open_linux_overlay(&monitor, opts.demo, typewriter).await?
+                    open_linux_overlay(&monitor, opts, typewriter).await?
                 } else {
                     None
                 };
@@ -289,8 +295,12 @@ impl Backend {
     }
 
     pub async fn status(&self, text: &str, tone: Tone) {
+        self.display_status(text, StatusKind::Message(tone)).await;
+    }
+
+    pub(crate) async fn display_status(&self, text: &str, kind: StatusKind) {
         if let Some(renderer) = &self.renderer
-            && let Err(e) = renderer.status(text, tone).await
+            && let Err(e) = renderer.display_status(text, kind).await
         {
             eprintln!("[OVERLAY] Status failed: {e:#}");
         }

@@ -193,6 +193,14 @@ async fn stop_confirmed(worker: &mut Worker) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum X11Action {
+    Move,
+    Pointer,
+    Keyboard,
+    Release,
+}
+
 pub struct Linux {
     monitor: Arc<Monitor>,
     capture: watch::Sender<Option<DisplayTarget>>,
@@ -203,6 +211,7 @@ pub struct Linux {
     hyprland_input: HyprlandInput,
     portal: Option<PortalInput>,
     enigo: Option<Arc<Mutex<Enigo>>>,
+    pointer_invalid: bool,
     launcher: Option<Child>,
     dms: bool,
     legacy_dispatch: bool,
@@ -232,6 +241,7 @@ impl Linux {
             hyprland_input: HyprlandInput::Undecided,
             portal,
             enigo: None,
+            pointer_invalid: false,
             launcher: None,
             dms: false,
             legacy_dispatch: false,
@@ -358,10 +368,18 @@ impl Linux {
         )
     }
 
-    async fn with_enigo<F>(&mut self, op: F) -> Result<()>
+    async fn enigo_input<F>(&mut self, action: X11Action, op: F) -> Result<()>
     where
         F: FnOnce(&mut Enigo) -> Result<()> + Send + 'static,
     {
+        #[cfg(target_os = "linux")]
+        let desktop = self
+            .monitor
+            .x11
+            .clone()
+            .filter(|_| action != X11Action::Release);
+        #[cfg(not(target_os = "linux"))]
+        let _ = action;
         let enigo = if let Some(existing) = &self.enigo {
             existing.clone()
         } else {
@@ -384,6 +402,13 @@ impl Linux {
                 let mut guard = enigo
                     .lock()
                     .map_err(|_| anyhow!("X11 input lock poisoned"))?;
+                #[cfg(target_os = "linux")]
+                if let Some(desktop) = desktop {
+                    desktop.check()?;
+                    if matches!(action, X11Action::Keyboard | X11Action::Pointer) {
+                        desktop.check_target(action == X11Action::Keyboard)?;
+                    }
+                }
                 op(&mut guard)
             }),
         )
@@ -653,9 +678,37 @@ impl Linux {
         Ok(())
     }
 
+    fn pointer_target(&self, cmd: &Value) -> Result<Cursor> {
+        if self.x11() && self.pointer_invalid {
+            ensure!(
+                cmd.get("x").is_some()
+                    && cmd.get("y").is_some()
+                    && cmd["x"].get("relative").is_none()
+                    && cmd["y"].get("relative").is_none(),
+                "Provide an absolute on-screen position after a failed move"
+            );
+        }
+        self.cursor.resolve(cmd, self.monitor.screen, self.x11())
+    }
+
+    fn pointer_position(&self, cursor: Cursor) -> Result<(i32, i32)> {
+        #[cfg(target_os = "linux")]
+        if let Some(desktop) = &self.monitor.x11 {
+            return desktop.layout.position(cursor);
+        }
+        Ok(self.monitor.position(cursor))
+    }
+
     async fn move_to(&mut self, cursor: Cursor) -> Result<()> {
         let Cursor { x, y } = cursor;
-        let (sx, sy) = self.monitor.position(cursor);
+        #[cfg(target_os = "linux")]
+        if let Some(desktop) = &self.monitor.x11 {
+            if !self.buttons.is_empty() {
+                desktop.layout.check_segment(self.cursor, cursor)?;
+            }
+            desktop.check()?;
+        }
+        let (sx, sy) = self.pointer_position(cursor)?;
         if self.requires_virtual_input() {
             let screen = self.monitor.screen;
             self.send_device_input(json!({
@@ -676,10 +729,15 @@ impl Linux {
             let screen = self.monitor.screen;
             self.portal_pointer()?.move_to(cursor, screen).await?;
         } else if self.x11() {
-            self.with_enigo(move |enigo| {
+            self.enigo_input(X11Action::Move, move |enigo| {
                 enigo
                     .move_mouse(sx, sy, Coordinate::Abs)
-                    .map_err(|e| anyhow!("X11 pointer move failed: {e}"))
+                    .map_err(|e| anyhow!("X11 pointer move failed: {e}"))?;
+                ensure!(
+                    enigo.location()? == (sx, sy),
+                    "X11 pointer missed the selected display"
+                );
+                Ok(())
             })
             .await?;
         } else {
@@ -694,6 +752,7 @@ impl Linux {
             .await?;
         }
         self.cursor = cursor;
+        self.pointer_invalid = false;
         Ok(())
     }
 
@@ -731,16 +790,30 @@ impl Linux {
             }
         } else if self.x11() {
             let enigo_button = keys::enigo_button(button)?;
+            let expected = down
+                .then(|| self.pointer_position(self.cursor))
+                .transpose()?;
             let dir = if down {
                 Direction::Press
             } else {
                 Direction::Release
             };
-            self.with_enigo(move |enigo| {
-                enigo
-                    .button(enigo_button, dir)
-                    .map_err(|e| anyhow!("X11 mouse button failed: {e}"))
-            })
+            self.enigo_input(
+                if down {
+                    X11Action::Pointer
+                } else {
+                    X11Action::Release
+                },
+                move |enigo| {
+                    ensure!(
+                        expected.is_none() || Some(enigo.location()?) == expected,
+                        "X11 pointer moved before press"
+                    );
+                    enigo
+                        .button(enigo_button, dir)
+                        .map_err(|e| anyhow!("X11 mouse button failed: {e}"))
+                },
+            )
             .await?;
         } else {
             let action = if down { 0x40 } else { 0x80 };
@@ -770,7 +843,7 @@ impl Linux {
         if !self.pending_enigo_keys.is_empty() {
             let keys: Vec<EnigoKey> = self.pending_enigo_keys.drain(..).rev().collect();
             if self.enigo.is_some() {
-                self.with_enigo(move |enigo| {
+                self.enigo_input(X11Action::Release, move |enigo| {
                     for key in keys {
                         enigo
                             .key(key, Direction::Release)
@@ -815,7 +888,7 @@ impl Linux {
                 .map(|m| keys::enigo_modifier(m))
                 .collect::<Result<_>>()?;
             self.pending_enigo_keys = mods.clone();
-            self.with_enigo(move |enigo| {
+            self.enigo_input(X11Action::Keyboard, move |enigo| {
                 for key in mods {
                     enigo
                         .key(key, Direction::Press)
@@ -851,7 +924,7 @@ impl Linux {
                 keys::enigo_key(key)?
             };
         self.pending_enigo_keys = enigo_mods.clone();
-        self.with_enigo(move |enigo| {
+        self.enigo_input(X11Action::Keyboard, move |enigo| {
             for &m in &enigo_mods {
                 enigo
                     .key(m, Direction::Press)
@@ -990,7 +1063,7 @@ impl Linux {
         if self.x11() {
             let owned = text.to_owned();
             return self
-                .with_enigo(move |enigo| {
+                .enigo_input(X11Action::Keyboard, move |enigo| {
                     enigo
                         .text(&owned)
                         .map_err(|e| anyhow!("X11 text input failed: {e}"))
@@ -1238,27 +1311,55 @@ impl Linux {
         if self.portal_scoped() {
             self.ensure_portal_pointer()?;
         }
-        if let Some(start) = cmd.get("from") {
-            self.move_to(self.cursor.target(start, self.monitor.screen)?)
-                .await?;
+        keys::button(button)?;
+        if self.x11() {
+            for key in ["from", "to"] {
+                if let Some(point) = cmd.get(key) {
+                    ensure!(
+                        point.get("x").is_some() || point.get("y").is_some(),
+                        "Invalid drag {key} coordinate"
+                    );
+                }
+            }
+            ensure!(
+                cmd.get("path").is_none(),
+                "Use from/to or held moves for an X11 drag path"
+            );
+        }
+        let start = self.pointer_target(cmd.get("from").unwrap_or(&Value::Null))?;
+        let target = cmd.get("to").unwrap_or(cmd);
+        let held = target.get("x").is_none() && target.get("y").is_none();
+        let end = start.resolve(target, self.monitor.screen, self.x11())?;
+        let path = (1..=8)
+            .map(|i| {
+                let interpolate = |x: u32, y: u32| (x * (8 - i) + y * i + 4) / 8;
+                Cursor {
+                    x: interpolate(start.x, end.x),
+                    y: interpolate(start.y, end.y),
+                }
+            })
+            .collect::<Vec<_>>();
+        #[cfg(target_os = "linux")]
+        if let Some(desktop) = &self.monitor.x11 {
+            let mut previous = start;
+            for &next in &path {
+                desktop.layout.check_segment(previous, next)?;
+                previous = next;
+            }
+        }
+        if cmd.get("from").is_some() || self.x11() {
+            self.move_to(start).await?;
         } else {
             self.ensure_output_cursor().await?;
         }
-        let target = cmd.get("to").unwrap_or(cmd);
-        if target.get("x").is_none() && target.get("y").is_none() {
-            return self.button(button, true).await;
-        }
-        let start = self.cursor;
-        let end = start.target(target, self.monitor.screen)?;
         self.button(button, true).await?;
-        for i in 1..=8 {
+        if held {
+            return Ok(());
+        }
+        // execute() releases on errors, reset() on session cancellation.
+        for point in path {
             sleep(Duration::from_millis(15)).await;
-            let interpolate = |x: u32, y: u32| (x * (8 - i) + y * i + 4) / 8;
-            self.move_to(Cursor {
-                x: interpolate(start.x, end.x),
-                y: interpolate(start.y, end.y),
-            })
-            .await?;
+            self.move_to(point).await?;
         }
         self.button(button, false).await
     }
@@ -1302,11 +1403,18 @@ impl Linux {
                 Direction::Release
             };
             // XKB keycodes start eight above the corresponding evdev codes.
-            self.with_enigo(move |enigo| {
-                enigo
-                    .raw((code + 8) as u16, direction)
-                    .map_err(|e| anyhow!("X11 key event failed: {e}"))
-            })
+            self.enigo_input(
+                if down {
+                    X11Action::Keyboard
+                } else {
+                    X11Action::Release
+                },
+                move |enigo| {
+                    enigo
+                        .raw((code + 8) as u16, direction)
+                        .map_err(|e| anyhow!("X11 key event failed: {e}"))
+                },
+            )
             .await?;
         } else {
             self.send_keys([(code, down)]).await?;
@@ -1385,10 +1493,7 @@ impl Linux {
     async fn action(&mut self, kind: &str, cmd: &Value) -> Result<()> {
         let button = cmd["button"].as_str().unwrap_or("left");
         match kind {
-            "computer.move" => {
-                self.move_to(self.cursor.target(cmd, self.monitor.screen)?)
-                    .await?
-            }
+            "computer.move" => self.move_to(self.pointer_target(cmd)?).await?,
             "computer.click" => {
                 let count = cmd
                     .get("count")
@@ -1401,9 +1506,8 @@ impl Linux {
                     self.ensure_portal_pointer()?;
                 }
                 self.dms = false;
-                if cmd.get("x").is_some() || cmd.get("y").is_some() {
-                    self.move_to(self.cursor.target(cmd, self.monitor.screen)?)
-                        .await?;
+                if self.x11() || cmd.get("x").is_some() || cmd.get("y").is_some() {
+                    self.move_to(self.pointer_target(cmd)?).await?;
                 } else {
                     self.ensure_output_cursor().await?;
                 }
@@ -1432,9 +1536,24 @@ impl Linux {
                     scroll_result?;
                     release_result?;
                 } else if self.x11() {
+                    // A lone numeric y is the legacy scroll delta, not a position.
+                    let vertical = cmd.get("dy").is_some() || cmd.get("delta_y").is_some();
+                    let legacy = !vertical
+                        && cmd.get("x").is_none()
+                        && cmd.get("dx").is_none()
+                        && cmd.get("delta_x").is_none()
+                        && cmd["y"].is_number();
+                    let dy = if vertical || legacy { dy } else { 0 };
+                    let target = self.pointer_target(if legacy { &Value::Null } else { cmd })?;
+                    self.move_to(target).await?;
+                    let expected = self.pointer_position(target)?;
                     self.start_pointer_modifiers().await?;
                     let scroll_result = self
-                        .with_enigo(move |enigo| {
+                        .enigo_input(X11Action::Pointer, move |enigo| {
+                            ensure!(
+                                enigo.location()? == expected,
+                                "X11 pointer moved before scroll"
+                            );
                             if dy != 0 {
                                 enigo
                                     .scroll(-dy, Axis::Vertical)
@@ -1462,12 +1581,17 @@ impl Linux {
                 let down = kind == "computer.hold";
                 let field = |name: &str| cmd[name].as_str().filter(|s| !s.is_empty());
                 if let Some(button) = field("button") {
-                    if down {
+                    if down && self.x11() {
+                        self.move_to(self.pointer_target(cmd)?).await?;
+                    } else if down {
                         self.ensure_output_cursor().await?;
                     }
                     self.button(&button.to_ascii_lowercase(), down).await?;
                 } else {
                     let key = field("key").or_else(|| field("character")).unwrap_or("");
+                    if down && self.x11() && keys::button(&key.to_ascii_lowercase()).is_ok() {
+                        self.move_to(self.pointer_target(cmd)?).await?;
+                    }
                     self.hold(&key.to_ascii_lowercase(), down).await?;
                 }
             }
@@ -1496,8 +1620,27 @@ impl Linux {
         if self.dirty() {
             self.stop_devices().await?;
         }
-        let result = self.action(kind, cmd).await;
+        let result = async {
+            #[cfg(target_os = "linux")]
+            if let Some(desktop) = &self.monitor.x11 {
+                desktop.check()?;
+            }
+            self.action(kind, cmd).await
+        }
+        .await;
         if result.is_err() {
+            if self.x11()
+                && matches!(
+                    kind,
+                    "computer.move"
+                        | "computer.click"
+                        | "computer.scroll"
+                        | "computer.drag"
+                        | "computer.hold"
+                )
+            {
+                self.pointer_invalid = true;
+            }
             self.release_held_inputs()
                 .await
                 .and(self.release_pending_keys().await)?;
@@ -1532,6 +1675,7 @@ impl Linux {
     }
 
     pub async fn reset(&mut self) -> Result<()> {
+        self.pointer_invalid = false;
         // Cancellation can happen after the process changed focus but before the IPC query.
         if self.focus_uncertain {
             self.capture.send_replace(None);

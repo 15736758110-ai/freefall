@@ -27,9 +27,29 @@ pub struct Applied {
     pub cleared: bool,
 }
 
+/// Keep safety events distinct from labels and confirmation prompts even when
+/// they have the same tone or an empty message.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StatusKind {
+    Message(Tone),
+    SafetyCheck,
+    SafetyBlocked,
+    SafetyFinished,
+}
+
+impl StatusKind {
+    pub fn tone(self) -> Tone {
+        match self {
+            Self::Message(tone) => tone,
+            Self::SafetyCheck => Tone::Warning,
+            Self::SafetyBlocked => Tone::Error,
+            Self::SafetyFinished => Tone::Info,
+        }
+    }
+}
 pub(crate) enum Request {
     Apply(Value, oneshot::Sender<Result<Applied>>),
-    Status(String, Tone, oneshot::Sender<Result<()>>),
+    Status(String, StatusKind, oneshot::Sender<Result<()>>),
     Visible(bool, oneshot::Sender<Result<()>>),
     Reset(oneshot::Sender<Result<()>>),
     #[cfg(target_os = "linux")]
@@ -41,16 +61,27 @@ pub(crate) enum Request {
 }
 
 #[derive(Clone)]
-pub struct Renderer(mpsc::Sender<Request>);
+pub struct Renderer {
+    send: mpsc::Sender<Request>,
+    #[cfg(target_os = "linux")]
+    pub(crate) x11_samples: Option<std::sync::Arc<Vec<Value>>>,
+}
 
 impl Renderer {
     pub(crate) fn is_closed(&self) -> bool {
-        self.0.is_closed()
+        self.send.is_closed()
     }
 
     pub(crate) fn channel() -> (Self, mpsc::Receiver<Request>) {
         let (send, requests) = mpsc::channel(8);
-        (Self(send), requests)
+        (
+            Self {
+                send,
+                #[cfg(target_os = "linux")]
+                x11_samples: None,
+            },
+            requests,
+        )
     }
 
     pub fn sandbox(demo: bool) -> Result<Self> {
@@ -71,7 +102,7 @@ impl Renderer {
                             let _ = reply.send(sandbox.render_rgb());
                         }
                         Request::Status(text, tone, reply) => {
-                            sandbox.ink.set_status(text, tone);
+                            sandbox.ink.set_status(text, tone.tone());
                             let _ = reply.send(Ok(()));
                         }
                         Request::Visible(_, reply) => {
@@ -95,16 +126,33 @@ impl Renderer {
     }
 
     #[cfg(target_os = "linux")]
-    pub async fn x11(screen: Screen, offset: (i32, i32), size: (u32, u32)) -> Result<Self> {
-        let (renderer, requests) = Self::channel();
+    pub(crate) async fn x11(
+        desktop: std::sync::Arc<crate::backend::x11::Desktop>,
+        opts: &crate::options::Options,
+    ) -> Result<Self> {
+        let (mut renderer, requests) = Self::channel();
+        let bounds = desktop.layout.bounds;
+        let offset = (bounds.x, bounds.y);
+        let size = bounds.size();
+        let screen = desktop.layout.screen;
+        renderer.x11_samples = Some(std::sync::Arc::new(crate::demo::display_samples(
+            &desktop.layout,
+        )));
+        let runtime = Handle::current();
+        let preferences = opts.replies.clone().or_else(|| {
+            opts.bar
+                .then(|| tokio::sync::watch::channel(Default::default()).0)
+        });
+        let mic = opts.mic();
         let (started, ready) = oneshot::channel();
         thread::Builder::new()
             .name("x11-overlay".into())
             .spawn(
                 move || match crate::x11_overlay::X11Overlay::open(offset, size) {
-                    Ok(overlay) => {
+                    Ok(mut overlay) => {
+                        overlay.attach(desktop, preferences, mic);
                         if started.send(Ok(())).is_ok() {
-                            overlay.run(screen, requests);
+                            overlay.run(screen, requests, runtime);
                         }
                     }
                     Err(e) => {
@@ -160,7 +208,7 @@ impl Renderer {
             loop {
                 let request = tokio::select! {
                     request = requests.recv() => request,
-                    _ = select_all(children.iter().map(|c| Box::pin(c.0.closed()))) => None,
+                    _ = select_all(children.iter().map(|c| Box::pin(c.send.closed()))) => None,
                 };
                 let Some(request) = request else { break };
                 match request {
@@ -170,7 +218,8 @@ impl Renderer {
                     }
                     Request::Status(text, tone, reply) => {
                         let results =
-                            try_join_all(children.iter().map(|c| c.status(&text, tone))).await;
+                            try_join_all(children.iter().map(|c| c.display_status(&text, tone)))
+                                .await;
                         let _ = reply.send(results.map(drop));
                     }
                     #[cfg(target_os = "linux")]
@@ -346,7 +395,7 @@ impl Renderer {
     ) -> Result<T> {
         timeout(Duration::from_secs(3), async {
             let (reply, wait) = oneshot::channel();
-            if self.0.send(message(reply)).await.is_err() {
+            if self.send.send(message(reply)).await.is_err() {
                 bail!("Renderer unavailable");
             }
             wait.await.context("Renderer closed")?
@@ -361,7 +410,10 @@ impl Renderer {
     }
 
     pub async fn status(&self, text: &str, tone: Tone) -> Result<()> {
-        self.request(|reply| Request::Status(text.to_owned(), tone, reply))
+        self.display_status(text, StatusKind::Message(tone)).await
+    }
+    pub(crate) async fn display_status(&self, text: &str, kind: StatusKind) -> Result<()> {
+        self.request(|reply| Request::Status(text.to_owned(), kind, reply))
             .await
     }
 
@@ -435,7 +487,7 @@ mod tests {
         renderer.set_typewriter(true).await?;
         renderer.reset().await?;
         assert_eq!((a_served.await?, b_served.await?), (4, 4));
-        timeout(Duration::from_secs(1), renderer.0.closed()).await?;
+        timeout(Duration::from_secs(1), renderer.send.closed()).await?;
         assert!(renderer.retarget("DP-1").await.is_err());
         Ok(())
     }

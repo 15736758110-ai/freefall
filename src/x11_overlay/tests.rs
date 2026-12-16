@@ -344,7 +344,11 @@ fn visibility_toggle_skips_hidden_work_restores_ink_and_resets_cleanly() -> Resu
     assert!(!send_apply(&mut overlay, &mut ink, &mut visible, reply)?.cleared);
     let (tx, mut rx) = oneshot::channel();
     overlay.handle_request(
-        Request::Status("Hidden status".into(), Tone::Info, tx),
+        Request::Status(
+            "Hidden status".into(),
+            crate::renderer::StatusKind::Message(Tone::Info),
+            tx,
+        ),
         &mut ink,
         &mut visible,
     );
@@ -374,7 +378,11 @@ fn visibility_toggle_skips_hidden_work_restores_ink_and_resets_cleanly() -> Resu
     assert!(send_apply(&mut overlay, &mut ink, &mut visible, clear)?.cleared);
     let (tx, mut rx) = oneshot::channel();
     overlay.handle_request(
-        Request::Status(String::new(), Tone::Info, tx),
+        Request::Status(
+            String::new(),
+            crate::renderer::StatusKind::Message(Tone::Info),
+            tx,
+        ),
         &mut ink,
         &mut visible,
     );

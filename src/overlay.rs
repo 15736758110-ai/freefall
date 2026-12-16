@@ -744,7 +744,7 @@ mod linux {
                                 let _ = reply.send(result);
                             }
                             Some(Request::Status(text,tone,reply)) => {
-                                self.ink.set_status(text,tone);
+                                self.ink.set_status(text,tone.tone());
                                 let _ = reply.send(self.redraw_ink());
                             }
                             Some(Request::Reset(reply)) => {
@@ -1919,7 +1919,7 @@ mod windows_overlay {
                                     let _ = reply.send(result);
                                 }
                                 Request::Status(text, tone, reply) => {
-                                    self.ink.set_status(text, tone);
+                                    self.ink.set_status(text, tone.tone());
                                     let _ = reply.send(self.redraw_ink());
                                 }
                                 Request::Visible(visible, reply) => {
