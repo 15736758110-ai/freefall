@@ -71,7 +71,7 @@ mod linux {
 
     use super::OutputTarget;
     use crate::{
-        ink::{Ink, pixmap_to_bgra_in_place},
+        ink::{Ink, View, pixmap_to_bgra_in_place},
         protocol::Screen,
         renderer::Request,
     };
@@ -354,6 +354,7 @@ mod linux {
         fractional: Option<WpFractionalScaleV1>,
         shm: WlShm,
         ink: Ink,
+        view: Option<View>,
         visible: bool,
     }
 
@@ -368,7 +369,13 @@ mod linux {
         })
     }
 
-    fn frame_file(ink: &Ink, visible: bool, width: u32, height: u32) -> Result<File> {
+    fn frame_file(
+        ink: &Ink,
+        view: Option<View>,
+        visible: bool,
+        width: u32,
+        height: u32,
+    ) -> Result<File> {
         let mut file = match env::var_os("XDG_RUNTIME_DIR") {
             Some(dir) => tempfile::tempfile_in(dir)?,
             None => tempfile::tempfile()?,
@@ -376,7 +383,7 @@ mod linux {
         if visible && !ink.is_empty() {
             let mut pixmap =
                 Pixmap::new(width, height).context("Failed to allocate overlay buffer")?;
-            ink.paint(&mut pixmap, width as i32, height as i32)?;
+            ink.paint_view(&mut pixmap, width as i32, height as i32, view)?;
             pixmap_to_bgra_in_place(&mut pixmap);
             file.write_all(pixmap.data())?;
         } else {
@@ -387,7 +394,12 @@ mod linux {
     }
 
     impl Overlay {
-        pub fn open(screen: Screen, target: Option<&OutputTarget>, visible: bool) -> Result<Self> {
+        pub fn open(
+            screen: Screen,
+            target: Option<&OutputTarget>,
+            view: Option<View>,
+            visible: bool,
+        ) -> Result<Self> {
             let conn = Connection::connect_to_env()?;
             let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
             let q = queue.handle();
@@ -452,6 +464,7 @@ mod linux {
                 fractional,
                 shm,
                 ink: Ink::new(screen.width, screen.height),
+                view,
                 visible,
             };
             overlay.redraw(visible)?;
@@ -486,7 +499,7 @@ mod linux {
                 "Invalid scaled overlay dimensions"
             );
             let (w, h) = (buf_w as i32, buf_h as i32);
-            let file = frame_file(&self.ink, visible, buf_w, buf_h)?;
+            let file = frame_file(&self.ink, self.view, visible, buf_w, buf_h)?;
             let stride = w * 4;
             let q = self.queue.handle();
             let pool = self.shm.create_pool(file.as_fd(), stride * h, &q, ());
@@ -509,7 +522,12 @@ mod linux {
         ) -> Result<()> {
             // Keep the command queue across surfaces so every renderer clone follows the switch.
             while let Some((name, reply)) = self.serve(&mut requests).await? {
-                match Self::open(screen, Some(&OutputTarget::Name(name)), self.visible) {
+                match Self::open(
+                    screen,
+                    Some(&OutputTarget::Name(name)),
+                    self.view,
+                    self.visible,
+                ) {
                     Ok(next) => {
                         self = next;
                         let _ = reply.send(Ok(()));
@@ -667,7 +685,7 @@ mod linux {
             };
 
             let mut ink = Ink::new(64, 32);
-            let empty = read_all(frame_file(&ink, true, 64, 32)?)?;
+            let empty = read_all(frame_file(&ink, None, true, 64, 32)?)?;
             assert_eq!(empty.len(), 64 * 32 * 4);
             assert!(empty.iter().all(|&b| b == 0));
 
@@ -678,11 +696,11 @@ mod linux {
                 "size": 6,
                 "points": ["8,8", "56,24"]
             }))?;
-            let hidden = read_all(frame_file(&ink, false, 64, 32)?)?;
+            let hidden = read_all(frame_file(&ink, None, false, 64, 32)?)?;
             assert_eq!(hidden.len(), 64 * 32 * 4);
             assert!(hidden.iter().all(|&b| b == 0));
 
-            let shown = read_all(frame_file(&ink, true, 64, 32)?)?;
+            let shown = read_all(frame_file(&ink, None, true, 64, 32)?)?;
             assert_eq!(shown.len(), 64 * 32 * 4);
             assert!(shown.iter().any(|&b| b != 0));
             Ok(())

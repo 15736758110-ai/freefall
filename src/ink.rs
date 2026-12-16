@@ -746,6 +746,16 @@ pub struct Ink {
     status: Option<(String, Tone)>,
 }
 
+/// The part of the video an overlay surface shows, in video pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct View {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub status: bool,
+}
+
 pub fn is_drawing(kind: &str) -> bool {
     let short = kind.rsplit('.').next().unwrap_or_default();
     matches!(
@@ -973,9 +983,27 @@ impl Ink {
     }
 
     pub fn paint(&self, pixmap: &mut Pixmap, width: i32, height: i32) -> Result<()> {
-        let sx = width.max(1) as f32 / self.width.max(1) as f32;
-        let sy = height.max(1) as f32 / self.height.max(1) as f32;
-        let scale = Transform::from_scale(sx, sy);
+        self.paint_view(pixmap, width, height, None)
+    }
+
+    /// Paints `view` (a region in video pixels) to fill the pixmap.
+    pub fn paint_view(
+        &self,
+        pixmap: &mut Pixmap,
+        width: i32,
+        height: i32,
+        view: Option<View>,
+    ) -> Result<()> {
+        let view = view.unwrap_or(View {
+            x: 0.0,
+            y: 0.0,
+            width: self.width.max(1) as f32,
+            height: self.height.max(1) as f32,
+            status: true,
+        });
+        let sx = width.max(1) as f32 / view.width.max(f32::EPSILON);
+        let sy = height.max(1) as f32 / view.height.max(f32::EPSILON);
+        let scale = Transform::from_scale(sx, sy).pre_translate(-view.x, -view.y);
         for cmd in &self.shapes {
             self.draw_shape(pixmap, scale, cmd)?;
         }
@@ -985,7 +1013,7 @@ impl Ink {
         for item in &self.items {
             item.paint(pixmap, scale, self.width, self.height)?;
         }
-        if let Some((text, tone)) = &self.status {
+        if let Some((text, tone)) = self.status.as_ref().filter(|_| view.status) {
             let mut block = TextBlock::new(text, 20.0, width - 64)?;
             let w = (block.width + 44) as f32;
             let h = (block.height + 24) as f32;
@@ -1460,6 +1488,36 @@ mod tests {
             .iter()
             .map(|&[r, g, b, a]| u32::from_be_bytes([a, r, g, b]))
             .collect())
+    }
+
+    #[test]
+    fn views_paint_their_part_of_the_video_and_status_only_where_asked() -> Result<()> {
+        let mut ink = Ink::new(640, 480);
+        ink.apply(&outline())?;
+        ink.set_status("Working".into(), Tone::Info);
+        let paint = |view: View| -> Result<Pixmap> {
+            let mut pixmap = Pixmap::new(640, 240).context("pixmap")?;
+            ink.paint_view(&mut pixmap, 640, 240, Some(view))?;
+            Ok(pixmap)
+        };
+        let top = View {
+            x: 0.0,
+            y: 0.0,
+            width: 640.0,
+            height: 240.0,
+            status: false,
+        };
+        assert!(empty(&paint(top)?));
+        assert!(!empty(&paint(View {
+            status: true,
+            ..top
+        })?));
+
+        let mut full = Pixmap::new(640, 480).context("pixmap")?;
+        ink.paint(&mut full, 640, 480)?;
+        let bottom = paint(View { y: 240.0, ..top })?;
+        assert_eq!(bottom.data(), &full.data()[640 * 240 * 4..]);
+        Ok(())
     }
 
     #[test]

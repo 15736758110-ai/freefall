@@ -12,7 +12,7 @@ use tempfile::NamedTempFile;
 
 use crate::{
     actions::Actions,
-    options::{BarTheme, PortalInputMode, WakeConfig},
+    options::{BarTheme, Monitors, PortalInputMode, WakeConfig},
 };
 
 pub const CONFIG_TOML_NAME: &str = "config.toml";
@@ -116,6 +116,8 @@ pub struct ConfigFile {
     pub hyprland_bindings: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub portal_input: Option<PortalInputMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitors: Option<Monitors>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_connect: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -437,6 +439,7 @@ mod tests {
             overlay: Some(false),
             hyprland_bindings: Some(false),
             portal_input: Some(PortalInputMode::Dbus),
+            monitors: Some(Monitors::All),
             auto_connect: Some(true),
             play_audio: Some(true),
             speak_labels: Some(true),
@@ -473,6 +476,7 @@ mod tests {
         let raw_toml = std::fs::read_to_string(&toml_path)?;
         assert!(raw_toml.contains("bar_theme = \"dark\""));
         assert!(raw_toml.contains("portal_input = \"dbus\""));
+        assert!(raw_toml.contains("monitors = \"all\""));
         assert!(raw_toml.contains("threshold = 0.35"));
         assert!(raw_toml.contains("[actions.\"workspace 10\"]"));
         let loaded_toml = ConfigFile::load_from_path(&toml_path)?;

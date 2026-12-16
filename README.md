@@ -211,6 +211,8 @@ On Hyprland, freefall reads `hyprctl -j binds` automatically on each connection 
 
 Disable shortcut discovery with `--no-hyprland-bindings`, the **Shortcuts** toggle in `--bar`, or `hyprland_bindings = false` in `config.toml` (CLI flags always override config file defaults).
 
+By default freefall shares the Hyprland monitor focused at connection time. Pass `--monitors all`, set `monitors = "all"` in `config.toml`, or pick **all** under **Hyprland monitors** in the `--bar` Settings menu to share every active monitor as one image in its physical layout, including monitors at negative coordinates. Skydive is told where each display sits in the image, and ink is drawn on a layer surface on every monitor. The image stays 720 pixels tall, so each display gets fewer pixels than it would when shared alone.
+
 Pass `--context 'Keep answers brief.'` for extra instructions, `--prompt '...'` for the initial request, or save defaults in `$XDG_CONFIG_HOME/freefall/config.toml`:
 
 ```toml
@@ -220,6 +222,7 @@ fps = 10.0
 mic = false
 overlay = true
 hyprland_bindings = true
+monitors = "focused"
 auto_connect = false
 context = "Use my terminal binding for a new terminal. Ask before closing windows."
 

@@ -18,14 +18,15 @@ use tokio::sync::watch;
 use super::portal::{PortalCapture, PortalOpenResult};
 use crate::{
     cursor::Cursor,
-    ink::LabelChip,
-    options::executable,
+    ink::{LabelChip, View},
+    options::{Monitors, executable},
     process::{command, output, run},
     protocol::Screen,
     renderer::Renderer,
 };
 
 pub type Dimensions = Arc<RwLock<(u32, u32)>>;
+type Rect = (i32, i32, u32, u32);
 
 const WAYLAND_CAPTURE_AUTO: u8 = 0;
 const WAYLAND_CAPTURE_GRIM: u8 = 1;
@@ -281,6 +282,14 @@ pub(super) struct GrimOutput<'a> {
     transform: OutputTransform,
 }
 
+/// One output of a capture that spans several outputs, in logical layout coordinates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputRect {
+    pub name: String,
+    pub rect: Rect,
+    pub focused: bool,
+}
+
 #[derive(Clone)]
 pub struct Monitor {
     pub transform: OutputTransform,
@@ -290,6 +299,8 @@ pub struct Monitor {
     pub offset: (i32, i32),
     pub dimensions: Dimensions,
     pub screen: Screen,
+    /// Outputs inside `logical_rect` when one capture spans several of them.
+    pub outputs: Vec<OutputRect>,
     #[cfg(not(windows))]
     xcap: Option<xcap::Monitor>,
     #[cfg(windows)]
@@ -313,6 +324,7 @@ impl Monitor {
                 height: 720,
                 ink: false,
             },
+            outputs: Vec::new(),
             #[cfg(not(windows))]
             xcap: None,
             #[cfg(windows)]
@@ -334,6 +346,7 @@ impl Monitor {
             offset,
             dimensions: Arc::new(RwLock::new(opened.dimensions)),
             screen: opened.screen,
+            outputs: Vec::new(),
             xcap: None,
             portal: Some(opened.capture.clone()),
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
@@ -341,10 +354,14 @@ impl Monitor {
     }
 
     pub async fn detect(compositor: Compositor) -> Result<Self> {
+        Self::detect_with(compositor, Monitors::Focused).await
+    }
+
+    pub async fn detect_with(compositor: Compositor, monitors: Monitors) -> Result<Self> {
         match compositor {
             Compositor::Hyprland => {
                 let data = run("hyprctl", &["monitors", "-j"]).await?;
-                Self::hyprland(&serde_json::from_str(&data)?)
+                Self::hyprland(&serde_json::from_str(&data)?, monitors)
             }
             Compositor::Niri => {
                 let target = Self::focused_output().await?;
@@ -434,6 +451,7 @@ impl Monitor {
             offset,
             dimensions: Arc::new(RwLock::new((w, h))),
             screen,
+            outputs: Vec::new(),
             #[cfg(not(windows))]
             xcap: Some(target),
             #[cfg(windows)]
@@ -444,13 +462,7 @@ impl Monitor {
         })
     }
 
-    fn hyprland(list: &Value) -> Result<Self> {
-        let outputs = list.as_array().context("No Hyprland outputs")?;
-        let target = outputs
-            .iter()
-            .find(|v| v["focused"] == true)
-            .or_else(|| outputs.first())
-            .context("No Hyprland monitor")?;
+    fn hyprland_rect(target: &Value) -> Result<(&str, Rect)> {
         let name = target["name"].as_str().context("Missing monitor name")?;
         let scale = target["scale"].as_f64().unwrap_or(1.0);
         ensure!(scale.is_finite() && scale > 0.0, "Invalid monitor scale");
@@ -463,18 +475,126 @@ impl Monitor {
         if target["transform"].as_u64().unwrap_or_default() % 2 == 1 {
             std::mem::swap(&mut w, &mut h);
         }
-        let offset = (
-            target["x"].as_i64().unwrap_or(0) as i32,
-            target["y"].as_i64().unwrap_or(0) as i32,
+        let coordinate = |key: &str| -> Result<i32> {
+            i32::try_from(target[key].as_i64().unwrap_or(0)).context("Invalid monitor position")
+        };
+        Ok((name, (coordinate("x")?, coordinate("y")?, w, h)))
+    }
+
+    fn hyprland(list: &Value, monitors: Monitors) -> Result<Self> {
+        let outputs = list.as_array().context("No Hyprland outputs")?;
+        let target = outputs
+            .iter()
+            .find(|v| v["focused"] == true)
+            .or_else(|| outputs.first())
+            .context("No Hyprland monitor")?;
+        let (name, (x, y, w, h)) = Self::hyprland_rect(target)?;
+        let shown = match monitors {
+            Monitors::Focused => Vec::new(),
+            Monitors::All => outputs
+                .iter()
+                .filter(|v| {
+                    v["disabled"] != true && v["mirrorOf"].as_str().is_none_or(|m| m == "none")
+                })
+                .map(Self::hyprland_rect)
+                .collect::<Result<Vec<_>>>()?,
+        };
+        if shown.len() < 2 {
+            return Ok(Self::grim_output(GrimOutput {
+                compositor: Compositor::Hyprland,
+                name,
+                offset: (x, y),
+                dimensions: (w, h),
+                screen: scale_screen(w, h)?,
+                transform: OutputTransform::Normal,
+            }));
+        }
+        Self::layout(Compositor::Hyprland, &shown, name)
+    }
+
+    /// Captures the bounding box of several outputs as one screen.
+    fn layout(compositor: Compositor, shown: &[(&str, Rect)], focused: &str) -> Result<Self> {
+        let edges = |(x, y, w, h): Rect| {
+            let (x, y) = (i64::from(x), i64::from(y));
+            (x, y, x + i64::from(w), y + i64::from(h))
+        };
+        let (left, top, right, bottom) = shown.iter().map(|(_, rect)| edges(*rect)).fold(
+            (i64::MAX, i64::MAX, i64::MIN, i64::MIN),
+            |(l, t, r, b), (x0, y0, x1, y1)| (l.min(x0), t.min(y0), r.max(x1), b.max(y1)),
         );
-        Ok(Self::grim_output(GrimOutput {
-            compositor: Compositor::Hyprland,
-            name,
+        let w = u32::try_from(right - left).context("Invalid monitor layout")?;
+        let h = u32::try_from(bottom - top).context("Invalid monitor layout")?;
+        let offset = (
+            i32::try_from(left).context("Invalid monitor layout")?,
+            i32::try_from(top).context("Invalid monitor layout")?,
+        );
+        let names = shown.iter().map(|(n, _)| *n).collect::<Vec<_>>().join("+");
+        let mut monitor = Self::grim_output(GrimOutput {
+            compositor,
+            name: &names,
             offset,
             dimensions: (w, h),
             screen: scale_screen(w, h)?,
             transform: OutputTransform::Normal,
-        }))
+        });
+        monitor.output = None;
+        monitor.outputs = shown
+            .iter()
+            .map(|(name, rect)| OutputRect {
+                name: (*name).to_owned(),
+                rect: *rect,
+                focused: *name == focused,
+            })
+            .collect();
+        Ok(monitor)
+    }
+
+    /// Where each output of a multi-output capture appears in the video.
+    pub(crate) fn views(&self) -> Vec<(String, View)> {
+        let Some((ux, uy, uw, uh)) = self.logical_rect else {
+            return Vec::new();
+        };
+        let sx = self.screen.width as f32 / uw.max(1) as f32;
+        let sy = self.screen.height as f32 / uh.max(1) as f32;
+        self.outputs
+            .iter()
+            .map(|output| {
+                let (x, y, w, h) = output.rect;
+                let view = View {
+                    x: (i64::from(x) - i64::from(ux)) as f32 * sx,
+                    y: (i64::from(y) - i64::from(uy)) as f32 * sy,
+                    width: w as f32 * sx,
+                    height: h as f32 * sy,
+                    status: output.focused,
+                };
+                (output.name.clone(), view)
+            })
+            .collect()
+    }
+
+    pub(crate) fn describe_layout(&self) -> Option<String> {
+        let views = self.views();
+        if views.len() < 2 {
+            return None;
+        }
+        let displays: Vec<_> = views
+            .iter()
+            .zip(&self.outputs)
+            .map(|((name, v), output)| {
+                let (x0, y0) = (v.x.round() as i64, v.y.round() as i64);
+                let (x1, y1) = (
+                    (v.x + v.width).round() as i64,
+                    (v.y + v.height).round() as i64,
+                );
+                let focused = if output.focused { ", focused" } else { "" };
+                format!("{name} (x {x0}..{x1}, y {y0}..{y1}{focused})")
+            })
+            .collect();
+        Some(format!(
+            "\nThe image shows {} displays in their physical arrangement: {}. Black areas are outside every display.",
+            displays.len(),
+            displays.join("; ")
+        ))
     }
 
     pub(super) async fn focused_output() -> Result<Value> {
@@ -591,6 +711,7 @@ impl Monitor {
             offset,
             dimensions: Arc::new(RwLock::new((w, h))),
             screen,
+            outputs: Vec::new(),
             #[cfg(not(windows))]
             xcap: None,
             #[cfg(windows)]
@@ -876,6 +997,13 @@ impl Capture {
         Ok(CaptureTarget::Linux(target))
     }
 
+    pub(crate) fn layout(&self) -> Option<String> {
+        let Source::Linux(target) = &self.source else {
+            return None;
+        };
+        target.borrow().as_ref()?.monitor.describe_layout()
+    }
+
     pub(crate) fn niri_output(&self) -> Result<Option<String>> {
         let Source::Linux(target) = &self.source else {
             return Ok(None);
@@ -1026,16 +1154,23 @@ async fn capture_grim(
     );
     let mut cmd = command("grim");
     cmd.args(["-c", "-t", "jpeg", "-q", "75"]);
+    let scale = || monitor.screen.height as f64 / monitor.dimensions.read().unwrap().1 as f64;
     if let Some(output) = &monitor.output {
-        let scale = monitor.screen.height as f64 / monitor.dimensions.read().unwrap().1 as f64;
-        cmd.arg("-o").arg(output).arg("-s").arg(scale.to_string());
+        cmd.arg("-o").arg(output).arg("-s").arg(scale().to_string());
+    } else if let Some((x, y, w, h)) = monitor.logical_rect.filter(|_| !monitor.outputs.is_empty())
+    {
+        cmd.arg("-g")
+            .arg(format!("{x},{y} {w}x{h}"))
+            .arg("-s")
+            .arg(scale().to_string());
     }
     let bytes = output(cmd.arg("-"), Duration::from_millis(1500)).await?;
     if stale.is_some_and(StaleCheck::is_stale) {
         return Ok(None);
     }
     let screen = monitor.screen;
-    let dimensions = monitor.output.is_none().then(|| monitor.dimensions.clone());
+    let dimensions = (monitor.output.is_none() && monitor.outputs.is_empty())
+        .then(|| monitor.dimensions.clone());
     let frame = tokio::task::spawn_blocking(move || {
         convert(
             bytes,
@@ -1388,10 +1523,63 @@ mod tests {
     fn monitor_coordinates_use_focused_output_scale_and_signed_offsets() -> Result<()> {
         let monitor = Monitor::hyprland(
             &json!([{"name":"other"},{"focused":true,"name":"DP-2","width":4300,"height":1800,"scale":1.25,"x":-3440,"y":-120}]),
+            Monitors::Focused,
         )?;
         assert_eq!(monitor.output.as_deref(), Some("DP-2"));
         assert_eq!(monitor.screen.width, 1720);
         assert_eq!(monitor.position(Cursor { x: 550, y: 330 }), (-2340, 540));
+        Ok(())
+    }
+
+    #[test]
+    fn all_hyprland_monitors_share_one_signed_layout() -> Result<()> {
+        let list = json!([
+            {"focused":true,"name":"DP-1","width":3440,"height":1440,"scale":1.0,"x":0,"y":0},
+            {"name":"HDMI-A-1","width":2880,"height":1620,"scale":1.5,"x":760,"y":-1080},
+            {"name":"DP-3","width":1920,"height":1080,"x":0,"y":0,"mirrorOf":"DP-1"},
+            {"name":"DP-4","width":1920,"height":1080,"x":9000,"y":0,"disabled":true},
+        ]);
+        let focused = Monitor::hyprland(&list, Monitors::Focused)?;
+        assert_eq!(focused.output.as_deref(), Some("DP-1"));
+        assert!(focused.outputs.is_empty() && focused.describe_layout().is_none());
+
+        let all = Monitor::hyprland(&list, Monitors::All)?;
+        assert_eq!(all.output, None);
+        assert_eq!(all.logical_rect, Some((0, -1080, 3440, 2520)));
+        assert_eq!((all.screen.width, all.screen.height), (984, 720));
+        let views = all.views();
+        let names: Vec<_> = views.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["DP-1", "HDMI-A-1"]);
+        let (lower, upper) = (views[0].1, views[1].1);
+        assert!(lower.status && !upper.status);
+        assert_eq!((upper.y, upper.height), (0.0, lower.y));
+        assert!((lower.y - 1080.0 * 720.0 / 2520.0).abs() < 1e-3);
+
+        let center = |v: View| Cursor {
+            x: (v.x + v.width / 2.0).round() as u32,
+            y: (v.y + v.height / 2.0).round() as u32,
+        };
+        let (x, y) = all.position(center(upper));
+        assert!((x - 1720).abs() <= 3 && (y + 540).abs() <= 3, "{x},{y}");
+        let (x, y) = all.position(center(lower));
+        assert!((x - 1720).abs() <= 3 && (y - 720).abs() <= 3, "{x},{y}");
+
+        let layout = all.describe_layout().context("layout")?;
+        assert!(
+            layout.contains("DP-1 (x 0..984, y 309..720, focused)"),
+            "{layout}"
+        );
+        assert!(
+            layout.contains("HDMI-A-1 (x 217..767, y 0..309)"),
+            "{layout}"
+        );
+
+        let single = json!([{"focused":true,"name":"DP-1","width":1920,"height":1080}]);
+        assert!(
+            Monitor::hyprland(&single, Monitors::All)?
+                .outputs
+                .is_empty()
+        );
         Ok(())
     }
 

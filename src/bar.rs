@@ -29,7 +29,7 @@ use crate::{
     },
     demo,
     ink::Tone,
-    options::{BarTheme, Mode, Options, PortalInputMode, WakeConfig},
+    options::{BarTheme, Mode, Monitors, Options, PortalInputMode, WakeConfig},
     protocol::{Screen, Trace},
     renderer::Renderer,
     session::{ConnectionState, ControlCommand, SessionEvent},
@@ -174,6 +174,7 @@ pub struct SettingsEditor {
     pub overlay: bool,
     pub hyprland_bindings: bool,
     pub portal_input: PortalInputMode,
+    pub monitors: Monitors,
     pub context: String,
     pub mic: bool,
     pub system_audio: bool,
@@ -221,6 +222,7 @@ impl SettingsEditor {
                 .hyprland_bindings
                 .unwrap_or_else(|| opts.share_hyprland_bindings()),
             portal_input: cfg.portal_input.unwrap_or_else(|| opts.portal_input()),
+            monitors: cfg.monitors.unwrap_or_else(|| opts.monitors()),
             context: cfg
                 .context
                 .clone()
@@ -264,6 +266,7 @@ impl SettingsEditor {
         self.overlay = cfg.overlay.unwrap_or(true);
         self.hyprland_bindings = cfg.hyprland_bindings.unwrap_or(true);
         self.portal_input = cfg.portal_input.unwrap_or_default();
+        self.monitors = cfg.monitors.unwrap_or_default();
         self.context = cfg.context.clone().unwrap_or_default();
         self.mic = cfg.mic.unwrap_or(false);
         self.system_audio = cfg.system_audio.unwrap_or(false);
@@ -333,6 +336,7 @@ impl SettingsEditor {
             } else {
                 None
             },
+            monitors: (self.monitors != Monitors::Focused).then_some(self.monitors),
             auto_connect: Some(self.auto_connect),
             play_audio: Some(self.play_audio),
             speak_labels: Some(self.speak_labels),
@@ -2059,6 +2063,37 @@ impl BarApp {
                     && s.portal_input != mode
                 {
                     s.portal_input = mode;
+                    *save_immediate = true;
+                }
+            }
+        });
+
+        #[cfg(target_os = "linux")]
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Hyprland monitors").size(12.0).color(p.muted));
+            for (mode, label, hint) in [
+                (
+                    Monitors::Focused,
+                    "focused",
+                    "Share the monitor focused when the session starts",
+                ),
+                (
+                    Monitors::All,
+                    "all",
+                    "Share every active monitor as one image in its layout",
+                ),
+            ] {
+                let tint = if s.monitors == mode {
+                    p.accent_tint()
+                } else {
+                    p.off_tint()
+                };
+                if button(ui, label, tint, Lead::None, true, ButtonSpec::CHIP)
+                    .on_hover_text(hint)
+                    .clicked()
+                    && s.monitors != mode
+                {
+                    s.monitors = mode;
                     *save_immediate = true;
                 }
             }

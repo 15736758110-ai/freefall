@@ -98,6 +98,17 @@ impl Mode {
     }
 }
 
+/// Which Hyprland monitors a Linux session shares.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Monitors {
+    /// The monitor focused when the session starts.
+    #[default]
+    Focused,
+    /// Every active monitor, combined in its layout.
+    All,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Transport {
@@ -227,6 +238,11 @@ pub struct Options {
     portal_input: Option<PortalInputMode>,
     #[arg(skip)]
     config_portal_input: Option<PortalInputMode>,
+    /// Hyprland monitors to share (default: focused, or `monitors` in config.toml).
+    #[arg(long, value_enum, value_name = "WHICH")]
+    monitors: Option<Monitors>,
+    #[arg(skip)]
+    config_monitors: Option<Monitors>,
     /// Read settings from TOML or JSON instead of $XDG_CONFIG_HOME/freefall/config.toml (fallback: session.json).
     #[arg(long, visible_alias = "config", value_name = "FILE")]
     pub session_config: Option<PathBuf>,
@@ -282,6 +298,10 @@ impl Options {
         } else {
             self.config_hyprland_bindings.unwrap_or(true)
         }
+    }
+
+    pub fn monitors(&self) -> Monitors {
+        self.monitors.or(self.config_monitors).unwrap_or_default()
     }
 
     pub fn set_share_hyprland_bindings(&mut self, enabled: bool) {
@@ -390,6 +410,7 @@ impl Options {
         self.context = self.context.take().or(config.context);
         self.config_hyprland_bindings = config.hyprland_bindings;
         self.config_portal_input = config.portal_input;
+        self.config_monitors = config.monitors;
         self.config_bar_theme = config.bar_theme;
         self.config_reasoning_effort = config.reasoning_effort;
         self.config_fps = config.fps;
@@ -437,6 +458,8 @@ impl Options {
         self.set_share_hyprland_bindings(cfg.hyprland_bindings.unwrap_or(true));
         self.portal_input = None;
         self.config_portal_input = cfg.portal_input;
+        self.monitors = None;
+        self.config_monitors = cfg.monitors;
         self.bar_theme = None;
         self.config_bar_theme = cfg.bar_theme;
         self.reasoning_effort = None;
@@ -1057,6 +1080,7 @@ system_audio = true
 overlay = false
 hyprland_bindings = false
 portal_input = "dbus"
+monitors = "all"
 auto_connect = true
 play_audio = true
 speak_labels = true
@@ -1090,6 +1114,7 @@ argv = ["uname", "-sm"]
         assert!(from_toml.no_overlay);
         assert!(!from_toml.share_hyprland_bindings());
         assert_eq!(from_toml.portal_input(), PortalInputMode::Dbus);
+        assert_eq!(from_toml.monitors(), Monitors::All);
         assert!(from_toml.auto_connect);
         assert!(from_toml.play_audio);
         assert!(from_toml.speak_labels);
@@ -1119,6 +1144,8 @@ argv = ["uname", "-sm"]
             "--hyprland-bindings",
             "--portal-input",
             "eis",
+            "--monitors",
+            "focused",
             "--no-wake-word",
         ]);
         overridden.load_session_config()?;
@@ -1129,6 +1156,7 @@ argv = ["uname", "-sm"]
         assert_eq!(overridden.context.as_deref(), Some("cli context"));
         assert!(overridden.share_hyprland_bindings());
         assert_eq!(overridden.portal_input(), PortalInputMode::Eis);
+        assert_eq!(overridden.monitors(), Monitors::Focused);
         assert!(!overridden.wake_word_enabled());
 
         // Config audio flags do not break Chrome --ui transport.

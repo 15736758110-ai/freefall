@@ -20,7 +20,7 @@ use tokio::time::sleep;
 use crate::{
     actions::Actions,
     ink::{Tone, is_drawing},
-    options::{Mode, Options},
+    options::{Mode, Monitors, Options},
     overlay::OutputTarget,
     protocol::Screen,
     renderer::Renderer,
@@ -85,6 +85,22 @@ async fn open_wayland_overlay(monitor: &Monitor) -> Option<Renderer> {
             }
         };
     }
+    #[cfg(target_os = "linux")]
+    if !monitor.outputs.is_empty() {
+        return match Renderer::wayland_outputs(monitor.screen, monitor.views()).await {
+            Ok(renderer) => {
+                println!(
+                    "[OVERLAY] Wayland layers ready on {} outputs",
+                    monitor.outputs.len()
+                );
+                Some(renderer)
+            }
+            Err(e) => {
+                eprintln!("[OVERLAY] Unavailable: {e:#}");
+                None
+            }
+        };
+    }
     let target = if let Some(name) = &monitor.output {
         Some(OutputTarget::Name(name.clone()))
     } else {
@@ -127,6 +143,12 @@ impl Backend {
             }
             Mode::Linux => {
                 let compositor = current_compositor();
+                let monitors = opts.monitors();
+                if monitors == Monitors::All && compositor != Compositor::Hyprland {
+                    eprintln!(
+                        "[LINUX] --monitors all is only supported on Hyprland; sharing one monitor"
+                    );
+                }
                 #[cfg(target_os = "linux")]
                 let (monitor, portal_input) =
                     if compositor.uses_portal() && !opts.print_context && !opts.demo {
@@ -134,10 +156,11 @@ impl Backend {
                         let monitor = Monitor::from_portal(compositor, &opened);
                         (monitor, opened.input)
                     } else {
-                        (Monitor::detect(compositor).await?, None)
+                        (Monitor::detect_with(compositor, monitors).await?, None)
                     };
                 #[cfg(not(target_os = "linux"))]
-                let (monitor, portal_input) = (Monitor::detect(compositor).await?, None);
+                let (monitor, portal_input) =
+                    (Monitor::detect_with(compositor, monitors).await?, None);
                 let renderer = if !opts.no_overlay {
                     open_linux_overlay(&monitor, opts.demo).await?
                 } else {

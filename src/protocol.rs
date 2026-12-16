@@ -56,7 +56,13 @@ impl Screen {
         } else {
             None
         };
-        Ok(self.session_with_bindings(opts, &bindings, displays.as_deref()))
+        let mut session = self.session_with_bindings(opts, &bindings, displays.as_deref());
+        if let Some(layout) = capture.layout()
+            && let Some(context) = session["context"].as_str()
+        {
+            session["context"] = Value::String(format!("{context}{layout}"));
+        }
+        Ok(session)
     }
 
     pub fn session(self, opts: &Options) -> Value {

@@ -11,6 +11,8 @@ use tokio::{
     time::timeout,
 };
 
+#[cfg(target_os = "linux")]
+use crate::ink::View;
 use crate::{ink::Tone, overlay::OutputTarget, protocol::Screen, sandbox::Sandbox};
 
 #[derive(Debug, Default)]
@@ -106,13 +108,83 @@ impl Renderer {
 
     #[cfg(target_os = "linux")]
     pub async fn wayland(screen: Screen, target: Option<OutputTarget>) -> Result<Self> {
+        Self::wayland_view(screen, target, None).await
+    }
+
+    /// One layer surface per output, each showing its part of the shared video.
+    #[cfg(target_os = "linux")]
+    pub async fn wayland_outputs(screen: Screen, outputs: Vec<(String, View)>) -> Result<Self> {
+        let mut children = Vec::with_capacity(outputs.len());
+        for (name, view) in outputs {
+            children.push(
+                Self::wayland_view(screen, Some(OutputTarget::Name(name.clone())), Some(view))
+                    .await
+                    .with_context(|| format!("Overlay on {name}"))?,
+            );
+        }
+        Ok(Self::fan_out(children))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fan_out(children: Vec<Self>) -> Self {
+        use futures_util::future::{select_all, try_join_all};
+
+        let (renderer, mut requests) = Self::channel();
+        tokio::spawn(async move {
+            loop {
+                let request = tokio::select! {
+                    request = requests.recv() => request,
+                    _ = select_all(children.iter().map(|c| Box::pin(c.0.closed()))) => None,
+                };
+                let Some(request) = request else { break };
+                match request {
+                    Request::Apply(cmd, reply) => {
+                        let results = try_join_all(children.iter().map(|c| c.apply(&cmd))).await;
+                        let _ = reply.send(results.map(|mut all| all.swap_remove(0)));
+                    }
+                    Request::Status(text, tone, reply) => {
+                        let results =
+                            try_join_all(children.iter().map(|c| c.status(&text, tone))).await;
+                        let _ = reply.send(results.map(drop));
+                    }
+                    Request::Visible(visible, reply) => {
+                        let results =
+                            try_join_all(children.iter().map(|c| c.set_visible(visible))).await;
+                        let _ = reply.send(results.map(drop));
+                    }
+                    Request::Reset(reply) => {
+                        let results = try_join_all(children.iter().map(Self::reset)).await;
+                        let _ = reply.send(results.map(drop));
+                    }
+                    Request::Retarget(output, reply) => {
+                        let _ = reply.send(Err(anyhow::anyhow!(
+                            "Cannot move a multi-output overlay to {output}"
+                        )));
+                    }
+                    Request::Frame(reply) => {
+                        let _ = reply.send(Err(anyhow::anyhow!(
+                            "Use grim or PipeWire for Wayland capture"
+                        )));
+                    }
+                }
+            }
+        });
+        renderer
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn wayland_view(
+        screen: Screen,
+        target: Option<OutputTarget>,
+        view: Option<View>,
+    ) -> Result<Self> {
         let (renderer, requests) = Self::channel();
         let (started, ready) = oneshot::channel();
         let runtime = Handle::current();
         thread::Builder::new()
             .name("overlay".into())
-            .spawn(
-                move || match crate::overlay::Overlay::open(screen, target.as_ref(), true) {
+            .spawn(move || {
+                match crate::overlay::Overlay::open(screen, target.as_ref(), view, true) {
                     Ok(overlay) => {
                         if started.send(Ok(())).is_ok()
                             && let Err(e) = runtime.block_on(overlay.run(screen, requests))
@@ -123,8 +195,8 @@ impl Renderer {
                     Err(e) => {
                         let _ = started.send(Err(e));
                     }
-                },
-            )?;
+                }
+            })?;
         timeout(Duration::from_secs(4), ready)
             .await
             .context("Overlay startup timed out")???;
@@ -252,5 +324,44 @@ impl Renderer {
 
     pub async fn reset(&self) -> Result<()> {
         self.request(Request::Reset).await
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    fn child(cleared: bool) -> (Renderer, tokio::task::JoinHandle<usize>) {
+        let (renderer, mut requests) = Renderer::channel();
+        let served = tokio::spawn(async move {
+            let mut served = 0;
+            while let Some(request) = requests.recv().await {
+                served += 1;
+                match request {
+                    Request::Apply(_, reply) => {
+                        let _ = reply.send(Ok(Applied { step: 0, cleared }));
+                    }
+                    Request::Reset(reply) => {
+                        return served + usize::from(reply.send(Ok(())).is_ok());
+                    }
+                    _ => {}
+                }
+            }
+            served
+        });
+        (renderer, served)
+    }
+
+    #[tokio::test]
+    async fn fan_out_reaches_every_output_and_closes_with_any_of_them() -> Result<()> {
+        let (a, a_served) = child(true);
+        let (b, b_served) = child(true);
+        let renderer = Renderer::fan_out(vec![a, b]);
+        assert!(renderer.apply(&serde_json::json!({})).await?.cleared);
+        renderer.reset().await?;
+        assert_eq!((a_served.await?, b_served.await?), (3, 3));
+        timeout(Duration::from_secs(1), renderer.0.closed()).await?;
+        assert!(renderer.retarget("DP-1").await.is_err());
+        Ok(())
     }
 }
