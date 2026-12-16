@@ -31,6 +31,7 @@ pkgbase = freefall-bin
 	depends = pipewire
 	depends = opus
 	depends = libxkbcommon
+	depends = libxkbcommon-x11
 	depends = mesa
 	depends = libxcb
 	optdepends = pipewire-pulse: microphone and audio playback via pacat

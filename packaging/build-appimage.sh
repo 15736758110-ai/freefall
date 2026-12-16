@@ -10,7 +10,9 @@ trap 'rm -rf "${APPDIR}"' EXIT
 
 mkdir -p "${APPDIR}/usr/bin" "${APPDIR}/usr/lib" \
   "${APPDIR}/usr/share/applications" \
-  "${APPDIR}/usr/share/icons/hicolor/scalable/apps"
+  "${APPDIR}/usr/share/icons/hicolor/256x256/apps" \
+  "${APPDIR}/usr/share/icons/hicolor/scalable/apps" \
+  "${APPDIR}/usr/share/licenses/freefall"
 
 for bin in freefall freefall-rtc freefall-wayland; do
   install -m 0755 "${BIN_DIR}/${bin}" "${APPDIR}/usr/bin/${bin}"
@@ -45,16 +47,18 @@ install -m 0644 "${REPO_ROOT}/packaging/freefall.desktop" "${APPDIR}/freefall.de
 install -m 0644 "${REPO_ROOT}/packaging/freefall.desktop" "${APPDIR}/usr/share/applications/freefall.desktop"
 install -m 0644 "${REPO_ROOT}/packaging/freefall.png" "${APPDIR}/freefall.png"
 install -m 0644 "${REPO_ROOT}/packaging/freefall.png" "${APPDIR}/.DirIcon"
+install -m 0644 "${REPO_ROOT}/packaging/freefall.png" "${APPDIR}/usr/share/icons/hicolor/256x256/apps/freefall.png"
 install -m 0644 "${REPO_ROOT}/packaging/freefall.svg" "${APPDIR}/usr/share/icons/hicolor/scalable/apps/freefall.svg"
 install -D -m 0644 "${REPO_ROOT}/packaging/io.github.colonelpanic8.freefall.appdata.xml" \
   "${APPDIR}/usr/share/metainfo/io.github.colonelpanic8.freefall.appdata.xml"
+install -m 0644 "${REPO_ROOT}/LICENSE" "${APPDIR}/usr/share/licenses/freefall/LICENSE"
 
 cat > "${APPDIR}/AppRun" <<'EOF'
 #!/usr/bin/env sh
 HERE="$(dirname "$(readlink -f "$0")")"
 host_has_lib() {
   for ldconfig in ldconfig /sbin/ldconfig /usr/sbin/ldconfig; do
-    if "${ldconfig}" -p 2>/dev/null | grep -q "/$1\$"; then
+    if "${ldconfig}" -p 2>/dev/null | grep -q "x86-64.*=> .*/$1\$"; then
       return 0
     fi
   done

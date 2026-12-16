@@ -1,6 +1,6 @@
 # Maintainer: Ivan Malison <IvanMalison@gmail.com>
 pkgname=freefall-bin
-pkgver=0.3.0
+pkgver=0.3.1
 pkgrel=1
 pkgdesc='Native Linux WebRTC client and click-through ink overlay for OpenAI Skydive'
 arch=('x86_64')
@@ -12,6 +12,7 @@ depends=(
   'pipewire'
   'opus'
   'libxkbcommon'
+  'libxkbcommon-x11'
   'mesa'
   'libxcb'
 )
@@ -32,6 +33,9 @@ package() {
   install -Dm755 freefall-wayland "${pkgdir}/usr/bin/freefall-wayland"
   install -Dm644 freefall.desktop "${pkgdir}/usr/share/applications/freefall.desktop"
   install -Dm644 freefall.svg "${pkgdir}/usr/share/icons/hicolor/scalable/apps/freefall.svg"
+  install -Dm644 freefall.png "${pkgdir}/usr/share/icons/hicolor/256x256/apps/freefall.png"
+  install -Dm644 io.github.colonelpanic8.freefall.appdata.xml \
+    "${pkgdir}/usr/share/metainfo/io.github.colonelpanic8.freefall.appdata.xml"
   install -Dm644 README.md "${pkgdir}/usr/share/doc/freefall/README.md"
   install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }
