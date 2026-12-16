@@ -43,7 +43,9 @@ jobs:
             libx11-dev \
             libxcursor-dev \
             libxi-dev \
-            libxrandr-dev
+            libxrandr-dev \
+            desktop-file-utils \
+            appstream
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -68,6 +70,23 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --locked --bins
 
+      - name: Validate packaging metadata and scripts
+        run: |
+          desktop-file-validate packaging/freefall.desktop
+          appstreamcli validate --no-net packaging/io.github.colonelpanic8.freefall.appdata.xml
+          bash -n packaging/build-appimage.sh packaging/aur/render-pkgbuild.sh
+          python3 -m py_compile scripts/check-windows-imports.py packaging/windows/render-manifests.py
+          TMP="$(mktemp -d)"
+          trap 'rm -rf "${TMP}"' EXIT
+          ./packaging/aur/render-pkgbuild.sh v0.3.1 "$(printf '0%.0s' {1..64})" "${TMP}/aur"
+          python3 packaging/windows/render-manifests.py \
+            --tag v0.3.1 \
+            --zip-sha256 "$(printf '0%.0s' {1..64})" \
+            --installer-sha256 "$(printf '1%.0s' {1..64})" \
+            --scoop-out "${TMP}/freefall.json" \
+            --winget-dir "${TMP}/winget"
+          python3 -c 'import json, pathlib, sys; json.loads(pathlib.Path(sys.argv[1]).read_text())' "${TMP}/freefall.json"
+
   rust-windows:
     name: Rust check, test & build (Windows)
     runs-on: windows-latest
@@ -86,6 +105,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
+          targets: x86_64-pc-windows-msvc
           components: clippy
 
       - name: Prepare patched webrtc-sctp dependency
@@ -97,28 +117,35 @@ jobs:
 
       - name: Run clippy
         shell: pwsh
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
 
       - name: Run tests
         shell: pwsh
         # The renderer's runtime deadlines assume optimized image processing.
-        run: cargo test --release --locked
+        run: cargo test --release --locked --target x86_64-pc-windows-msvc
 
       - name: Build release binaries
         shell: pwsh
-        run: cargo build --release --locked --bin freefall --bin freefall-rtc
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc --bin freefall --bin freefall-rtc
+
+      - name: Verify static CRT (no VC++ Redistributable imports)
+        shell: pwsh
+        run: |
+          python scripts/check-windows-imports.py `
+            target/x86_64-pc-windows-msvc/release/freefall.exe `
+            target/x86_64-pc-windows-msvc/release/freefall-rtc.exe
 
       - name: Smoke test freefall.exe
         shell: pwsh
-        run: .\target\release\freefall.exe --help | Out-Null
+        run: .\target\x86_64-pc-windows-msvc\release\freefall.exe --help | Out-Null
 
       - name: Upload Windows binaries
         uses: actions/upload-artifact@v4
         with:
           name: freefall-windows-x86_64
           path: |
-            target/release/freefall.exe
-            target/release/freefall-rtc.exe
+            target/x86_64-pc-windows-msvc/release/freefall.exe
+            target/x86_64-pc-windows-msvc/release/freefall-rtc.exe
           if-no-files-found: error
 
   android:

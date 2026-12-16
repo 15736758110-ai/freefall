@@ -110,6 +110,8 @@ jobs:
             libxcursor-dev \
             libxi-dev \
             libxrandr-dev \
+            desktop-file-utils \
+            appstream \
             rpm
 
       # The pipewire crates need newer headers than Ubuntu 22.04 ships. Freefall
@@ -170,11 +172,21 @@ jobs:
           STAGE_DIR="dist/${ARCHIVE_NAME}"
           mkdir -p "${STAGE_DIR}" dist/bin dist/aur
 
+          desktop-file-validate packaging/freefall.desktop
+          appstreamcli validate --no-net packaging/io.github.colonelpanic8.freefall.appdata.xml
+
           for bin in freefall freefall-rtc freefall-wayland; do
             install -m 0755 "${BIN_DIR}/${bin}" "${STAGE_DIR}/${bin}"
             install -m 0755 "${BIN_DIR}/${bin}" "dist/bin/${bin}"
           done
-          install -m 0644 packaging/freefall.desktop packaging/freefall.svg README.md LICENSE "${STAGE_DIR}/"
+          install -m 0644 \
+            packaging/freefall.desktop \
+            packaging/freefall.svg \
+            packaging/freefall.png \
+            packaging/io.github.colonelpanic8.freefall.appdata.xml \
+            README.md \
+            LICENSE \
+            "${STAGE_DIR}/"
           tar -C dist -czf "dist/${ARCHIVE_NAME}.tar.gz" "${ARCHIVE_NAME}"
           rm -rf "${STAGE_DIR}"
 
@@ -183,7 +195,9 @@ jobs:
           nfpm package --config packaging/nfpm.yaml --packager rpm --target "dist/freefall-${VERSION}-1.x86_64.rpm"
           rm -rf dist/bin
           dpkg-deb --info "dist/freefall_${VERSION}_amd64.deb"
+          dpkg-deb --contents "dist/freefall_${VERSION}_amd64.deb"
           rpm -qip "dist/freefall-${VERSION}-1.x86_64.rpm"
+          rpm -qlp "dist/freefall-${VERSION}-1.x86_64.rpm"
 
           # Build single-file AppImage (no FUSE required via --appimage-extract-and-run)
           APPIMAGE_NAME="Freefall-${VERSION}-x86_64.AppImage"
@@ -239,6 +253,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
 
       - name: Prepare patched webrtc-sctp dependency
         run: pwsh -File scripts/prepare-deps.ps1
@@ -247,24 +263,128 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build release binaries
-        run: cargo build --release --locked --bin freefall --bin freefall-rtc
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc --bin freefall --bin freefall-rtc
 
-      - name: Package and smoke test Windows binaries
+      - name: Verify static CRT (no VC++ Redistributable imports)
+        run: |
+          python scripts/check-windows-imports.py `
+            target/x86_64-pc-windows-msvc/release/freefall.exe `
+            target/x86_64-pc-windows-msvc/release/freefall-rtc.exe
+
+      - name: Package portable zip, Inno Setup installer, Scoop & WinGet manifests
         env:
           TAG: ${{ needs.metadata.outputs.tag }}
+          VERSION: ${{ needs.metadata.outputs.version }}
         run: |
-          New-Item -ItemType Directory dist | Out-Null
-          $archive = "dist/freefall-${env:TAG}-windows-x86_64.zip"
-          Compress-Archive -Path target/release/freefall.exe,target/release/freefall-rtc.exe,README.md,LICENSE -DestinationPath $archive
-          $smoke = Join-Path $env:RUNNER_TEMP freefall-smoke
-          Expand-Archive -LiteralPath $archive -DestinationPath $smoke
-          & "$smoke/freefall.exe" --help
+          $ErrorActionPreference = "Stop"
+          $binDir = (Resolve-Path "target/x86_64-pc-windows-msvc/release").Path
+          $distDir = Join-Path (Get-Location) "dist"
+          New-Item -ItemType Directory -Force $distDir | Out-Null
 
-      - name: Upload Windows package
+          # 1. Portable zip archive + smoke test
+          $archive = Join-Path $distDir "freefall-${env:TAG}-windows-x86_64.zip"
+          Compress-Archive -Force `
+            -Path "$binDir\freefall.exe","$binDir\freefall-rtc.exe","README.md","LICENSE" `
+            -DestinationPath $archive
+          $smoke = Join-Path $env:RUNNER_TEMP "freefall-smoke-zip"
+          if (Test-Path $smoke) { Remove-Item -Recurse -Force $smoke }
+          Expand-Archive -LiteralPath $archive -DestinationPath $smoke
+          & "$smoke\freefall.exe" --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # 2. Inno Setup installer (per-user default, /ALLUSERS supported)
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          $numericVersion = ($env:VERSION -replace '-.*$', '') + ".0"
+          & $iscc `
+            "/DAppVersion=${env:VERSION}" `
+            "/DNumericVersion=$numericVersion" `
+            "/DBinDir=$binDir" `
+            "/DOutputDir=$distDir" `
+            "packaging\windows\freefall.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $installer = Join-Path $distDir "Freefall-${env:VERSION}-x86_64-setup.exe"
+          if (-not (Test-Path $installer)) {
+            throw "Expected installer at $installer"
+          }
+
+          # End-to-end silent per-user install + smoke test + clean uninstall
+          $installDir = Join-Path $env:RUNNER_TEMP "freefall-smoke-install"
+          if (Test-Path $installDir) { Remove-Item -Recurse -Force $installDir }
+          $installProc = Start-Process -FilePath $installer `
+            -ArgumentList "/VERYSILENT","/CURRENTUSER","/SUPPRESSMSGBOXES","/NORESTART","/SP-","/DIR=`"$installDir`"","/TASKS=`"`"" `
+            -Wait -PassThru
+          if ($installProc.ExitCode -ne 0) {
+            throw "Installer exited with code $($installProc.ExitCode)"
+          }
+          foreach ($file in @("freefall.exe", "freefall-rtc.exe", "unins000.exe")) {
+            if (-not (Test-Path (Join-Path $installDir $file))) {
+              throw "Installed file missing: $file"
+            }
+          }
+          $shortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Freefall.lnk"
+          if (-not (Test-Path $shortcut)) {
+            throw "Start Menu shortcut missing: $shortcut"
+          }
+          & "$installDir\freefall.exe" --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $uninstProc = Start-Process -FilePath (Join-Path $installDir "unins000.exe") `
+            -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" `
+            -Wait -PassThru
+          if ($uninstProc.ExitCode -ne 0) {
+            throw "Uninstaller exited with code $($uninstProc.ExitCode)"
+          }
+          # Inno Setup's uninstaller spawns a temp copy to remove itself; wait briefly for cleanup.
+          $deadline = (Get-Date).AddSeconds(15)
+          while (((Test-Path (Join-Path $installDir "freefall.exe")) -or (Test-Path $shortcut)) -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 250
+          }
+          if (Test-Path (Join-Path $installDir "freefall.exe")) {
+            throw "freefall.exe still present after uninstall"
+          }
+          if (Test-Path $shortcut) {
+            throw "Start Menu shortcut still present after uninstall"
+          }
+
+          # 3. Render Scoop and WinGet manifests pinned to release hashes
+          $zipSha = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+          $installerSha = (Get-FileHash -Algorithm SHA256 $installer).Hash.ToLowerInvariant()
+          $wingetDir = Join-Path $env:RUNNER_TEMP "freefall-winget"
+          if (Test-Path $wingetDir) { Remove-Item -Recurse -Force $wingetDir }
+          python packaging/windows/render-manifests.py `
+            --tag "${env:TAG}" `
+            --zip-sha256 "$zipSha" `
+            --installer-sha256 "$installerSha" `
+            --scoop-out (Join-Path $distDir "freefall.json") `
+            --winget-dir "$wingetDir"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          if (Get-Command winget -ErrorAction SilentlyContinue) {
+            winget validate --manifest "$wingetDir"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          $wingetZip = Join-Path $distDir "freefall-${env:TAG}-winget.zip"
+          Compress-Archive -Force -Path "$wingetDir\*" -DestinationPath $wingetZip
+
+      - name: Upload Windows packages
         uses: actions/upload-artifact@v4
         with:
           name: freefall-${{ needs.metadata.outputs.tag }}-windows-x86_64
-          path: dist/freefall-${{ needs.metadata.outputs.tag }}-windows-x86_64.zip
+          path: |
+            dist/freefall-${{ needs.metadata.outputs.tag }}-windows-x86_64.zip
+            dist/Freefall-${{ needs.metadata.outputs.version }}-x86_64-setup.exe
+            dist/freefall.json
+            dist/freefall-${{ needs.metadata.outputs.tag }}-winget.zip
           if-no-files-found: error
           overwrite: true
 
@@ -373,7 +493,12 @@ jobs:
 
           cd dist
           sha256sum -c SHA256SUMS
-          sha256sum "freefall-${TAG}-windows-x86_64.zip" "freefall.apk" >> SHA256SUMS
+          sha256sum \
+            "Freefall-${VERSION}-x86_64-setup.exe" \
+            "freefall-${TAG}-windows-x86_64.zip" \
+            "freefall.json" \
+            "freefall-${TAG}-winget.zip" \
+            "freefall.apk" >> SHA256SUMS
 
           OPTIONS=(--target "${COMMIT}" --title "${TAG}" --generate-notes)
           if [[ "${TAG}" == *-* ]]; then
@@ -384,6 +509,9 @@ jobs:
             "freefall_${VERSION}_amd64.deb" \
             "freefall-${VERSION}-1.x86_64.rpm" \
             "Freefall-${VERSION}-x86_64.AppImage" \
-            "freefall-${TAG}-windows-x86_64.zip" \
             "freefall-${TAG}-aur.tar.gz" \
+            "Freefall-${VERSION}-x86_64-setup.exe" \
+            "freefall-${TAG}-windows-x86_64.zip" \
+            "freefall.json" \
+            "freefall-${TAG}-winget.zip" \
             "freefall.apk" SHA256SUMS

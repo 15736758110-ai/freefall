@@ -17,16 +17,37 @@
     </p>
     <p>
       It supports GNOME and KDE Plasma through the XDG desktop portals,
-      Hyprland, Sway and X11, and offers a floating control bar with voice
-      input. A signed-in Codex account with Skydive access is required to
-      start a session.
+      Hyprland, Sway, Niri and X11, and offers a floating control bar with
+      voice input and offline wake-word activation. A signed-in Codex account
+      with Skydive access is required to start a session.
     </p>
   </description>
   <launchable type="desktop-id">freefall.desktop</launchable>
+  <provides>
+    <binary>freefall</binary>
+  </provides>
+  <recommends>
+    <control>pointing</control>
+    <control>keyboard</control>
+    <control>voice</control>
+  </recommends>
   <url type="homepage">https://github.com/colonelpanic8/freefall</url>
   <url type="bugtracker">https://github.com/colonelpanic8/freefall/issues</url>
+  <url type="vcs-browser">https://github.com/colonelpanic8/freefall</url>
   <categories>
     <category>Utility</category>
   </categories>
+  <releases>
+    <release version="0.3.1" date="2026-12-15">
+      <description>
+        <p>Enabled microphone capture by default with an always-visible mic toggle, added standalone Android client and F-Droid publishing, and improved international fallback fonts.</p>
+      </description>
+    </release>
+    <release version="0.3.0" date="2026-12-15">
+      <description>
+        <p>Added XDG config.toml support, auto-saving desktop bar Settings menu, Niri support, X11 click-through ink overlay, and opt-in Linux system audio capture.</p>
+      </description>
+    </release>
+  </releases>
   <content_rating type="oars-1.1"/>
 </component>

@@ -125,23 +125,29 @@ Download the package for your `x86_64` system from the [latest GitHub Release](h
   chmod +x Freefall-*-x86_64.AppImage
   ./Freefall-*-x86_64.AppImage
   ```
-- **Arch Linux (AUR `freefall-bin`)**. The `freefall-*-aur.tar.gz` archive contains a `PKGBUILD` and `.SRCINFO` targeting the release tarball.
+- **Arch Linux (AUR `freefall-bin`)**: The `freefall-*-aur.tar.gz` archive contains a `PKGBUILD` and `.SRCINFO` targeting the release tarball (`freefall-*-linux-x86_64.tar.gz`), including desktop entry, SVG/PNG icons, and AppStream metadata.
 - **Nix Flake**:
   ```sh
   nix run github:colonelpanic8/freefall -- --mode linux --bar
   ```
 
-### Prebuilt Windows binaries
+### Prebuilt Windows installer & packages
 
-Extract `freefall-*-windows-x86_64.zip` and double-click `freefall.exe` to open the control bar. Keep `freefall-rtc.exe` in the same folder for audio and video.
+Windows releases statically link the Microsoft Visual C++ runtime (`+crt-static`), so no separate Visual C++ Redistributable (`VCRUNTIME140.dll`) installation is required.
 
-You can also launch the control bar from PowerShell:
+- **Windows installer (recommended, `Freefall-*-x86_64-setup.exe`)**: Double-click to install for your user (no administrator prompt required) or choose all-users installation. Bundles `freefall.exe` and `freefall-rtc.exe`, creates a Start Menu shortcut, registers `App Paths`, and optionally adds `freefall` to `PATH`. Silent installs support `/VERYSILENT /CURRENTUSER` or `/VERYSILENT /ALLUSERS`.
+- **Scoop**:
+  ```powershell
+  scoop install https://github.com/colonelpanic8/freefall/releases/latest/download/freefall.json
+  ```
+  Installs the portable archive, shims `freefall.exe` onto `PATH` (keeping `freefall-rtc.exe` alongside it), and creates a Start Menu shortcut.
+- **WinGet manifests (`freefall-*-winget.zip`)**: Each release attaches ready-to-validate multi-file WinGet manifests (`colonelpanic8.Freefall`) targeting both per-user and per-machine scopes of the Inno Setup installer.
+- **Portable `.zip` (`freefall-*-windows-x86_64.zip`)**: Extract and double-click `freefall.exe` to open the control bar (keep `freefall-rtc.exe` in the same folder). Or launch from PowerShell:
+  ```powershell
+  .\freefall.exe --mode windows --bar
+  ```
 
-```powershell
-.\freefall.exe --mode windows --bar
-```
-
-If Windows reports that `VCRUNTIME140.dll` is missing, install the [Microsoft Visual C++ Redistributable for x64](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/).
+Verify any downloaded release artifact against the attached `SHA256SUMS` file (`sha256sum -c SHA256SUMS` on Linux or `Get-FileHash` on Windows).
 
 The [release workflow](.github/workflows/release.yml) publishes automatically when a push to `main` contains a new version in `Cargo.toml`. It creates the version tag and uploads the packages and `SHA256SUMS` to GitHub Releases.
 
@@ -195,10 +201,10 @@ Install Rust (`x86_64-pc-windows-msvc`), Visual Studio C++ Build Tools, CMake, N
 ```powershell
 pwsh -File scripts\prepare-deps.ps1
 $env:CMAKE_POLICY_VERSION_MINIMUM = "3.5"
-cargo build --release --locked --bin freefall --bin freefall-rtc
+cargo build --release --locked --target x86_64-pc-windows-msvc --bin freefall --bin freefall-rtc
 ```
 
-Keep `freefall-rtc.exe` next to `freefall.exe`.
+[`.cargo/config.toml`](.cargo/config.toml) enables static MSVC CRT linking (`+crt-static`) for `x86_64-pc-windows-msvc` so the resulting binaries do not require the Visual C++ Redistributable. Keep `freefall-rtc.exe` next to `freefall.exe`.
 
 ---
 

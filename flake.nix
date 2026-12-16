@@ -1,5 +1,5 @@
 {
-  description = "Unofficial Linux/Android WebRTC proof-of-concept client for OpenAI Skydive";
+  description = "Unofficial Linux, Windows, and Android WebRTC client for OpenAI Skydive";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -45,6 +45,7 @@
           libxkbcommon
           wayland
           libx11
+          libxcb
           libxcursor
           libxi
           libxrandr
@@ -93,7 +94,13 @@
               --prefix PATH : "${pkgs.lib.makeBinPath runtimeTools}" \
               --suffix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath uiLibs}"
           '';
-          meta.mainProgram = "freefall";
+          meta = {
+            description = manifest.description;
+            homepage = "https://github.com/colonelpanic8/freefall";
+            license = pkgs.lib.licenses.mit;
+            mainProgram = "freefall";
+            platforms = pkgs.lib.platforms.linux;
+          };
         };
         devPackages =
           [
@@ -115,6 +122,7 @@
         '';
       in {
         packages.default = freefall;
+        packages.freefall = freefall;
         packages.freefall-rtc = freefall // {meta = freefall.meta // {mainProgram = "freefall-rtc";};};
 
         devShells =
