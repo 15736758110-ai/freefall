@@ -222,6 +222,10 @@ freefall.exe --mode windows --bar
 - On X11 the bar starts unpinned. **Settings → General → Keep on top** lasts until exit and appears on window managers advertising `_NET_WM_STATE_ABOVE`. While disconnected, **Save bar defaults** copies the current monitors, Mic, Wake, and Overlay into `config.toml`. Saving Wake on starts the listener on the next launch. Explicit launch flags still take priority.
 - Pass `--bar-theme dark` for dark mode (or switch live in **Settings**).
 
+Add `--idle-timeout 180` to disconnect after three minutes of inactivity and leave the bar ready to reconnect. The timer starts when the session connects. Speech in either direction, input in the bar, messages and Skydive actions restart it. The countdown pauses while an action runs. Screen updates, shared system audio and wait commands do not extend the session. Speech detection runs locally on existing audio streams and works with Wake off.
+
+The idle timer is disabled by default. If you also set `--timeout`, it still limits the total session length.
+
 ### 3. Run from the terminal with voice and text (`--mic --interactive`)
 
 ```sh

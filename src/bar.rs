@@ -557,6 +557,7 @@ impl DiagnosticsState {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum BarAction {
+    BarInput,
     Connect {
         prompt: Option<String>,
         mic: bool,
@@ -2808,6 +2809,11 @@ fn spawn_driver(
                                 w.set_phase(WakePhase::Standby);
                             }
                         }
+                        BarAction::BarInput => {
+                            if let Some(session) = &active {
+                                let _ = session.control.try_send(ControlCommand::BarInput);
+                            }
+                        }
                         BarAction::SendText(text) => {
                             if let Some(session) = &active
                                 && session
@@ -3323,6 +3329,24 @@ fn spawn_driver(
     })
 }
 
+const BAR_INPUT_THROTTLE: Duration = Duration::from_millis(250);
+
+fn should_emit_bar_input(
+    connection: ConnectionState,
+    idle_timeout: Option<u32>,
+    last: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    if idle_timeout.is_none() || connection != ConnectionState::Connected {
+        return false;
+    }
+    if last.is_some_and(|prev| now.saturating_duration_since(prev) < BAR_INPUT_THROTTLE) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
 struct BarApp {
     state: BarState,
     palette: Palette,
@@ -3342,6 +3366,7 @@ struct BarApp {
     mic_smoother: MicLevelSmoother,
     last_confirm_id: Option<String>,
     copied_until: Option<(&'static str, Instant)>,
+    last_bar_input: Option<Instant>,
 }
 
 impl BarApp {
@@ -3395,6 +3420,7 @@ impl BarApp {
             mic_smoother: MicLevelSmoother::default(),
             last_confirm_id: None,
             copied_until: None,
+            last_bar_input: None,
         }
     }
 
@@ -6918,6 +6944,30 @@ impl eframe::App for BarApp {
         }
         self.drain_events(ctx);
 
+        if self.state.base_opts.idle_timeout.is_some()
+            && self.state.connection == ConnectionState::Connected
+            && ctx.input(|i| {
+                i.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Text(_)
+                            | egui::Event::Paste(_)
+                            | egui::Event::Key { pressed: true, .. }
+                            | egui::Event::PointerButton { pressed: true, .. }
+                            | egui::Event::MouseWheel { .. }
+                    )
+                })
+            })
+            && should_emit_bar_input(
+                self.state.connection,
+                self.state.base_opts.idle_timeout,
+                &mut self.last_bar_input,
+                Instant::now(),
+            )
+        {
+            self.dispatch(BarAction::BarInput);
+        }
+
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             match self.state.close_behavior(self.tray.is_available()) {
                 CloseBehavior::HideToTray => {
@@ -9817,5 +9867,69 @@ mod tests {
         assert!(quit.quit);
         assert_eq!(quit.action, Some(BarAction::Shutdown));
         Ok(())
+    }
+
+    #[test]
+    fn bar_input_only_emits_while_connected_and_is_throttled() {
+        let t0 = Instant::now();
+        let mut last = None;
+
+        assert!(!should_emit_bar_input(
+            ConnectionState::Connected,
+            None,
+            &mut last,
+            t0
+        ));
+        assert!(!should_emit_bar_input(
+            ConnectionState::Disconnected,
+            Some(180),
+            &mut last,
+            t0
+        ));
+        assert!(!should_emit_bar_input(
+            ConnectionState::Connecting,
+            Some(180),
+            &mut last,
+            t0
+        ));
+        assert!(should_emit_bar_input(
+            ConnectionState::Connected,
+            Some(180),
+            &mut last,
+            t0
+        ));
+        assert!(!should_emit_bar_input(
+            ConnectionState::Connected,
+            Some(180),
+            &mut last,
+            t0 + Duration::from_millis(100)
+        ));
+        assert!(should_emit_bar_input(
+            ConnectionState::Connected,
+            Some(180),
+            &mut last,
+            t0 + BAR_INPUT_THROTTLE
+        ));
+    }
+
+    #[test]
+    fn idle_timeout_status_remains_visible_after_disconnect() {
+        let opts = Options::parse_from(["freefall", "--bar", "--idle-timeout", "180"]);
+        let mut state = BarState::new(opts);
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        state.apply_event(SessionEvent::Status {
+            text: "Disconnected after 180s of inactivity".into(),
+            tone: Tone::Info,
+        });
+        state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+
+        assert_eq!(state.connection, ConnectionState::Disconnected);
+        assert_eq!(state.status_line, "Disconnected after 180s of inactivity");
+        assert!(
+            state
+                .logs
+                .iter()
+                .any(|entry| entry.text == "Disconnected after 180s of inactivity")
+        );
     }
 }

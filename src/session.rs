@@ -269,6 +269,7 @@ impl Drop for ConfirmGuard<'_> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlCommand {
+    BarInput,
     SubmitText(String),
     PlannerReview(ReviewChange),
     UpdateSessionContext(String),
@@ -451,6 +452,8 @@ pub struct Peer {
 
 pub struct Session<'a> {
     opts: &'a Options,
+    // None while the serial command executor is busy.
+    last_activity: Mutex<Option<tokio::time::Instant>>,
     trace: &'a Trace,
     start: Instant,
     outgoing: mpsc::Sender<Packet>,
@@ -482,6 +485,7 @@ pub fn pair<'a>(
     });
     let session = Session {
         opts,
+        last_activity: Mutex::new(Some(tokio::time::Instant::now())),
         trace,
         start: Instant::now(),
         outgoing,
@@ -536,6 +540,43 @@ pub(crate) fn clear_speech(transport: Transport) {
 }
 
 impl Session<'_> {
+    fn touch(&self) {
+        if self.opts.idle_timeout.is_some()
+            && let Some(last) = self.last_activity.lock().unwrap().as_mut()
+        {
+            *last = tokio::time::Instant::now();
+        }
+    }
+
+    fn set_working(&self, working: bool) {
+        *self.last_activity.lock().unwrap() = (!working).then(tokio::time::Instant::now);
+    }
+
+    // This future belongs to just one session. Returning uses the ordinary
+    // disconnect path, including release of held input and the desktop overlay.
+    async fn idle_disconnect(&self) -> Result<()> {
+        let Some(seconds) = self.opts.idle_timeout else {
+            return std::future::pending().await;
+        };
+        self.ready.subscribe().wait_for(|ready| *ready).await?;
+        self.touch();
+        let limit = Duration::from_secs(u64::from(seconds));
+        loop {
+            let last = *self.last_activity.lock().unwrap();
+            let deadline = last.unwrap_or_else(tokio::time::Instant::now) + limit;
+            if deadline <= tokio::time::Instant::now() {
+                let reason = format!("Disconnected after {seconds}s of inactivity");
+                self.disconnected(&reason);
+                self.notify(SessionEvent::Status {
+                    text: reason,
+                    tone: Tone::Info,
+                });
+                return Ok(());
+            }
+            tokio::time::sleep_until(deadline).await;
+        }
+    }
+
     pub fn with_observer(mut self, observer: mpsc::UnboundedSender<SessionEvent>) -> Self {
         self.observer = Some(observer);
         self
@@ -591,6 +632,9 @@ impl Session<'_> {
     }
 
     fn send_event(&self, permit: mpsc::Permit<'_, Packet>, event: Value) {
+        if event["type"] == "input.text.append" {
+            self.touch();
+        }
         self.trace.record("out", &event);
         permit.send(Packet::Json(json!({"kind":"dc_send","event":event})));
     }
@@ -670,6 +714,7 @@ impl Session<'_> {
         let mut batch_seq: u64 = 0;
         while let Some(StampedPacket { packet, ingress }) = input.recv().await {
             match packet["kind"].as_str().unwrap_or_default() {
+                "voice_activity" => self.touch(),
                 "stats" => stats(self.trace, &packet),
                 "mic_level" => {
                     if let Some(level) = packet["level"].as_f64() {
@@ -756,6 +801,17 @@ impl Session<'_> {
                     let kind = event["type"].as_str().context("Missing event type")?;
                     if kind == "telemetry.frame" {
                         continue;
+                    }
+                    if matches!(
+                        kind,
+                        "computer.label.updated"
+                            | "annotations.clear"
+                            | "input.accepted"
+                            | "computer.safety.started"
+                            | "computer.safety.finished"
+                            | "computer.confirm.cancel"
+                    ) {
+                        self.touch();
                     }
                     let elapsed = self.start.elapsed().as_secs_f64();
                     println!(
@@ -1039,14 +1095,21 @@ impl Session<'_> {
                     for (idx, update) in updates.iter().enumerate() {
                         if update["op"] != "ready" {
                             // A streamed command can span a change of directive.
-                            if self.planner.is_some()
+                            // Deltas may omit the command type, including for waits.
+                            if (self.planner.is_some() || self.opts.idle_timeout.is_some())
                                 && matches!(update["op"].as_str(), Some("begin" | "delta"))
                                 && let Some(id) = update["command_id"].as_str()
                                 && !executed.contains(id)
                             {
-                                streaming
+                                let (_, active) = streaming
                                     .entry(id.to_owned())
-                                    .or_insert_with(|| directive.clone());
+                                    .or_insert_with(|| (directive.clone(), false));
+                                if let Some(kind) = update["command"]["type"].as_str() {
+                                    *active = !matches!(kind, "computer.wait" | "computer.sleep");
+                                }
+                                if *active {
+                                    self.touch();
+                                }
                             }
                             continue;
                         }
@@ -1056,10 +1119,16 @@ impl Session<'_> {
                         if !executed.insert(id.to_owned()) {
                             continue;
                         }
-                        let superseded =
-                            streaming.remove(id).is_some_and(|start| start != directive);
+                        let superseded = streaming
+                            .remove(id)
+                            .is_some_and(|(start, _)| start != directive);
                         let cmd = &update["command"];
                         let kind = cmd["type"].as_str().unwrap_or_default();
+                        let working = self.opts.idle_timeout.is_some()
+                            && !matches!(kind, "computer.wait" | "computer.sleep");
+                        if working {
+                            self.set_working(true);
+                        }
                         stop |= matches!(kind, "computer.stop" | "computer.hangup");
                         let reply = ink::is_reply(cmd);
                         let speech = if ink::is_drawing(kind) {
@@ -1123,6 +1192,9 @@ impl Session<'_> {
                         } else {
                             authorized.map(|_| false)
                         };
+                        if working {
+                            self.set_working(false);
+                        }
                         results.push(protocol::result(id, self.start, result.is_ok()));
                         if !superseded && let Some(planner) = &self.planner {
                             let reply_text = if reply { cmd["text"].as_str() } else { None };
@@ -1332,7 +1404,9 @@ impl Session<'_> {
     ) -> Result<()> {
         let mut ready = self.ready.subscribe();
         while let Some(command) = commands.recv().await {
+            self.touch();
             match command {
+                ControlCommand::BarInput => {}
                 ControlCommand::Disconnect => break,
                 ControlCommand::Mic(enabled) => {
                     self.send(json!({"kind":"mic","enabled":enabled})).await?;
@@ -1495,6 +1569,7 @@ impl Session<'_> {
             result = self.frames() => result,
             Some(result) = futures_util::future::OptionFuture::from(planning) => result,
             result = self.startup(), if self.opts.transport()==Transport::Rust => result,
+            result = self.idle_disconnect(), if self.opts.idle_timeout.is_some() => result,
             result = self.terminal(renderer), if self.opts.interactive => result,
             result = control_fut, if has_control => result,
         }
@@ -2321,6 +2396,133 @@ mod tests {
             assert!(matches!(events.try_recv()?, SessionEvent::Log(msg) if msg == expected));
             assert!(events.try_recv().is_err());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_disconnects_with_frames_still_flowing() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--bar", "--idle-timeout", "1"]);
+        assert!(opts.limit().is_none());
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
+        let (tx, mut logs) = mpsc::unbounded_channel();
+        let session = session.with_observer(tx);
+        let driver = async {
+            receive(&peer, json!({"type":"session.created"})).await?;
+            let mut frames = 0;
+            while let Some(packet) = peer.outgoing.recv().await {
+                if let Packet::Frame(_, sent) = packet {
+                    sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+                    frames += 1;
+                }
+            }
+            assert!(frames > 0);
+            Ok::<(), anyhow::Error>(())
+        };
+        let start = Instant::now();
+        timeout(Duration::from_secs(4), async {
+            tokio::try_join!(session.run(&mut backend, events), driver)
+        })
+        .await??;
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        assert!(
+            std::iter::from_fn(|| logs.try_recv().ok()).any(|ev| matches!(
+                ev,
+                SessionEvent::Status { text, tone: Tone::Info } if text.contains("inactivity")
+            ))
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_timeout_restarts_only_for_session_activity() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--bar", "--idle-timeout", "180"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let (session, events, peer) = pair(&opts, &trace, &backend.capture);
+        let (commands, work) = mpsc::channel(8);
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(8);
+        let renderer = backend.renderer.clone();
+        let screen = backend.screen;
+        let run = async {
+            tokio::select! {
+                result = session.receive(events, commands) => result,
+                result = session.control(ctrl_rx, renderer, screen) => result,
+                result = session.commands(&mut backend, work, true) => result,
+                result = session.idle_disconnect() => result,
+            }
+        };
+        tokio::pin!(run);
+        // Waiting for a connection must not eat into the first idle period.
+        assert!(timeout(Duration::from_secs(200), &mut run).await.is_err());
+        let pause = Duration::from_secs(179);
+        receive(&peer, json!({"type":"session.created"})).await?;
+        assert!(timeout(pause, &mut run).await.is_err());
+        // An action can span multiple idle periods. Count from its completion.
+        session.set_working(true);
+        session.touch();
+        assert!(timeout(Duration::from_secs(400), &mut run).await.is_err());
+        session.set_working(false);
+        assert!(timeout(pause, &mut run).await.is_err());
+        peer.incoming.send(json!({"kind":"voice_activity"})).await?;
+        assert!(timeout(pause, &mut run).await.is_err());
+        ctrl_tx.send(ControlCommand::BarInput).await?;
+        assert!(timeout(pause, &mut run).await.is_err());
+        ctrl_tx
+            .send(ControlCommand::SubmitText("Hello".into()))
+            .await?;
+        assert!(timeout(pause, &mut run).await.is_err());
+        receive(
+            &peer,
+            json!({"type":"computer.commands","updates":[
+                {"op":"begin","command_id":"a","command":{"type":"computer.move"}}
+            ]}),
+        )
+        .await?;
+        assert!(timeout(pause, &mut run).await.is_err());
+        receive(
+            &peer,
+            json!({"type":"computer.commands","updates":[{"op":"delta","command_id":"a"}]}),
+        )
+        .await?;
+        assert!(timeout(pause, &mut run).await.is_err());
+        receive(
+            &peer,
+            json!({"type":"computer.commands","updates":[
+                {"op":"ready","command_id":"a","command":{"type":"computer.move","x":10,"y":20}}
+            ]}),
+        )
+        .await?;
+        assert!(timeout(pause, &mut run).await.is_err());
+        receive(&peer, json!({"type":"computer.safety.started"})).await?;
+        assert!(timeout(pause, &mut run).await.is_err());
+        receive(
+            &peer,
+            json!({"type":"computer.safety.finished","outcome":"allowed"}),
+        )
+        .await?;
+        assert!(timeout(pause, &mut run).await.is_err());
+        receive(&peer, json!({"type":"computer.confirm.cancel"})).await?;
+        assert!(timeout(pause, &mut run).await.is_err());
+        peer.incoming
+            .send(json!({"kind":"stats","audio_tx":123}))
+            .await?;
+        peer.incoming
+            .send(json!({"kind":"mic_level","level":0.2}))
+            .await?;
+        receive(&peer, json!({"type":"telemetry.frame"})).await?;
+        receive(
+            &peer,
+            json!({"type":"computer.commands","updates":[
+                {"op":"begin","command_id":"b","command":{"type":"computer.wait"}},
+                {"op":"delta","command_id":"b"},
+                {"op":"ready","command_id":"b","command":{"type":"computer.wait","ms":10}}
+            ]}),
+        )
+        .await?;
+        timeout(Duration::from_secs(2), &mut run).await??;
+        assert!(session.disconnected.load(Ordering::Acquire));
         Ok(())
     }
 
