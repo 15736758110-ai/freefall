@@ -50,6 +50,28 @@ object ScreenPrimitives {
         gestureMs = durationMs.toLong(),
     )
 
+    fun pinch(
+        startA: ScreenPoint,
+        endA: ScreenPoint,
+        startB: ScreenPoint,
+        endB: ScreenPoint,
+        durationMs: Int,
+    ) = PortalCommand(
+        "pinch",
+        buildJsonObject {
+            put("startAX", startA.x)
+            put("startAY", startA.y)
+            put("endAX", endA.x)
+            put("endAY", endA.y)
+            put("startBX", startB.x)
+            put("startBY", startB.y)
+            put("endBX", endB.x)
+            put("endBY", endB.y)
+            put("duration", durationMs)
+        },
+        gestureMs = durationMs.toLong(),
+    )
+
     fun global(id: Int) = PortalCommand("global", buildJsonObject { put("action", id) })
 
     fun key(code: Int) = PortalCommand("keyboard/key", buildJsonObject { put("key_code", code) })

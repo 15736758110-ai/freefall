@@ -263,6 +263,11 @@ internal class FreefallHudOverlay(
                 is InputVisual.Swipe -> {
                     segmentIntersectsRect(visual.start.x, visual.start.y, visual.end.x, visual.end.y, expanded)
                 }
+
+                is InputVisual.Pinch -> {
+                    segmentIntersectsRect(visual.startA.x, visual.startA.y, visual.endA.x, visual.endA.y, expanded) ||
+                        segmentIntersectsRect(visual.startB.x, visual.startB.y, visual.endB.x, visual.endB.y, expanded)
+                }
             }
         if (!conflict) return
         val p = params ?: return
@@ -279,11 +284,13 @@ internal class FreefallHudOverlay(
             when (visual) {
                 is InputVisual.Tap -> visual.at.y
                 is InputVisual.Swipe -> minOf(visual.start.y, visual.end.y)
+                is InputVisual.Pinch -> minOf(visual.startA.y, visual.endA.y, visual.startB.y, visual.endB.y)
             }
         val targetMaxY =
             when (visual) {
                 is InputVisual.Tap -> visual.at.y
                 is InputVisual.Swipe -> maxOf(visual.start.y, visual.end.y)
+                is InputVisual.Pinch -> maxOf(visual.startA.y, visual.endA.y, visual.startB.y, visual.endB.y)
             }
         val aboveY = targetMinY - pad - hudHeight
         val belowY = targetMaxY + pad

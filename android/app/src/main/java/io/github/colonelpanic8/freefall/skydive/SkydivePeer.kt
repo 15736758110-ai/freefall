@@ -137,6 +137,7 @@ internal class SkydivePeer(
         signaler: SkydiveSignaler,
         goal: String,
         display: SkydiveDisplay,
+        supportsPinch: Boolean = false,
     ) {
         connection.setAudioPlayout(false)
         listen(false)
@@ -203,7 +204,7 @@ internal class SkydivePeer(
         applyDescription { connection.setLocalDescription(it, offer) }
         withTimeoutOrNull(4_000) { gathered.await() }
         val sdp = connection.localDescription?.description ?: throw SkydiveFailure("WebRTC did not produce a screen offer.")
-        val answer = signaler.answer(sdp, goal, display)
+        val answer = signaler.answer(sdp, goal, display, supportsPinch)
         applyDescription { connection.setRemoteDescription(it, SessionDescription(SessionDescription.Type.ANSWER, answer)) }
         withTimeout(45_000) {
             opened.await()

@@ -43,7 +43,7 @@ class ShizukuControlHost(
             .daemon(false)
             .processNameSuffix("device_control")
             .tag("freefall-device-control")
-            .version(1)
+            .version(2)
 
     private val permissionListener =
         rikka.shizuku.Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->

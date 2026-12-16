@@ -137,7 +137,7 @@ class SkydiveAgent(
                     report = onProgress
                     startNanos = nanoTime()
                     progress(SessionPhase.CONNECTING, "Connecting to the phone screen…")
-                    commands = SkydiveCommands(session.connect(goal))
+                    commands = SkydiveCommands(session.connect(goal), supportsPinch = session.supportsPinch)
                     connected = true
                     progress(SessionPhase.LISTENING, idle)
                     coroutineScope {
@@ -349,7 +349,7 @@ class SkydiveAgent(
             var output: String? = null
             var succeeded = false
             val type = command.str("type").orEmpty()
-            val needsFrame = type in POINTER_COMMANDS
+            val needsFrame = type in POINTER_COMMANDS || commands.isLocalGesture(command)
             val ready = !needsFrame || (fresh && previousEffects == effects)
             val drawing = type.isSkydiveDrawing()
             val current =
@@ -495,7 +495,7 @@ class SkydiveAgent(
             steps +=
                 PhoneActionStep(
                     number = steps.size + 1,
-                    kind = type.removePrefix("computer."),
+                    kind = action.kind ?: type.removePrefix("computer."),
                     detail = action.detail,
                     status = status,
                     durationMs = (nanoTime() - before) / 1_000_000,

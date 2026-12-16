@@ -42,4 +42,43 @@ object SkydivePrompts {
 
     const val LIVE_SILENT =
         "You cannot draw on this screen or show the user a reply, so respond only by acting on the phone."
+
+    const val LIVE_PINCH =
+        "Freefall has local @ff pinch-to-zoom commands. To zoom, send the exact @ff phrase in one " +
+            "computer.text action. Freefall intercepts it regardless of focus; do not tap a text " +
+            "field or press Enter. Check the next frame after each zoom:\n" +
+            "@ff zoom in = pinch to zoom in at the center of the screen\n" +
+            "@ff zoom out = pinch to zoom out at the center of the screen\n" +
+            "@ff zoom in x,y = pinch to zoom in centered at image pixels x,y\n" +
+            "@ff zoom out x,y = pinch to zoom out centered at image pixels x,y\n" +
+            "Optionally append small or large for a smaller or larger zoom (for example: @ff zoom in 320,540 large)."
+
+    fun context(
+        display: SkydiveDisplay,
+        replies: SkydiveSignaling.Replies,
+        supportsPinch: Boolean,
+    ): String {
+        val base =
+            LIVE_BASE
+                .replace("{width}", display.width.toString())
+                .replace("{height}", display.height.toString())
+        val replyInstruction =
+            if (supportsPinch) {
+                replies.instruction
+                    .replace(
+                        "Use computer.text only for typing into an app.",
+                        "Use computer.text only for typing into an app or sending a @ff command.",
+                    ).replace(
+                        "Use computer.text only for typing into the current app.",
+                        "Use computer.text only for typing into the current app or sending a @ff command.",
+                    )
+            } else {
+                replies.instruction
+            }
+        return if (supportsPinch) {
+            "$base\n$replyInstruction\n$LIVE_PINCH"
+        } else {
+            "$base\n$replyInstruction"
+        }
+    }
 }

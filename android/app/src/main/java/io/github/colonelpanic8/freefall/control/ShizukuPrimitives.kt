@@ -20,6 +20,7 @@ import kotlinx.serialization.json.jsonPrimitive
 internal object ShizukuPrimitives {
     private const val TAP_MILLIS = 50L
     private const val FRAME_MILLIS = 16L
+    private const val PINCH_SETTLE_MILLIS = 32L
     private val allowedGlobals = setOf(1, 2, 4, 8)
     private val allowedKeys =
         setOf(
@@ -53,6 +54,23 @@ internal object ShizukuPrimitives {
                 val duration = params.int("duration").toLong()
                 require(duration in 1..2_000) { "Invalid swipe duration" }
                 gesture(automation, params.int("startX"), params.int("startY"), params.int("endX"), params.int("endY"), duration)
+            }
+
+            "pinch" -> {
+                val duration = params.int("duration").toLong()
+                require(duration in 1..2_000) { "Invalid pinch duration" }
+                pinch(
+                    automation,
+                    params.int("startAX"),
+                    params.int("startAY"),
+                    params.int("endAX"),
+                    params.int("endAY"),
+                    params.int("startBX"),
+                    params.int("startBY"),
+                    params.int("endBX"),
+                    params.int("endBY"),
+                    duration,
+                )
             }
 
             "global" -> {
@@ -114,6 +132,166 @@ internal object ShizukuPrimitives {
             throw Failure("the gesture was only partly delivered")
         }
     }
+
+    private fun pinch(
+        automation: UiAutomation,
+        startAX: Int,
+        startAY: Int,
+        endAX: Int,
+        endAY: Int,
+        startBX: Int,
+        startBY: Int,
+        endBX: Int,
+        endBY: Int,
+        durationMillis: Long,
+    ) {
+        val propA =
+            MotionEvent.PointerProperties().apply {
+                id = 0
+                toolType = MotionEvent.TOOL_TYPE_FINGER
+            }
+        val propB =
+            MotionEvent.PointerProperties().apply {
+                id = 1
+                toolType = MotionEvent.TOOL_TYPE_FINGER
+            }
+        val oneProp = arrayOf(propA)
+        val twoProps = arrayOf(propA, propB)
+        var ax = startAX.toFloat()
+        var ay = startAY.toFloat()
+        var bx = startBX.toFloat()
+        var by = startBY.toFloat()
+        var activePointers = 0
+        val downTime = SystemClock.uptimeMillis()
+        if (!inject(automation, multiMotion(downTime, downTime, MotionEvent.ACTION_DOWN, oneProp, arrayOf(pointerCoords(ax, ay))))) {
+            throw Failure("touch was not accepted")
+        }
+        activePointers = 1
+        try {
+            SystemClock.sleep(FRAME_MILLIS)
+            val pointerDown = MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+            check(
+                inject(
+                    automation,
+                    multiMotion(
+                        downTime,
+                        SystemClock.uptimeMillis(),
+                        pointerDown,
+                        twoProps,
+                        arrayOf(pointerCoords(ax, ay), pointerCoords(bx, by)),
+                    ),
+                ),
+            )
+            activePointers = 2
+            val moveStart = SystemClock.uptimeMillis()
+            val steps = (durationMillis / FRAME_MILLIS).coerceAtLeast(1)
+            for (step in 1..steps) {
+                val due = moveStart + durationMillis * step / steps
+                SystemClock.sleep((due - SystemClock.uptimeMillis()).coerceAtLeast(0))
+                val fraction = step.toFloat() / steps
+                ax = startAX + (endAX - startAX) * fraction
+                ay = startAY + (endAY - startAY) * fraction
+                bx = startBX + (endBX - startBX) * fraction
+                by = startBY + (endBY - startBY) * fraction
+                check(
+                    inject(
+                        automation,
+                        multiMotion(
+                            downTime,
+                            SystemClock.uptimeMillis(),
+                            MotionEvent.ACTION_MOVE,
+                            twoProps,
+                            arrayOf(pointerCoords(ax, ay), pointerCoords(bx, by)),
+                        ),
+                    ),
+                )
+            }
+            // Hold briefly at the end coordinates so velocity trackers see near-zero release velocity.
+            SystemClock.sleep(PINCH_SETTLE_MILLIS)
+            check(
+                inject(
+                    automation,
+                    multiMotion(
+                        downTime,
+                        SystemClock.uptimeMillis(),
+                        MotionEvent.ACTION_MOVE,
+                        twoProps,
+                        arrayOf(pointerCoords(ax, ay), pointerCoords(bx, by)),
+                    ),
+                ),
+            )
+            val pointerUp = MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+            check(
+                inject(
+                    automation,
+                    multiMotion(
+                        downTime,
+                        SystemClock.uptimeMillis(),
+                        pointerUp,
+                        twoProps,
+                        arrayOf(pointerCoords(ax, ay), pointerCoords(bx, by)),
+                    ),
+                ),
+            )
+            activePointers = 1
+            SystemClock.sleep(FRAME_MILLIS)
+            check(
+                inject(
+                    automation,
+                    multiMotion(
+                        downTime,
+                        SystemClock.uptimeMillis(),
+                        MotionEvent.ACTION_UP,
+                        oneProp,
+                        arrayOf(pointerCoords(ax, ay)),
+                    ),
+                ),
+            )
+        } catch (_: Exception) {
+            val cancelProps = if (activePointers >= 2) twoProps else oneProp
+            val cancelCoords =
+                if (activePointers >= 2) {
+                    arrayOf(pointerCoords(ax, ay), pointerCoords(bx, by))
+                } else {
+                    arrayOf(pointerCoords(ax, ay))
+                }
+            inject(automation, multiMotion(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, cancelProps, cancelCoords))
+            throw Failure("the pinch gesture was only partly delivered")
+        }
+    }
+
+    private fun pointerCoords(
+        x: Float,
+        y: Float,
+    ) = MotionEvent.PointerCoords().apply {
+        this.x = x
+        this.y = y
+        pressure = 1f
+        size = 1f
+    }
+
+    private fun multiMotion(
+        downTime: Long,
+        eventTime: Long,
+        action: Int,
+        properties: Array<MotionEvent.PointerProperties>,
+        coords: Array<MotionEvent.PointerCoords>,
+    ) = MotionEvent.obtain(
+        downTime,
+        eventTime,
+        action,
+        properties.size,
+        properties,
+        coords,
+        0,
+        0,
+        1f,
+        1f,
+        0,
+        0,
+        InputDevice.SOURCE_TOUCHSCREEN,
+        0,
+    )
 
     private fun motion(
         downTime: Long,

@@ -21,6 +21,7 @@ fun interface SkydiveSignaler {
         offer: String,
         goal: String,
         display: SkydiveDisplay,
+        supportsPinch: Boolean,
     ): String
 }
 
@@ -36,12 +37,24 @@ sealed interface InputVisual {
         val end: ScreenPoint,
         val durationMs: Int,
     ) : InputVisual
+
+    data class Pinch(
+        val startA: ScreenPoint,
+        val endA: ScreenPoint,
+        val startB: ScreenPoint,
+        val endB: ScreenPoint,
+        val durationMs: Int,
+        val zoomIn: Boolean,
+    ) : InputVisual
 }
 
 /** A live Skydive screen session. */
 interface SkydiveSession {
     val backend: String
     val events: ReceiveChannel<String>
+
+    /** Whether the active control route supports local @ff pinch-to-zoom gestures. */
+    val supportsPinch: Boolean get() = false
 
     /** Why the user cannot be heard, or null while the microphone is streaming. */
     val microphoneProblem: String? get() = "This session has no microphone."

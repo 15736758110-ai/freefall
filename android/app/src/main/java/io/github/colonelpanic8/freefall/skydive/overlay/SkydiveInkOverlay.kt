@@ -437,6 +437,10 @@ internal class SkydiveInkOverlay(
                             is InputVisual.Swipe -> {
                                 drawSwipe(canvas, visual, elapsed)
                             }
+
+                            is InputVisual.Pinch -> {
+                                drawPinch(canvas, visual, elapsed)
+                            }
                         }
                     }
                 if (alive) anyAlive = true else iterator.remove()
@@ -450,21 +454,35 @@ internal class SkydiveInkOverlay(
             elapsed: Long,
         ): Boolean {
             if (elapsed >= 300L) return false
-            val (sx, sy) =
+            val points =
                 when (visual) {
-                    is InputVisual.Tap -> visual.at.x.toFloat() to visual.at.y.toFloat()
-                    is InputVisual.Swipe -> visual.end.x.toFloat() to visual.end.y.toFloat()
+                    is InputVisual.Tap -> {
+                        listOf(visual.at.x.toFloat() to visual.at.y.toFloat())
+                    }
+
+                    is InputVisual.Swipe -> {
+                        listOf(visual.end.x.toFloat() to visual.end.y.toFloat())
+                    }
+
+                    is InputVisual.Pinch -> {
+                        listOf(
+                            visual.endA.x.toFloat() to visual.endA.y.toFloat(),
+                            visual.endB.x.toFloat() to visual.endB.y.toFloat(),
+                        )
+                    }
                 }
-            val x = sx - position[0]
-            val y = sy - position[1]
             feedbackPaint.shader = null
-            feedbackPaint.style = Paint.Style.STROKE
-            feedbackPaint.strokeWidth = dpF(3f)
-            feedbackPaint.color = OverlayPalette.FEEDBACK_RING
-            canvas.drawCircle(x, y, dpF(20f), feedbackPaint)
-            feedbackPaint.style = Paint.Style.FILL
-            feedbackPaint.color = OverlayPalette.FEEDBACK_DOT
-            canvas.drawCircle(x, y, dpF(7f), feedbackPaint)
+            for ((sx, sy) in points) {
+                val x = sx - position[0]
+                val y = sy - position[1]
+                feedbackPaint.style = Paint.Style.STROKE
+                feedbackPaint.strokeWidth = dpF(3f)
+                feedbackPaint.color = OverlayPalette.FEEDBACK_RING
+                canvas.drawCircle(x, y, dpF(20f), feedbackPaint)
+                feedbackPaint.style = Paint.Style.FILL
+                feedbackPaint.color = OverlayPalette.FEEDBACK_DOT
+                canvas.drawCircle(x, y, dpF(7f), feedbackPaint)
+            }
             return true
         }
 
@@ -531,6 +549,16 @@ internal class SkydiveInkOverlay(
                 return true
             }
             return drawTapRipple(canvas, tap.at.x.toFloat(), tap.at.y.toFloat(), elapsed - pressMs)
+        }
+
+        private fun drawPinch(
+            canvas: Canvas,
+            pinch: InputVisual.Pinch,
+            elapsed: Long,
+        ): Boolean {
+            val a = drawSwipe(canvas, InputVisual.Swipe(pinch.startA, pinch.endA, pinch.durationMs), elapsed)
+            val b = drawSwipe(canvas, InputVisual.Swipe(pinch.startB, pinch.endB, pinch.durationMs), elapsed)
+            return a || b
         }
 
         private fun drawSwipe(

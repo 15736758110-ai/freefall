@@ -50,6 +50,7 @@ class SkydiveSignaling(
         offer: String,
         goal: String,
         display: SkydiveDisplay,
+        supportsPinch: Boolean,
     ): String =
         withContext(Dispatchers.IO) {
             val request =
@@ -57,7 +58,7 @@ class SkydiveSignaling(
                     .authorize(Request.Builder().url(endpointUrl))
                     .header("User-Agent", "Skydive/1.0 (macOS) SkydiveEvents/1")
                     .header("OAI-Client-Version", "26.1213.1002518")
-                    .post(payload(offer, goal, display).toString().toRequestBody("application/json".toMediaType()))
+                    .post(payload(offer, goal, display, supportsPinch).toString().toRequestBody("application/json".toMediaType()))
                     .build()
             suspendCancellableCoroutine { continuation ->
                 val call = http.newCall(request)
@@ -92,6 +93,7 @@ class SkydiveSignaling(
         offer: String,
         goal: String,
         display: SkydiveDisplay,
+        supportsPinch: Boolean = false,
     ): JsonObject =
         buildJsonObject {
             putJsonObject("session") {
@@ -114,13 +116,7 @@ class SkydiveSignaling(
                         put("client_action_freshness", true)
                     }
                 }
-                put(
-                    "context",
-                    SkydivePrompts.LIVE_BASE
-                        .replace("{width}", display.width.toString())
-                        .replace("{height}", display.height.toString()) +
-                        "\n" + replies.instruction,
-                )
+                put("context", SkydivePrompts.context(display, replies, supportsPinch))
                 if (goal.isNotBlank()) {
                     putJsonArray("input") {
                         addJsonObject {
