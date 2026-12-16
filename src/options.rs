@@ -227,6 +227,12 @@ pub struct Options {
     /// Sign in with ChatGPT (browser OAuth or device code) and verify credentials without starting a session.
     #[arg(long, conflicts_with_all = ["probe", "demo", "bar", "install_gnome_extension"])]
     pub login: bool,
+    /// Use a named Freefall sign-in for this run, or 'default' for the original account.
+    #[arg(long, value_name = "NAME")]
+    pub account: Option<String>,
+    /// Snapshot the selection before starting any session or wake listener.
+    #[arg(skip)]
+    pub accounts: crate::auth::Accounts,
     /// Install the optional GNOME Shell click-through overlay extension.
     #[arg(long, conflicts_with_all = ["probe", "login", "demo", "bar", "ui", "interactive", "print_context"])]
     pub install_gnome_extension: bool,
