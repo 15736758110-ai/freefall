@@ -809,6 +809,7 @@ fn hyprland_failed_move_releases_drag_before_next_move() -> Result<()> {
                 "ydotool click 0x40\n",
                 "ydotool click 0x80\n",
                 "hyprctl dispatch hl.dsp.cursor.move({x=82,y=134})\n",
+                "hyprctl dispatch movecursor 82 134\n",
             )));
             Ok(())
         },
@@ -837,6 +838,7 @@ fn hyprland_failed_scroll_releases_drag_before_next_move() -> Result<()> {
                 "ydotool mousemove -w -- 0 -2\n",
                 "ydotool click 0x80\n",
                 "hyprctl dispatch hl.dsp.cursor.move({x=82,y=134})\n",
+                "hyprctl dispatch movecursor 82 134\n",
             )));
             desktop.reset().await
         },
@@ -927,6 +929,7 @@ fn hyprland_without_ydotoold() -> Result<()> {
         assert_eq!(
             wayland_packets()?,
             [
+                json!({"op":"move","x":20,"y":30,"width":1720,"height":720,"transform":"Normal"}),
                 json!({"op":"button","code":272,"down":true}),
                 json!({"op":"button","code":272,"down":false}),
                 json!({"op":"modifiers","mods":1}),
@@ -940,9 +943,11 @@ fn hyprland_without_ydotoold() -> Result<()> {
             ]
         );
         let calls = fs::read_to_string("calls")?;
-        assert!(
-            calls.contains("freefall-wayland\nhyprctl dispatch hl.dsp.cursor.move({x=40,y=60})")
-        );
+        assert!(calls.contains(concat!(
+            "freefall-wayland\n",
+            "hyprctl dispatch hl.dsp.cursor.move({x=40,y=60})\n",
+            "hyprctl dispatch movecursor 40 60",
+        )));
         assert!(!calls.contains("ydotool"));
         Ok(())
     })
@@ -1225,7 +1230,10 @@ async fn hyprland() -> Result<()> {
             .await?;
     }
     let calls = fs::read_to_string("calls")?;
-    assert!(calls.contains("dispatch hl.dsp.cursor.move({x=1100,y=660})"));
+    assert!(calls.contains(concat!(
+        "hyprctl dispatch hl.dsp.cursor.move({x=1100,y=660})\n",
+        "hyprctl dispatch movecursor 1100 660\n",
+    )));
     assert!(
         calls.ends_with("hyprctl dispatch movecursor 50 80\nhyprctl dispatch movecursor 100 180\n")
     );

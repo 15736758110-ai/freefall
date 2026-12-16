@@ -57,7 +57,8 @@ case "$*" in
     'click 0x80') if test -f fail-up; then exit 1; fi ;;
     'monitors -j') echo '[{"focused":true,"name":"DP-1","width":3440,"height":1440}]' ;;
     '-j binds') echo '[{"key":"T","modmask":72,"description":"Toggle scratchpad","arg":"private"}]' ;;
-    'dispatch hl.dsp.cursor.move({x=50,y=80})') exit 1 ;;
+    'dispatch hl.dsp.'*) echo "Invalid dispatcher" ;;
+    'dispatch movecursor '*) echo ok ;;
     'ipc call island status')
         if test -e empty; then echo '{"launcherInputFocused":true,"launcherResultCount":0}'
         else echo '{"launcherInputFocused":true,"launcherResultCount":1}'; fi ;;

@@ -71,6 +71,10 @@ pub(crate) enum InputBackend {
     Unavailable,
 }
 
+fn hyprctl_dispatch_succeeded(output: &str) -> bool {
+    output.eq_ignore_ascii_case("ok")
+}
+
 pub(crate) fn select_input_backend(
     compositor: Compositor,
     has_portal: bool,
@@ -651,12 +655,24 @@ impl Linux {
     }
 
     async fn dispatch(&mut self, expression: &str, legacy: &[&str]) -> Result<()> {
-        if !self.legacy_dispatch && run("hyprctl", &["dispatch", expression]).await.is_ok() {
-            return Ok(());
+        if !self.legacy_dispatch {
+            // hyprctl 0.55 prints "Invalid dispatcher" (or a Lua-config error)
+            // and still exits 0. Treat anything other than "ok" as a miss so
+            // we fall back to the hyprlang `movecursor` dispatcher.
+            if let Ok(out) = run("hyprctl", &["dispatch", expression]).await
+                && hyprctl_dispatch_succeeded(&out)
+            {
+                return Ok(());
+            }
         }
         let mut args = vec!["dispatch"];
         args.extend_from_slice(legacy);
-        run("hyprctl", &args).await?;
+        let out = run("hyprctl", &args).await?;
+        ensure!(
+            hyprctl_dispatch_succeeded(&out) || out.is_empty(),
+            "hyprctl {} failed: {out}",
+            args.join(" ")
+        );
         self.legacy_dispatch = true;
         Ok(())
     }
@@ -730,14 +746,25 @@ impl Linux {
             }))
             .await?;
         } else if self.hyprland() {
-            // A seat without a mouse needs the virtual pointer before the
-            // first cursor warp can give a window pointer focus.
-            self.use_virtual_input().await;
+            // hyprctl warps the seat cursor in layout coordinates. Button
+            // events go through zwlr_virtual_pointer; Hyprland delivers those
+            // at that device's last motion, not at the hyprctl position, so
+            // the virtual pointer has to move too (hyprwm/Hyprland#4167).
+            let virtual_ok = self.use_virtual_input().await;
             self.dispatch(
                 &format!("hl.dsp.cursor.move({{x={sx},y={sy}}})"),
                 &["movecursor", &sx.to_string(), &sy.to_string()],
             )
             .await?;
+            if virtual_ok {
+                let screen = self.monitor.screen;
+                self.send_device_input(json!({
+                    "op":"move", "x":x, "y":y,
+                    "width":screen.width, "height":screen.height,
+                    "transform":self.monitor.transform,
+                }))
+                .await?;
+            }
         } else if self.portal_scoped() {
             let screen = self.monitor.screen;
             self.portal_pointer()?.move_to(cursor, screen).await?;
@@ -1898,6 +1925,7 @@ mod display_tests {
                     "ydotool click 0x80\n",
                     "ydotool click 0x80\n",
                     "hyprctl dispatch hl.dsp.cursor.move({x=82,y=134})\n",
+                    "hyprctl dispatch movecursor 82 134\n",
                 )));
                 Ok(())
             },
@@ -2274,6 +2302,17 @@ mod display_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hyprctl_dispatch_succeeds_only_on_ok() {
+        assert!(hyprctl_dispatch_succeeded("ok"));
+        assert!(hyprctl_dispatch_succeeded("OK"));
+        assert!(!hyprctl_dispatch_succeeded(""));
+        assert!(!hyprctl_dispatch_succeeded("Invalid dispatcher"));
+        assert!(!hyprctl_dispatch_succeeded(
+            "eval is only supported with the lua config manager"
+        ));
+    }
 
     #[test]
     fn input_backend_selection_prioritizes_native_compositors() {
