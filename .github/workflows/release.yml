@@ -82,7 +82,7 @@ jobs:
     # compatible with glibc 2.35 without waiting on deprecated ubuntu-22.04 VMs.
     runs-on: ubuntu-24.04
     container:
-      image: ubuntu:22.04
+      image: public.ecr.aws/ubuntu/ubuntu:22.04
     defaults:
       run:
         shell: bash
