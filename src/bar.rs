@@ -6870,13 +6870,19 @@ impl eframe::App for BarApp {
         let content_height = egui::CentralPanel::default()
             .frame(panel_frame)
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                if expanded {
-                    self.expanded_ui(ui, &ctx, now);
-                } else {
-                    self.collapsed_ui(ui, &ctx, now);
-                }
-                ui.min_rect().height()
+                // The panel's own min_rect already spans the window, so measure a
+                // nested scope or the bar could never shrink.
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                    if expanded {
+                        self.expanded_ui(ui, &ctx, now);
+                    } else {
+                        self.collapsed_ui(ui, &ctx, now);
+                    }
+                })
+                .response
+                .rect
+                .height()
             })
             .inner;
 
