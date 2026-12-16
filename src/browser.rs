@@ -294,7 +294,8 @@ async fn write(
             _ = heartbeat.tick()=>sink.send(Message::Ping(Default::default())).await?,
             packet = outgoing.recv()=> match packet {
                 Some(Packet::Frame(frame,delivered))=>{
-                    delivered.transmit(sink.send(Message::Binary(frame.into()))).await?;
+                    let jpeg = frame.into_jpeg_bytes()?;
+                    delivered.transmit(sink.send(Message::Binary(jpeg))).await?;
                 }
                 Some(Packet::Json(value))=>sink.send(Message::Text(value.to_string().into())).await?,
                 None=>break,

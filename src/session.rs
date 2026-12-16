@@ -18,6 +18,7 @@ use tokio::{
 use crate::{
     backend::{Backend, Capture},
     demo,
+    frame::{FrameEncoding, VideoFrame},
     ink::{self, Tone},
     options::{Options, Transport},
     protocol::{self, Screen, Trace},
@@ -144,7 +145,7 @@ enum Command {
 }
 
 pub enum Packet {
-    Frame(Vec<u8>, Delivery),
+    Frame(VideoFrame, Delivery),
     Json(Value),
 }
 
@@ -276,13 +277,17 @@ impl Session<'_> {
         let mut capture = self.freshness.capture.clone();
         let mut banner = capture.watch_banner();
         let period = Duration::from_secs_f64(1.0 / self.opts.fps());
+        let encoding = match self.opts.transport() {
+            Transport::Rust => FrameEncoding::NativeRaw,
+            Transport::Chrome => FrameEncoding::Jpeg,
+        };
         let mut failures = 0;
         loop {
             let start = Instant::now();
             let target = capture.wait_target().await?;
             let epoch = target.epoch();
             let revision = banner.revision();
-            let frame = capture.jpeg_target(&target, revision).await;
+            let frame = capture.frame_target(&target, revision, encoding).await;
             if !self.freshness.is_current(epoch) {
                 continue;
             }
@@ -747,6 +752,24 @@ impl Session<'_> {
         std::future::pending().await
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_delivery(
+        &self,
+        epoch: u64,
+        revision: u64,
+    ) -> (Delivery, oneshot::Receiver<()>) {
+        let (completed, wait) = oneshot::channel();
+        (
+            Delivery {
+                epoch,
+                revision,
+                freshness: self.freshness.clone(),
+                completed,
+            },
+            wait,
+        )
+    }
+
     pub async fn run(
         self,
         backend: &mut Backend,
@@ -1131,10 +1154,10 @@ mod tests {
         let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
         let driver = async {
             receive(&peer, json!({"type":"session.created"})).await?;
-            let Packet::Frame(jpeg, sent) = peer.outgoing.recv().await.unwrap() else {
+            let Packet::Frame(frame, sent) = peer.outgoing.recv().await.unwrap() else {
                 panic!()
             };
-            assert!(jpeg.starts_with(&[0xff, 0xd8]));
+            assert!(frame.is_raw());
             sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
             let click = json!({"op":"ready","command_id":"b","command":{"type":"computer.click","x":310,"y":360}});
             receive(&peer,json!({"type":"computer.commands","updates":[
@@ -1440,9 +1463,9 @@ mod tests {
         let (session, _, _peer) = pair(&opts, &trace, &capture);
         session.freshness.record_delivery(0);
         let mut frames = std::pin::pin!(session.frames());
-        let plain = Renderer::sandbox(false)?.frame().await?;
+        let plain = Renderer::sandbox(false)?.raw_frame().await?;
         for attempt in 1..=5 {
-            let Some(Request::Frame(reply)) = (tokio::select! {
+            let Some(Request::RawFrame(reply)) = (tokio::select! {
                 result = &mut frames => panic!("early exit: {result:?}"),
                 request = requests.recv() => request,
             }) else {
@@ -1484,13 +1507,14 @@ mod tests {
         let (renderer, mut requests) = Renderer::channel();
         let capture = Capture::new(Source::Sandbox(renderer));
         let (session, _, mut peer) = pair(&opts, &trace, &capture);
-        let plain = Renderer::sandbox(false)?.frame().await?;
+        let plain = Renderer::sandbox(false)?.raw_frame().await?;
+        let expected_plain = VideoFrame::from_rgb_image(plain.clone())?;
         let show = |text: &str| {
             Actions::show_result("list", Ok(text.into()), &capture, capture.banner_revision())
         };
         show("first")?;
         let driver = async {
-            let Some(Request::Frame(reply)) = requests.recv().await else {
+            let Some(Request::RawFrame(reply)) = requests.recv().await else {
                 panic!()
             };
             capture.clear_banner();
@@ -1500,7 +1524,7 @@ mod tests {
                     request = requests.recv() => request,
                     _ = peer.outgoing.recv() => bail!("obsolete capture queued"),
                 };
-                let Some(Request::Frame(reply)) = request else {
+                let Some(Request::RawFrame(reply)) = request else {
                     panic!()
                 };
                 reply.send(Ok(plain.clone())).unwrap();
@@ -1518,14 +1542,14 @@ mod tests {
                     .await?;
                 assert!(session.freshness.fresh_epoch().is_none());
             }
-            let Some(Request::Frame(reply)) = requests.recv().await else {
+            let Some(Request::RawFrame(reply)) = requests.recv().await else {
                 panic!()
             };
             reply.send(Ok(plain.clone())).unwrap();
-            let Some(Packet::Frame(bytes, delivery)) = peer.outgoing.recv().await else {
+            let Some(Packet::Frame(frame, delivery)) = peer.outgoing.recv().await else {
                 panic!()
             };
-            assert!(bytes == plain);
+            assert!(frame.same_content(&expected_plain));
             delivery
                 .transmit(async { Ok::<_, anyhow::Error>(()) })
                 .await?;
@@ -1827,6 +1851,75 @@ mod tests {
                 tokio::try_join!(session.run(&mut backend, events), driver)
             })
             .await??;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_transport_streams_raw_frames_while_chrome_preserves_jpeg() -> Result<()> {
+        use crate::frame::RawPixelFormat;
+
+        // Native Rust transport emits uncompressed RGB24 frames for Sandbox.
+        let rust_opts = Options::parse_from(["freefall"]);
+        let rust_trace = Trace::default();
+        let rust_backend = Backend::open(&rust_opts).await?;
+        let (rust_session, _, mut rust_peer) = pair(&rust_opts, &rust_trace, &rust_backend.capture);
+        let rust_driver = async {
+            let Some(Packet::Frame(frame, delivery)) = rust_peer.outgoing.recv().await else {
+                bail!("expected raw frame on Rust transport")
+            };
+            match &frame {
+                VideoFrame::Raw {
+                    format: RawPixelFormat::Rgb24,
+                    width: 1280,
+                    height: 720,
+                    data,
+                } => assert_eq!(data.len(), 1280 * 720 * 3),
+                other => bail!("expected 1280x720 RGB24 raw frame, got {other:?}"),
+            }
+            delivery
+                .transmit(async { Ok::<_, anyhow::Error>(()) })
+                .await?;
+            Ok(())
+        };
+        tokio::select! {
+            result = rust_session.frames() => result?,
+            result = timeout(Duration::from_secs(5), rust_driver) => result??,
+        }
+
+        // Chrome transport (--ui / --transport chrome) preserves JPEG frames.
+        for args in [
+            vec!["freefall", "--ui"],
+            vec!["freefall", "--transport", "chrome"],
+        ] {
+            let chrome_opts = Options::parse_from(args);
+            let chrome_trace = Trace::default();
+            let chrome_backend = Backend::open(&chrome_opts).await?;
+            let (chrome_session, _, mut chrome_peer) =
+                pair(&chrome_opts, &chrome_trace, &chrome_backend.capture);
+            let chrome_driver = async {
+                let Some(Packet::Frame(frame, delivery)) = chrome_peer.outgoing.recv().await else {
+                    bail!("expected JPEG frame on Chrome transport")
+                };
+                match &frame {
+                    VideoFrame::Jpeg(bytes) => {
+                        assert!(bytes.starts_with(&[0xff, 0xd8]));
+                        assert_eq!(
+                            image::load_from_memory(bytes)?.into_rgb8().dimensions(),
+                            (1280, 720)
+                        );
+                    }
+                    other => bail!("expected JPEG frame on Chrome transport, got {other:?}"),
+                }
+                delivery
+                    .transmit(async { Ok::<_, anyhow::Error>(()) })
+                    .await?;
+                Ok(())
+            };
+            tokio::select! {
+                result = chrome_session.frames() => result?,
+                result = timeout(Duration::from_secs(5), chrome_driver) => result??,
+            }
         }
         Ok(())
     }

@@ -63,10 +63,15 @@ use xkbcommon::xkb;
 
 use super::{
     PortalGrants,
-    capture::{ActionBanner, Dimensions, encode_rgba, scale_screen},
+    capture::{ActionBanner, Dimensions, prepare_frame_from_rgba, scale_screen},
     keys,
 };
-use crate::{cursor::Cursor, options::PortalInputMode, protocol::Screen};
+use crate::{
+    cursor::Cursor,
+    frame::{FrameEncoding, VideoFrame},
+    options::PortalInputMode,
+    protocol::Screen,
+};
 
 const REMOTE_DESKTOP_TOKEN_FILE: &str = "portal-remote-desktop.token";
 
@@ -271,8 +276,36 @@ struct FrameSlot {
     closed: bool,
 }
 
+struct CachedPortalFrame {
+    source: Arc<RgbaImage>,
+    target_dims: (u32, u32),
+    banner: Option<ActionBanner>,
+    encoding: FrameEncoding,
+    frame: VideoFrame,
+}
+
+impl CachedPortalFrame {
+    fn matches(
+        &self,
+        source: &Arc<RgbaImage>,
+        screen: Screen,
+        banner: Option<&ActionBanner>,
+        encoding: FrameEncoding,
+    ) -> bool {
+        Arc::ptr_eq(&self.source, source)
+            && self.target_dims == (screen.width, screen.height)
+            && self.encoding == encoding
+            && match (&self.banner, banner) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.same_instance(b),
+                _ => false,
+            }
+    }
+}
+
 struct PipeWireHandle {
     slot: Arc<(Mutex<FrameSlot>, Condvar)>,
+    cache: Arc<Mutex<Option<CachedPortalFrame>>>,
     quit: Mutex<Option<pw_channel::Sender<()>>>,
     _session: Arc<SessionCloser>,
 }
@@ -328,6 +361,7 @@ impl PortalCapture {
         Ok(Self {
             inner: Arc::new(PipeWireHandle {
                 slot,
+                cache: Arc::new(Mutex::new(None)),
                 quit: Mutex::new(Some(quit_tx)),
                 _session: session,
             }),
@@ -362,13 +396,15 @@ impl PortalCapture {
         .await?
     }
 
-    pub async fn jpeg(
+    pub async fn frame(
         &self,
         screen: Screen,
         dimensions: Dimensions,
         banner: Option<ActionBanner>,
-    ) -> Result<Vec<u8>> {
+        encoding: FrameEncoding,
+    ) -> Result<VideoFrame> {
         let slot = self.inner.slot.clone();
+        let cache = self.inner.cache.clone();
         tokio::task::spawn_blocking(move || {
             let image = {
                 let (lock, cv) = &*slot;
@@ -394,10 +430,29 @@ impl PortalCapture {
                     .latest
                     .as_ref()
                     .context("No PipeWire frame received yet")?
-                    .as_ref()
                     .clone()
             };
-            encode_rgba(image, screen, Some(dimensions), banner.as_ref())
+            if let Some(cached) = cache.lock().unwrap().as_ref()
+                && cached.matches(&image, screen, banner.as_ref(), encoding)
+            {
+                *dimensions.write().unwrap() = image.dimensions();
+                return Ok(cached.frame.clone());
+            }
+            let frame = prepare_frame_from_rgba(
+                &image,
+                screen,
+                Some(dimensions),
+                banner.as_ref(),
+                encoding,
+            )?;
+            *cache.lock().unwrap() = Some(CachedPortalFrame {
+                source: image,
+                target_dims: (screen.width, screen.height),
+                banner,
+                encoding,
+                frame: frame.clone(),
+            });
+            Ok(frame)
         })
         .await?
     }
@@ -2344,6 +2399,59 @@ mod tests {
         assert!(empty.type_text("a").await.is_err());
         empty.release_all().await?;
         assert_eq!(*log.lock().unwrap(), [FakePortalEvent::ReleaseAll]);
+        Ok(())
+    }
+
+    #[test]
+    fn cached_portal_frame_tracks_source_banner_size_and_encoding() -> Result<()> {
+        let src_a = Arc::new(RgbaImage::from_pixel(
+            64,
+            32,
+            image::Rgba([10, 20, 30, 255]),
+        ));
+        let src_b = Arc::new(RgbaImage::from_pixel(
+            64,
+            32,
+            image::Rgba([10, 20, 30, 255]),
+        ));
+        let screen = Screen {
+            width: 64,
+            height: 32,
+            ink: false,
+        };
+        let other_screen = Screen {
+            width: 32,
+            height: 16,
+            ink: false,
+        };
+        let banner_a = ActionBanner::new("@ff a", "cyan").context("banner a")?;
+        let banner_b = ActionBanner::new("@ff a", "cyan").context("banner b")?;
+
+        let frame = prepare_frame_from_rgba(
+            &src_a,
+            screen,
+            None,
+            Some(&banner_a),
+            FrameEncoding::NativeRaw,
+        )?;
+        let cached = CachedPortalFrame {
+            source: src_a.clone(),
+            target_dims: (screen.width, screen.height),
+            banner: Some(banner_a.clone()),
+            encoding: FrameEncoding::NativeRaw,
+            frame,
+        };
+        assert!(cached.matches(&src_a, screen, Some(&banner_a), FrameEncoding::NativeRaw));
+        assert!(!cached.matches(&src_b, screen, Some(&banner_a), FrameEncoding::NativeRaw));
+        assert!(!cached.matches(
+            &src_a,
+            other_screen,
+            Some(&banner_a),
+            FrameEncoding::NativeRaw
+        ));
+        assert!(!cached.matches(&src_a, screen, None, FrameEncoding::NativeRaw));
+        assert!(!cached.matches(&src_a, screen, Some(&banner_b), FrameEncoding::NativeRaw));
+        assert!(!cached.matches(&src_a, screen, Some(&banner_a), FrameEncoding::Jpeg));
         Ok(())
     }
 }

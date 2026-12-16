@@ -691,6 +691,9 @@ mod linux {
                             Some(Request::Frame(reply)) => {
                                 let _ = reply.send(Err(anyhow!("Use grim or PipeWire for Wayland capture")));
                             }
+                            Some(Request::RawFrame(reply)) => {
+                                let _ = reply.send(Err(anyhow!("Use grim or PipeWire for Wayland capture")));
+                            }
                         }
                     }
                 }
@@ -1244,6 +1247,10 @@ mod windows_overlay {
                                     let _ = reply.send(result);
                                 }
                                 Request::Frame(reply) => {
+                                    let _ =
+                                        reply.send(Err(anyhow!("Use xcap for Windows capture")));
+                                }
+                                Request::RawFrame(reply) => {
                                     let _ =
                                         reply.send(Err(anyhow!("Use xcap for Windows capture")));
                                 }

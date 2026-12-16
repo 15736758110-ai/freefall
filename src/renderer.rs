@@ -3,6 +3,7 @@
 use std::{thread, time::Duration};
 
 use anyhow::{Context, Result, bail};
+use image::RgbImage;
 use serde_json::Value;
 #[cfg(any(target_os = "linux", windows))]
 use tokio::runtime::Handle;
@@ -31,6 +32,7 @@ pub(crate) enum Request {
     #[cfg(target_os = "linux")]
     Typewriter(bool, oneshot::Sender<Result<()>>),
     Frame(oneshot::Sender<Result<Vec<u8>>>),
+    RawFrame(oneshot::Sender<Result<RgbImage>>),
 }
 
 #[derive(Clone)]
@@ -59,6 +61,9 @@ impl Renderer {
                         }
                         Request::Frame(reply) => {
                             let _ = reply.send(sandbox.frame());
+                        }
+                        Request::RawFrame(reply) => {
+                            let _ = reply.send(sandbox.render_rgb());
                         }
                         Request::Status(text, tone, reply) => {
                             sandbox.ink.set_status(text, tone);
@@ -183,6 +188,11 @@ impl Renderer {
                         )));
                     }
                     Request::Frame(reply) => {
+                        let _ = reply.send(Err(anyhow::anyhow!(
+                            "Use grim or PipeWire for Wayland capture"
+                        )));
+                    }
+                    Request::RawFrame(reply) => {
                         let _ = reply.send(Err(anyhow::anyhow!(
                             "Use grim or PipeWire for Wayland capture"
                         )));
@@ -344,6 +354,10 @@ impl Renderer {
 
     pub async fn frame(&self) -> Result<Vec<u8>> {
         self.request(Request::Frame).await
+    }
+
+    pub(crate) async fn raw_frame(&self) -> Result<RgbImage> {
+        self.request(Request::RawFrame).await
     }
 
     pub async fn retarget(&self, output: &str) -> Result<()> {

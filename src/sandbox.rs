@@ -1,6 +1,6 @@
 //! The sandbox never reads a physical display or injects input.
 use anyhow::{Context as _, Result, bail};
-use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
+use image::{ExtendedColorType, RgbImage, codecs::jpeg::JpegEncoder};
 use serde_json::Value;
 use tiny_skia::{FillRule, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
@@ -77,7 +77,7 @@ impl Sandbox {
         })
     }
 
-    pub fn frame(&mut self) -> Result<Vec<u8>> {
+    pub fn render_rgb(&mut self) -> Result<RgbImage> {
         let (width, height) = (SCREEN.width as i32, SCREEN.height as i32);
         let mut pixmap =
             Pixmap::new(SCREEN.width, SCREEN.height).context("Failed to allocate sandbox frame")?;
@@ -208,9 +208,15 @@ impl Sandbox {
         for &[r, g, b, _] in pixmap.data().as_chunks::<4>().0 {
             rgb.extend_from_slice(&[r, g, b]);
         }
+        RgbImage::from_raw(SCREEN.width, SCREEN.height, rgb)
+            .context("Failed to assemble sandbox RGB frame")
+    }
+
+    pub fn frame(&mut self) -> Result<Vec<u8>> {
+        let rgb = self.render_rgb()?;
         let mut jpeg = vec![];
         JpegEncoder::new_with_quality(&mut jpeg, 85).encode(
-            &rgb,
+            rgb.as_raw(),
             SCREEN.width,
             SCREEN.height,
             ExtendedColorType::Rgb8,
