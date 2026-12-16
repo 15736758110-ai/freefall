@@ -2,6 +2,13 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.4.2]
+
+### Fixed
+- Fixed Linux release packaging metadata validation on Ubuntu 22.04 (`desktop-file-validate` and `appstreamcli`).
+- Fixed Windows single-instance named-pipe reacquisition race and Unix runtime-dir test gating.
+- Pinned Linux CI to `ubuntu-24.04` and removed broken preinstalled Microsoft APT sources.
+
 ## [0.4.1]
 
 ### Added
