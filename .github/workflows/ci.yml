@@ -173,8 +173,10 @@ jobs:
         with:
           packages: ""
 
-      - name: Check fastlane changelogs
-        run: python3 scripts/fdroid/changelogs.py --check
+      - name: Check fastlane changelogs and download page
+        run: |
+          python3 scripts/fdroid/changelogs.py --check
+          python3 scripts/fdroid/test_landing_page.py
 
       - name: Format check, lint, unit tests, and debug APK
         working-directory: android

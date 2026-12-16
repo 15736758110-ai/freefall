@@ -13,7 +13,7 @@
 [![Rust](https://img.shields.io/badge/rust-edition%202024-orange.svg)](Cargo.toml)
 [![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20Windows%20%7C%20Android-informational.svg)](#supported-environments)
 
-**[Download Latest](https://github.com/colonelpanic8/freefall/releases/latest)** · **[Watch Demos](#demos)** · **[The New Look](#the-new-look)** · **[Quick Start](#quick-start)** · **[Android App](#android)** · **[Protocol Notes](docs/protocol.md)**
+**[Watch the 19-second demo](https://colonelpanic8.github.io/freefall/)** · **[Try the ink in your browser](https://colonelpanic8.github.io/freefall/#try)** · **[Download Latest](https://github.com/colonelpanic8/freefall/releases/latest)** · **[More demos](#demos)** · **[Quick Start](#quick-start)** · **[Android App](#android)** · **[Protocol Notes](docs/protocol.md)**
 
 <br>
 
@@ -46,7 +46,9 @@
 
 <br>
 
-**Freefall** connects Linux, Windows, and Android devices directly to **OpenAI Skydive's WebRTC wire protocol (`/realtime/sd`)** in native Rust — rather than wrapping a screenshot API. It streams H.264 video and Opus audio over WebRTC, receives commands on the pre-negotiated SCTP data channel, renders **transparent click-through ink annotations** without stealing keyboard focus, and executes native keyboard, pointer, touch, and launcher actions. Ask a question by voice or text and Skydive can highlight a control, draw a fix over your code, or operate apps directly.
+**Freefall** lets you ask OpenAI Skydive a question by voice or text and see the answer drawn over the app you’re using. You can click through the drawings, keep typing, or ask Skydive to operate the app. The Rust desktop client and standalone Kotlin Android app connect directly over WebRTC.
+
+[Watch Skydive find the typo below, then try fixing it in your browser](https://colonelpanic8.github.io/freefall/). The example runs locally without sign-in or screen sharing.
 
 > *“Why did the script fail? Box the typo in my editor and write the fix below it.”*
 
@@ -257,7 +259,7 @@ Grab the latest prebuilt release for your platform from [**GitHub Releases**](ht
   chmod +x Freefall-*-x86_64.AppImage
   ./Freefall-*-x86_64.AppImage
   ```
-- **Arch Linux (AUR `freefall-bin`):** `freefall-*-aur.tar.gz` bundles `PKGBUILD` and `.SRCINFO`.
+- **Arch Linux (AUR [`freefall-bin`](https://aur.archlinux.org/packages/freefall-bin)):** `freefall-*-aur.tar.gz` bundles `PKGBUILD` and `.SRCINFO`.
 - **Nix Flake:**
   ```sh
   nix run github:colonelpanic8/freefall -- --mode linux --bar
@@ -277,7 +279,7 @@ Windows releases statically link the MSVC runtime (`+crt-static`), so no separat
 
 ### Android
 
-- **F-Droid / Obtainium:** Add the self-hosted F-Droid repository at `https://colonelpanic8.github.io/freefall/fdroid/repo`.
+- **F-Droid / Obtainium:** [Add Freefall to F-Droid](https://colonelpanic8.github.io/freefall/#fdroid) or enter the self-hosted repository address `https://colonelpanic8.github.io/freefall/fdroid/repo`.
 - **Direct APK:** Download `freefall.apk` from the [latest GitHub Release](https://github.com/colonelpanic8/freefall/releases/latest).
 - Sign in with ChatGPT device-code login, grant **Shizuku** (or configure local Portal), and allow **Display over other apps**.
 

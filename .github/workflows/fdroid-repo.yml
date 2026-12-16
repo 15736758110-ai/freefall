@@ -57,11 +57,23 @@ jobs:
           FDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: ./scripts/fdroid/build-repo.sh
       - name: Assemble Pages site
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           mkdir -p site/fdroid
           cp -r target/fdroid/repo site/fdroid/repo
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > target/fdroid/release.json || rm -f target/fdroid/release.json
+          # Keep recordings out of Git. The page links to Drive if the clip is unavailable.
+          if curl -fsSL --retry 2 --max-time 45 -o demo.mp4 \
+              https://github.com/colonelpanic8/freefall/releases/download/v0.5.0/freefall-hyprland.mp4 &&
+              echo "368b63a5ae1f1e8db5591308027acdd6438d04e5acafc72541c920242c9c63ba  demo.mp4" | sha256sum --check; then
+            mv demo.mp4 site/freefall-hyprland.mp4
+          fi
           ./scripts/fdroid/landing-page.py target/fdroid site/index.html
+          # IndexNow domain verification is scoped to this deployment of /freefall/.
+          index_key="$(openssl rand -hex 16)"
+          printf '%s' "$index_key" > "site/$index_key.txt"
       - name: Summarize repository
         run: |
           {
