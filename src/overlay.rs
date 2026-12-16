@@ -27,10 +27,11 @@ mod linux {
         fs::File,
         io::{ErrorKind, Write},
         os::fd::AsFd,
+        time::{Duration, Instant},
     };
 
     use anyhow::{Context as _, Result, anyhow, ensure};
-    use tiny_skia::Pixmap;
+    use tiny_skia::{Color as SkiaColor, Pixmap};
     use tokio::{
         io::unix::AsyncFd,
         sync::{mpsc, oneshot},
@@ -344,6 +345,8 @@ mod linux {
         }
     }
 
+    const FRAME_INTERVAL: Duration = Duration::from_millis(25);
+
     pub struct Overlay {
         conn: Connection,
         queue: EventQueue<State>,
@@ -354,8 +357,10 @@ mod linux {
         fractional: Option<WpFractionalScaleV1>,
         shm: WlShm,
         ink: Ink,
-        view: Option<View>,
         visible: bool,
+        view: Option<View>,
+        next_frame: Option<Instant>,
+        scratch: Option<Pixmap>,
     }
 
     pub fn layer_shell_version() -> Result<u32> {
@@ -369,28 +374,81 @@ mod linux {
         })
     }
 
-    fn frame_file(
+    fn next_animation_deadline(previous: Option<Instant>, now: Instant, end: Instant) -> Instant {
+        let step = match previous {
+            Some(deadline) if deadline > now => deadline.min(now + FRAME_INTERVAL),
+            Some(deadline) if deadline + FRAME_INTERVAL > now => deadline + FRAME_INTERVAL,
+            _ => now + FRAME_INTERVAL,
+        };
+        step.min(end).max(now + Duration::from_millis(1))
+    }
+
+    // Each wl_shm frame gets a fresh file. Leave transparent blocks sparse and
+    // combine adjacent ink blocks into a single write.
+    fn write_animated_frame(file: &File, bgra: &[u8]) -> std::io::Result<()> {
+        use std::os::unix::fs::FileExt;
+
+        const BLANK: &[u8] = &[0; 4096];
+        file.set_len(bgra.len() as u64)?;
+        let mut start = None;
+        for (index, block) in bgra.chunks(BLANK.len()).enumerate() {
+            let offset = index * BLANK.len();
+            if block != &BLANK[..block.len()] {
+                start.get_or_insert(offset);
+            } else if let Some(from) = start.take() {
+                file.write_all_at(&bgra[from..offset], from as u64)?;
+            }
+        }
+        if let Some(from) = start {
+            file.write_all_at(&bgra[from..], from as u64)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_frame(
         ink: &Ink,
-        view: Option<View>,
+        scratch: &mut Option<Pixmap>,
         visible: bool,
+        view: Option<View>,
+        previous_deadline: Option<Instant>,
         width: u32,
         height: u32,
-    ) -> Result<File> {
+        now: Instant,
+    ) -> Result<(File, Option<Instant>)> {
         let mut file = match env::var_os("XDG_RUNTIME_DIR") {
             Some(dir) => tempfile::tempfile_in(dir)?,
             None => tempfile::tempfile()?,
         };
         if visible && !ink.is_empty() {
-            let mut pixmap =
-                Pixmap::new(width, height).context("Failed to allocate overlay buffer")?;
-            ink.paint_view(&mut pixmap, width as i32, height as i32, view)?;
+            let mut pixmap = match scratch.take() {
+                Some(mut existing) if existing.width() == width && existing.height() == height => {
+                    existing.fill(SkiaColor::TRANSPARENT);
+                    existing
+                }
+                _ => Pixmap::new(width, height).context("Failed to allocate overlay buffer")?,
+            };
+            let next_frame = if ink.typewriter_enabled() {
+                ink.paint_at(&mut pixmap, width as i32, height as i32, view, now)?
+                    .map(|end| next_animation_deadline(previous_deadline, now, end))
+            } else {
+                ink.paint_view(&mut pixmap, width as i32, height as i32, view)?;
+                None
+            };
             pixmap_to_bgra_in_place(&mut pixmap);
-            file.write_all(pixmap.data())?;
+            if next_frame.is_some() {
+                write_animated_frame(&file, pixmap.data())?;
+                *scratch = Some(pixmap);
+            } else {
+                file.write_all(pixmap.data())?;
+            }
+            Ok((file, next_frame))
         } else {
+            *scratch = None;
             // A fresh file reads as transparent ARGB without painting or copying pixels.
             file.set_len(u64::from(width) * u64::from(height) * 4)?;
+            Ok((file, None))
         }
-        Ok(file)
     }
 
     impl Overlay {
@@ -399,6 +457,7 @@ mod linux {
             target: Option<&OutputTarget>,
             view: Option<View>,
             visible: bool,
+            typewriter: bool,
         ) -> Result<Self> {
             let conn = Connection::connect_to_env()?;
             let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
@@ -463,9 +522,11 @@ mod linux {
                 viewport,
                 fractional,
                 shm,
-                ink: Ink::new(screen.width, screen.height),
-                view,
+                ink: Ink::with_typewriter(screen.width, screen.height, typewriter),
                 visible,
+                view,
+                next_frame: None,
+                scratch: None,
             };
             overlay.redraw(visible)?;
             overlay.queue.roundtrip(&mut overlay.state)?;
@@ -499,7 +560,16 @@ mod linux {
                 "Invalid scaled overlay dimensions"
             );
             let (w, h) = (buf_w as i32, buf_h as i32);
-            let file = frame_file(&self.ink, self.view, visible, buf_w, buf_h)?;
+            let (file, next_frame) = render_frame(
+                &self.ink,
+                &mut self.scratch,
+                visible,
+                self.view,
+                self.next_frame,
+                buf_w,
+                buf_h,
+                Instant::now(),
+            )?;
             let stride = w * 4;
             let q = self.queue.handle();
             let pool = self.shm.create_pool(file.as_fd(), stride * h, &q, ());
@@ -511,6 +581,7 @@ mod linux {
             self.surface.commit();
             self.queue.flush()?;
             self.visible = visible;
+            self.next_frame = next_frame;
             self.state.resized = false;
             Ok(())
         }
@@ -527,6 +598,7 @@ mod linux {
                     Some(&OutputTarget::Name(name)),
                     self.view,
                     self.visible,
+                    self.ink.typewriter_enabled(),
                 ) {
                     Ok(next) => {
                         self = next;
@@ -558,7 +630,14 @@ mod linux {
                 let Some(read) = self.queue.prepare_read() else {
                     continue;
                 };
+                let next_frame = self
+                    .next_frame
+                    .filter(|_| self.visible && self.ink.typewriter_enabled());
                 tokio::select! {
+                    _ = async { tokio::time::sleep_until(next_frame.unwrap().into()).await }, if next_frame.is_some() => {
+                        drop(read);
+                        self.redraw_ink()?;
+                    }
                     ready = socket.readable() => {
                         let mut ready = ready?;
                         match read.read() {
@@ -574,6 +653,16 @@ mod linux {
                         match request {
                             None => break None,
                             Some(Request::Retarget(name,reply)) => break Some((name,reply)),
+                            Some(Request::Typewriter(enabled, reply)) => {
+                                self.ink.set_typewriter(enabled);
+                                let result = if !enabled && self.next_frame.take().is_some() {
+                                    self.scratch = None;
+                                    self.redraw_ink()
+                                } else {
+                                    Ok(())
+                                };
+                                let _ = reply.send(result);
+                            }
                             Some(Request::Visible(visible,reply)) => {
                                 let result = if self.visible == visible { Ok(()) } else { self.redraw(visible) };
                                 let _ = reply.send(result);
@@ -588,6 +677,8 @@ mod linux {
                             }
                             Some(Request::Reset(reply)) => {
                                 self.ink.reset();
+                                self.next_frame = None;
+                                self.scratch = None;
                                 let was_visible = self.visible;
                                 self.visible = true;
                                 let result = if was_visible {
@@ -684,8 +775,12 @@ mod linux {
                 Ok(bytes)
             };
 
+            let now = Instant::now();
+            let mut scratch = None;
             let mut ink = Ink::new(64, 32);
-            let empty = read_all(frame_file(&ink, None, true, 64, 32)?)?;
+            let (file, next) = render_frame(&ink, &mut scratch, true, None, None, 64, 32, now)?;
+            assert!(next.is_none() && scratch.is_none());
+            let empty = read_all(file)?;
             assert_eq!(empty.len(), 64 * 32 * 4);
             assert!(empty.iter().all(|&b| b == 0));
 
@@ -696,13 +791,151 @@ mod linux {
                 "size": 6,
                 "points": ["8,8", "56,24"]
             }))?;
-            let hidden = read_all(frame_file(&ink, None, false, 64, 32)?)?;
+            let (file, next) = render_frame(&ink, &mut scratch, false, None, None, 64, 32, now)?;
+            assert!(next.is_none() && scratch.is_none());
+            let hidden = read_all(file)?;
             assert_eq!(hidden.len(), 64 * 32 * 4);
             assert!(hidden.iter().all(|&b| b == 0));
 
-            let shown = read_all(frame_file(&ink, None, true, 64, 32)?)?;
+            let (file, next) = render_frame(&ink, &mut scratch, true, None, None, 64, 32, now)?;
+            assert!(next.is_none() && scratch.is_none());
+            let shown = read_all(file)?;
             assert_eq!(shown.len(), 64 * 32 * 4);
             assert!(shown.iter().any(|&b| b != 0));
+            Ok(())
+        }
+
+        #[test]
+        fn next_animation_deadline_paces_frames_and_clamps_to_settle() {
+            let t0 = Instant::now();
+            let end = t0 + Duration::from_millis(200);
+            let first = next_animation_deadline(None, t0, end);
+            assert_eq!(first, t0 + FRAME_INTERVAL);
+
+            // Drift-free stepping when waking slightly after deadline.
+            let second =
+                next_animation_deadline(Some(first), first + Duration::from_millis(2), end);
+            assert_eq!(second, first + FRAME_INTERVAL);
+
+            // Long stall skips missed frames instead of bursting.
+            let stalled = t0 + Duration::from_millis(120);
+            assert_eq!(
+                next_animation_deadline(Some(first), stalled, end),
+                stalled + FRAME_INTERVAL
+            );
+
+            // Final tick clamps to exact settle instant, with a 1ms minimum floor.
+            let near = end - Duration::from_millis(10);
+            assert_eq!(next_animation_deadline(None, near, end), end);
+            let tiny = end - Duration::from_micros(200);
+            assert_eq!(
+                next_animation_deadline(None, tiny, end),
+                tiny + Duration::from_millis(1)
+            );
+        }
+
+        #[test]
+        fn sparse_animation_preserves_empty_gaps_and_partial_final_blocks() -> Result<()> {
+            use std::io::Read;
+            let mut frame = vec![0; 6 * 4096 + 12];
+            for index in [4096, 3 * 4096 - 1, 4 * 4096, frame.len() - 1] {
+                frame[index] = 0xff;
+            }
+            let mut file = tempfile::tempfile()?;
+            write_animated_frame(&file, &frame)?;
+            let mut actual = Vec::new();
+            file.read_to_end(&mut actual)?;
+            assert_eq!(actual, frame);
+            Ok(())
+        }
+
+        #[test]
+        fn typewriter_render_frame_stops_when_disabled_hidden_or_settled() -> Result<()> {
+            use std::io::{Read, Seek, SeekFrom};
+
+            let read_all = |mut file: File| -> Result<Vec<u8>> {
+                file.seek(SeekFrom::Start(0))?;
+                let mut bytes = Vec::new();
+                file.read_to_end(&mut bytes)?;
+                Ok(bytes)
+            };
+
+            let t0 = Instant::now();
+            let mut scratch = None;
+            let mut ink = Ink::with_typewriter(320, 120, true);
+            ink.apply_at(
+                &serde_json::json!({
+                    "type": "computer.ink",
+                    "tool": "text1",
+                    "color": "cyan",
+                    "size": 24,
+                    "points": [[40, 20]],
+                    "text": "Hello typewriter"
+                }),
+                t0,
+            )?;
+
+            // Enabled + visible schedules a timer and reuses scratch while animating.
+            let (_, active_next) =
+                render_frame(&ink, &mut scratch, true, None, None, 320, 120, t0)?;
+            assert!(active_next.is_some() && scratch.is_some());
+
+            // Partial erasure during reveal persists across hide/show and settling.
+            assert!(ink.apply_at(
+                &serde_json::json!({
+                    "type": "computer.ink",
+                    "tool": "eraser",
+                    "size": 20,
+                    "points": [[60, 40]]
+                }),
+                t0 + Duration::from_millis(20)
+            )?);
+
+            // Hiding cancels the timer, drops scratch, and emits a fully transparent buffer.
+            let (hidden_file, hidden_next) = render_frame(
+                &ink,
+                &mut scratch,
+                false,
+                None,
+                active_next,
+                320,
+                120,
+                t0 + Duration::from_millis(25),
+            )?;
+            assert!(hidden_next.is_none() && scratch.is_none());
+            assert!(read_all(hidden_file)?.iter().all(|&b| b == 0));
+
+            // Restoring mid-reveal resumes with the erased pixel still clear.
+            let (resumed_file, resumed_next) = render_frame(
+                &ink,
+                &mut scratch,
+                true,
+                None,
+                None,
+                320,
+                120,
+                t0 + Duration::from_millis(40),
+            )?;
+            assert!(resumed_next.is_some());
+            let resumed = read_all(resumed_file)?;
+            let idx = (40 * 320 + 60) * 4;
+            assert_eq!(resumed[idx + 3], 0);
+
+            // Settled frame drops timer and scratch and keeps the erased pixel transparent.
+            let (settled_file, settled_next) = render_frame(
+                &ink,
+                &mut scratch,
+                true,
+                None,
+                resumed_next,
+                320,
+                120,
+                t0 + Duration::from_secs(5),
+            )?;
+            assert!(settled_next.is_none() && scratch.is_none());
+            let settled = read_all(settled_file)?;
+            assert_eq!(settled[idx + 3], 0);
+            assert!(settled.iter().any(|&b| b != 0));
             Ok(())
         }
     }

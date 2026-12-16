@@ -373,6 +373,11 @@ impl GnomeOverlay {
                     }
                     let _ = reply.send(res);
                 }
+                Request::Typewriter(_, reply) => {
+                    let _ = reply.send(Err(anyhow!(
+                        "Typewriter animation requires a Wayland layer-shell overlay"
+                    )));
+                }
                 Request::Retarget(_, reply) => {
                     let _ = reply.send(Err(anyhow!("Cannot move a GNOME overlay to Niri")));
                 }

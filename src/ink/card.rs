@@ -1,6 +1,14 @@
 use super::*;
 
 const DESKTOP_WIDTH: i32 = 900;
+const CHARS_PER_SECOND: f64 = 90.0;
+const MAX_REVEAL: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug)]
+struct LineSchedule {
+    start: Instant,
+    end: Instant,
+}
 
 pub(super) struct Card {
     anchor: Point,
@@ -9,6 +17,7 @@ pub(super) struct Card {
     pad_y: f32,
     color: Color,
     lines: Vec<ShapedLine>,
+    reveal: Vec<LineSchedule>,
     width: f32,
     placement: Transform,
     above: Vec<Rect>,
@@ -89,31 +98,116 @@ impl Card {
         self.erasers.len()
     }
 
-    fn shape(&mut self, text: &str, w: i32, h: i32) -> Result<()> {
+    fn shape(&mut self, text: &str, w: i32, h: i32, animate: bool) -> Result<()> {
         let available = (w - 2 * self.pad_x() as i32).max(1);
         let compact_wrap = if w >= DESKTOP_WIDTH {
             available.min((w as f32 * 0.42) as i32).max(1)
         } else {
             available
         };
-        let mut shaped = shape_lines(
-            text,
-            f64::from(self.size),
-            compact_wrap,
-            Weight::MEDIUM,
-            1.36,
-        )?;
+        let mut shaped = shape_lines(text, f64::from(self.size), compact_wrap, animate)?;
         // Widen very long standalone replies instead of crushing them into a narrow column.
         if self.lines.is_empty()
             && compact_wrap < available
             && self.height(shaped.lines.len()) + shadow_depth(self.size) > h as f32
         {
-            shaped = shape_lines(text, f64::from(self.size), available, Weight::MEDIUM, 1.36)?;
+            shaped = shape_lines(text, f64::from(self.size), available, animate)?;
         }
         self.width = self.width.max(shaped.width);
         self.lines.extend(shaped.lines);
         self.place(w as f32, h as f32);
         Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn finish_reveal(&mut self) {
+        self.reveal.clear();
+        for line in &mut self.lines {
+            line.clusters.clear();
+        }
+    }
+
+    fn schedule_reveal(&mut self, from: usize, now: Instant) {
+        self.reveal.resize(
+            self.lines.len(),
+            LineSchedule {
+                start: now,
+                end: now,
+            },
+        );
+        // Keep lines that have already started revealing untouched so visible glyphs never jump back.
+        let retime_from = self.reveal[..from].partition_point(|s| s.start < now);
+        let mut cursor = if retime_from == 0 {
+            now
+        } else {
+            self.reveal[retime_from - 1].end.max(now)
+        };
+        let pending_lines = &self.lines[retime_from..];
+        let total_clusters: usize = pending_lines.iter().map(|line| line.clusters.len()).sum();
+        if total_clusters <= 1 {
+            for schedule in &mut self.reveal[retime_from..] {
+                *schedule = LineSchedule {
+                    start: cursor,
+                    end: cursor,
+                };
+            }
+            return;
+        }
+        let deadline = now + MAX_REVEAL;
+        let budget = deadline.saturating_duration_since(cursor);
+        let rate = if budget.is_zero() {
+            f64::INFINITY
+        } else {
+            CHARS_PER_SECOND.max(total_clusters as f64 / budget.as_secs_f64())
+        };
+        for (line, schedule) in pending_lines.iter().zip(&mut self.reveal[retime_from..]) {
+            let start = cursor;
+            if !line.clusters.is_empty() && rate.is_finite() {
+                cursor += Duration::from_secs_f64(line.clusters.len() as f64 / rate);
+            }
+            *schedule = LineSchedule { start, end: cursor };
+        }
+    }
+
+    pub(super) fn reveal_end(&self, now: Instant) -> Option<Instant> {
+        let end = self.reveal.last()?.end;
+        (now < end).then_some(end)
+    }
+
+    fn line_reveal(&self, index: usize, now: Option<Instant>) -> LineReveal {
+        let Some(now) = now else {
+            return LineReveal::All;
+        };
+        let Some(&schedule) = self.reveal.get(index) else {
+            return LineReveal::All;
+        };
+        if now >= schedule.end {
+            return LineReveal::All;
+        }
+        if now <= schedule.start {
+            return LineReveal::None;
+        }
+        let clusters = &self.lines[index].clusters;
+        if clusters.is_empty() {
+            return LineReveal::All;
+        }
+        let total = schedule
+            .end
+            .saturating_duration_since(schedule.start)
+            .as_secs_f64();
+        if total <= 0.0 {
+            return LineReveal::All;
+        }
+        let elapsed = now.saturating_duration_since(schedule.start).as_secs_f64();
+        let progress = (elapsed / total).clamp(0.0, 1.0);
+        let visible = (progress * clusters.len() as f64).floor() as usize;
+        if visible == 0 {
+            LineReveal::None
+        } else if visible >= clusters.len() {
+            LineReveal::All
+        } else {
+            LineReveal::UpToStart(clusters[visible - 1])
+        }
     }
 
     fn paint_background_only(&self, pixmap: &mut Pixmap, transform: Transform) {
@@ -156,16 +250,31 @@ impl Card {
         }
     }
 
-    fn paint_inner(&self, pixmap: &mut Pixmap, transform: Transform) -> Result<()> {
+    fn paint_inner(
+        &self,
+        pixmap: &mut Pixmap,
+        transform: Transform,
+        now: Option<Instant>,
+    ) -> Result<()> {
         let placed = transform.pre_concat(self.placement);
         let width = self.total_width();
         let height = self.height(self.lines.len());
         self.paint_background_only(pixmap, transform);
+        let reveals: Vec<LineReveal> = if let Some(t) = now
+            && self.reveal_end(t).is_some()
+        {
+            (0..self.lines.len())
+                .map(|i| self.line_reveal(i, Some(t)))
+                .collect()
+        } else {
+            Vec::new()
+        };
         draw_shaped_lines(
             pixmap,
             placed,
             &TextLayout {
                 lines: &self.lines,
+                reveals: (!reveals.is_empty()).then_some(reveals.as_slice()),
                 pad_x: self.pad_x(),
                 pad_y: self.pad_y,
                 line_height: self.line_height(),
@@ -180,9 +289,14 @@ impl Card {
         Ok(())
     }
 
-    pub(super) fn paint(&self, pixmap: &mut Pixmap, transform: Transform) -> Result<()> {
+    pub(super) fn paint(
+        &self,
+        pixmap: &mut Pixmap,
+        transform: Transform,
+        now: Option<Instant>,
+    ) -> Result<()> {
         if self.above.is_empty() && self.erasers.is_empty() {
-            return self.paint_inner(pixmap, transform);
+            return self.paint_inner(pixmap, transform, now);
         }
         let canvas =
             Rect::from_xywh(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32).unwrap();
@@ -197,7 +311,7 @@ impl Card {
         let mut scratch = Pixmap::new(out_bounds.width(), out_bounds.height())
             .context("Failed to allocate card buffer")?;
         let local = transform.post_translate(-out_bounds.left() as f32, -out_bounds.top() as f32);
-        self.paint_inner(&mut scratch, local)?;
+        self.paint_inner(&mut scratch, local, now)?;
         pixmap.draw_pixmap(
             out_bounds.left(),
             out_bounds.top(),
@@ -279,6 +393,7 @@ impl Ink {
         size: f64,
         color: Color,
         text: &str,
+        now: Option<Instant>,
     ) -> Result<()> {
         ensure!(!text.trim().is_empty(), "Empty ink text");
         // Desktop ink uses 720p coordinates for a 1080p reference display.
@@ -297,26 +412,34 @@ impl Ink {
             pad_y: (size * padding).round(),
             color,
             lines: vec![],
+            reveal: vec![],
             width: 0.0,
             placement: Transform::identity(),
             above: Vec::new(),
             erasers: Vec::new(),
         };
-        new.shape(text, self.width, self.height)?;
+        new.shape(text, self.width, self.height, now.is_some())?;
         if self.can_stack
             && let Some(InkItem::Card(card)) = self.items.last_mut()
             && card.erasers.is_empty()
             && card.accepts(&new)
         {
+            let old_len = card.lines.len();
             if card.size != size {
-                card.shape(text, self.width, self.height)?;
+                card.shape(text, self.width, self.height, now.is_some())?;
             } else {
                 card.width = card.width.max(new.width);
                 card.lines.append(&mut new.lines);
                 card.place(self.width as f32, self.height as f32);
             }
+            if let Some(now) = now {
+                card.schedule_reveal(old_len, now);
+            }
             card.last_input_y = anchor.1;
         } else {
+            if let Some(now) = now {
+                new.schedule_reveal(0, now);
+            }
             for item in &self.items {
                 if let InkItem::Card(card) = item {
                     let bottom = card.text_bottom();

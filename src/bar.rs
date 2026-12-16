@@ -172,6 +172,7 @@ pub struct SettingsEditor {
     pub timeout_text: String,
     pub auto_connect: bool,
     pub overlay: bool,
+    pub typewriter: Option<bool>,
     pub hyprland_bindings: bool,
     pub portal_input: PortalInputMode,
     pub monitors: Monitors,
@@ -218,6 +219,7 @@ impl SettingsEditor {
             timeout_text: timeout_val.map(format_compact_number).unwrap_or_default(),
             auto_connect: cfg.auto_connect.unwrap_or(opts.auto_connect),
             overlay: cfg.overlay.unwrap_or(!opts.no_overlay),
+            typewriter: cfg.typewriter,
             hyprland_bindings: cfg
                 .hyprland_bindings
                 .unwrap_or_else(|| opts.share_hyprland_bindings()),
@@ -264,6 +266,7 @@ impl SettingsEditor {
         self.timeout_text = cfg.timeout.map(format_compact_number).unwrap_or_default();
         self.auto_connect = cfg.auto_connect.unwrap_or(false);
         self.overlay = cfg.overlay.unwrap_or(true);
+        self.typewriter = cfg.typewriter;
         self.hyprland_bindings = cfg.hyprland_bindings.unwrap_or(true);
         self.portal_input = cfg.portal_input.unwrap_or_default();
         self.monitors = cfg.monitors.unwrap_or_default();
@@ -329,6 +332,7 @@ impl SettingsEditor {
                 None
             },
             overlay: Some(self.overlay),
+            typewriter: self.typewriter,
             hyprland_bindings: Some(self.hyprland_bindings),
             portal_input: if cfg!(target_os = "linux") || self.portal_input != PortalInputMode::Auto
             {
@@ -465,11 +469,28 @@ fn format_compact_number(value: f64) -> String {
     }
 }
 
+fn detected_compositor(mode: Mode) -> Compositor {
+    if mode == Mode::Linux {
+        current_compositor()
+    } else {
+        Compositor::None
+    }
+}
+
+fn typewriter_supported_for(mode: Mode, compositor: Compositor) -> bool {
+    cfg!(target_os = "linux") && mode == Mode::Linux && compositor.uses_wayland_layer_shell()
+}
+
 #[derive(Clone, Debug)]
 enum BarEvent {
     Session(SessionEvent),
-    WakeStatus { listening: bool, text: String },
+    WakeStatus {
+        listening: bool,
+        text: String,
+    },
     WakeError(String),
+    #[cfg(target_os = "linux")]
+    LayerShellSupport(bool),
 }
 
 /// Pure, UI-independent state machine for the floating control bar.
@@ -477,6 +498,7 @@ enum BarEvent {
 pub struct BarState {
     pub base_opts: Options,
     compositor: Compositor,
+    layer_shell_available: bool,
     pub connection: ConnectionState,
     pub prompt_draft: String,
     pub mic: bool,
@@ -497,12 +519,18 @@ pub struct BarState {
 
 impl BarState {
     pub fn new(opts: Options) -> Self {
+        let compositor = detected_compositor(opts.mode);
+        Self::with_compositor(opts, compositor)
+    }
+
+    fn with_compositor(opts: Options, compositor: Compositor) -> Self {
         let mic = opts.mic;
         let system_audio = opts.system_audio;
         let wake_word = opts.wake_word_enabled();
         let overlay = !opts.no_overlay && opts.mode != Mode::Android;
         let hyprland_bindings = opts.share_hyprland_bindings();
         let prompt_draft = opts.prompt().to_owned();
+        let layer_shell_available = typewriter_supported_for(opts.mode, compositor);
         let settings = SettingsEditor::from_options(&opts);
         let status_line = if wake_word {
             "Starting wake-word listener…".into()
@@ -510,11 +538,8 @@ impl BarState {
             String::new()
         };
         Self {
-            compositor: if opts.mode == Mode::Linux {
-                current_compositor()
-            } else {
-                Compositor::None
-            },
+            compositor,
+            layer_shell_available,
             base_opts: opts,
             connection: ConnectionState::Disconnected,
             prompt_draft,
@@ -533,6 +558,11 @@ impl BarState {
             logs: VecDeque::new(),
             double_escape: DoubleEscape::new(),
         }
+    }
+
+    /// True when the active desktop backend supports Wayland layer-shell animations.
+    fn typewriter_supported(&self) -> bool {
+        typewriter_supported_for(self.base_opts.mode, self.compositor) && self.layer_shell_available
     }
 
     pub fn apply_saved_config(&mut self, cfg: &ConfigFile) -> BarAction {
@@ -783,6 +813,10 @@ impl BarState {
                 self.status_tone = Tone::Error;
                 self.push_log(LogKind::Error, msg);
             }
+            #[cfg(target_os = "linux")]
+            BarEvent::LayerShellSupport(available) => {
+                self.layer_shell_available = available;
+            }
         }
     }
 }
@@ -975,6 +1009,15 @@ fn spawn_driver(
                 WakePhase::Standby,
                 wake_tx.clone(),
             ));
+        }
+
+        #[cfg(target_os = "linux")]
+        if matches!(detected_compositor(base_opts.mode), Compositor::KdeWayland | Compositor::GenericWayland) {
+            let (tx, wake_ui) = (events.clone(), repaint.clone());
+            std::thread::spawn(move || {
+                let available = crate::overlay::layer_shell_version().is_ok();
+                emit(&tx, &wake_ui, BarEvent::LayerShellSupport(available));
+            });
         }
 
         loop {
@@ -1195,7 +1238,23 @@ fn spawn_driver(
                         }
                         BarAction::ApplyConfig(cfg) => {
                             let prev_wake = wake_cfg.clone();
+                            #[cfg(target_os = "linux")]
+                            let old_typewriter = base_opts.typewriter_enabled();
                             base_opts.apply_config(&cfg);
+                            #[cfg(target_os = "linux")]
+                            if old_typewriter != base_opts.typewriter_enabled()
+                                && detected_compositor(base_opts.mode).uses_wayland_layer_shell()
+                            {
+                                let enabled = base_opts.typewriter_enabled();
+                                if let Some(session) = &active {
+                                    let _ = session.control.send(ControlCommand::Typewriter(enabled)).await;
+                                }
+                                if let Some(p) = &preview
+                                    && p.renderer.set_typewriter(enabled).await.is_err()
+                                {
+                                    drop_preview(&mut preview).await;
+                                }
+                            }
                             wake_cfg = base_opts.wake_config();
                             if active.is_none() {
                                 pref_overlay =
@@ -1263,7 +1322,10 @@ fn spawn_driver(
                                 match demo::open_preview_renderer(&preview_opts).await {
                                     Ok((renderer, screen, true)) => {
                                         emit_session(&events, &repaint, SessionEvent::Log("Desktop overlay ready".into()));
-                                        preview = Some(PreviewOverlay { renderer, screen });
+                                        preview = Some(PreviewOverlay {
+                                            renderer,
+                                            screen,
+                                        });
                                     }
                                     Ok((_, _, false)) => {
                                         emit_session(&events, &repaint, SessionEvent::Log(
@@ -1882,6 +1944,7 @@ impl BarApp {
                 ScrollArea::vertical()
                     .id_salt("settings_scroll")
                     .max_height(SETTINGS_HEIGHT)
+                    .min_scrolled_height(SETTINGS_HEIGHT)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 7.0);
@@ -1932,6 +1995,8 @@ impl BarApp {
         save_immediate: &mut bool,
         mark_debounced: &mut bool,
     ) {
+        let typewriter_supported = self.state.typewriter_supported();
+        let forced = self.state.base_opts.typewriter || self.state.base_opts.no_typewriter;
         let s = &mut self.state.settings;
 
         // Theme + Reasoning effort
@@ -2031,6 +2096,32 @@ impl BarApp {
                 *save_immediate = true;
             }
         });
+
+        if typewriter_supported {
+            ui.horizontal_wrapped(|ui| {
+                let mut enabled = s.typewriter.unwrap_or(false);
+                if toggle_chip(ui, p, &mut enabled, "Typewriter animation", true, false)
+                    .on_hover_text(
+                        "Reveal reply text progressively on Wayland layer-shell overlays",
+                    )
+                    .clicked()
+                {
+                    s.typewriter = Some(enabled);
+                    *save_immediate = true;
+                }
+                let (hint, color) = if forced {
+                    (
+                        "A command-line flag overrides this setting for this run.",
+                        p.amber,
+                    )
+                } else if !s.overlay {
+                    ("Enable Overlay to see replies.", p.amber)
+                } else {
+                    ("Show reply text one character at a time.", p.muted)
+                };
+                ui.label(RichText::new(hint).size(11.5).color(color));
+            });
+        }
 
         #[cfg(target_os = "linux")]
         ui.horizontal(|ui| {
@@ -2690,6 +2781,19 @@ fn button(
     enabled: bool,
     spec: ButtonSpec,
 ) -> egui::Response {
+    let response = button_raw(ui, label, tint, lead, enabled, spec);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    response
+}
+
+fn button_raw(
+    ui: &mut egui::Ui,
+    label: &str,
+    tint: Tint,
+    lead: Lead,
+    enabled: bool,
+    spec: ButtonSpec,
+) -> egui::Response {
     let font = FontId::proportional(spec.font);
     let text_width = ui
         .painter()
@@ -2708,7 +2812,6 @@ fn button(
         Sense::hover()
     };
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, spec.height), sense);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
 
     if ui.is_rect_visible(rect) {
         let tint = if response.is_pointer_button_down_on() {
@@ -2718,12 +2821,17 @@ fn button(
         } else {
             tint
         };
+        let stroke = if response.has_focus() {
+            Stroke::new(1.5, ui.visuals().selection.stroke.color)
+        } else {
+            Stroke::new(1.0, tint.stroke)
+        };
         let painter = ui.painter();
         painter.rect(
             rect,
             CornerRadius::same(spec.radius),
             tint.fill,
-            Stroke::new(1.0, tint.stroke),
+            stroke,
             StrokeKind::Inside,
         );
         let galley = painter.layout_no_wrap(label.to_owned(), font, tint.text);
@@ -2798,7 +2906,7 @@ fn toggle_chip(
     } else {
         palette.disabled(tint)
     };
-    let response = button(
+    let response = button_raw(
         ui,
         label,
         tint,
@@ -2809,6 +2917,9 @@ fn toggle_chip(
     if response.clicked() {
         *selected = !*selected;
     }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, *selected, label)
+    });
     response
 }
 
@@ -3490,6 +3601,104 @@ mod tests {
 
         assert!(editor.remove_action("wave"));
         assert!(editor.actions.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn typewriter_setting_persists_reloads_and_updates_session_options() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_path = dir.path().join("freefall").join("config.toml");
+
+        let opts = Options::parse_from([
+            "freefall",
+            "--bar",
+            "--mode",
+            "linux",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]);
+        let mut state = BarState::with_compositor(opts, Compositor::Hyprland);
+        assert!(!state.base_opts.typewriter_enabled());
+        assert_eq!(state.settings.typewriter, None);
+        assert!(!state.session_options(None).typewriter_enabled());
+        #[cfg(target_os = "linux")]
+        assert!(state.typewriter_supported());
+
+        // Toggle on, save, and apply live.
+        state.settings.typewriter = Some(true);
+        let saved = state
+            .settings
+            .save_now()
+            .expect("typewriter setting should save");
+        assert_eq!(saved.typewriter, Some(true));
+        let action = state.apply_saved_config(&saved);
+        assert!(matches!(action, BarAction::ApplyConfig(_)));
+        assert!(state.base_opts.typewriter_enabled());
+        assert!(state.session_options(None).typewriter_enabled());
+
+        // Restart into a fresh Options + BarState and verify persistence.
+        let mut restarted_opts = Options::parse_from([
+            "freefall",
+            "--bar",
+            "--mode",
+            "linux",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]);
+        restarted_opts.load_session_config()?;
+        let mut restarted = BarState::with_compositor(restarted_opts, Compositor::Hyprland);
+        assert!(restarted.base_opts.typewriter_enabled());
+        assert_eq!(restarted.settings.typewriter, Some(true));
+        assert!(restarted.session_options(None).typewriter_enabled());
+
+        // External edit on disk is picked up cleanly by Reload.
+        let updated = std::fs::read_to_string(&config_path)?
+            .replace("typewriter = true", "typewriter = false");
+        std::fs::write(&config_path, updated)?;
+        let reloaded = restarted
+            .settings
+            .reload(Some(&config_path))
+            .expect("reload should succeed");
+        assert_eq!(reloaded.typewriter, Some(false));
+        assert_eq!(restarted.settings.typewriter, Some(false));
+        let _ = restarted.apply_saved_config(&reloaded);
+        assert!(!restarted.base_opts.typewriter_enabled());
+        assert!(!restarted.session_options(None).typewriter_enabled());
+        Ok(())
+    }
+
+    #[test]
+    fn typewriter_overrides_do_not_change_the_saved_preference() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        for (cli, saved, expected) in [
+            ("--typewriter", false, true),
+            ("--no-typewriter", true, false),
+        ] {
+            std::fs::write(
+                &path,
+                format!("typewriter = {saved}\nportal_input = \"dbus\"\n"),
+            )?;
+            let mut opts = Options::parse_from([
+                "freefall",
+                "--bar",
+                "--mode",
+                "linux",
+                "--config",
+                path.to_str().unwrap(),
+                cli,
+            ]);
+            opts.load_session_config()?;
+            let mut state = BarState::with_compositor(opts, Compositor::GnomeWayland);
+            assert!(!state.typewriter_supported());
+            assert_eq!(state.settings.typewriter, Some(saved));
+            state.settings.fps = 12.0;
+            let config = state.settings.save_now().expect("save settings");
+            let _ = state.apply_saved_config(&config);
+            assert_eq!(state.session_options(None).typewriter_enabled(), expected);
+            assert_eq!(ConfigFile::load_from_path(&path)?.typewriter, Some(saved));
+            assert_eq!(state.settings.portal_input, PortalInputMode::Dbus);
+        }
         Ok(())
     }
 }

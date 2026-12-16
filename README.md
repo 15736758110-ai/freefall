@@ -57,7 +57,7 @@ nix run . -- --mode linux --demo
 freefall.exe --mode windows --demo
 ```
 
-This draws sample strokes, labels, and eraser passes over your desktop without reading credentials, opening a network connection, or injecting input.
+This draws sample strokes, labels, and eraser passes over your desktop without reading credentials, opening a network connection, or injecting input. Add `--typewriter` to preview animated replies on Wayland layer-shell desktops.
 
 ### 2. Launch the native floating control bar (`--bar`)
 
@@ -221,6 +221,7 @@ reasoning_effort = "low"
 fps = 10.0
 mic = false
 overlay = true
+typewriter = false
 hyprland_bindings = true
 monitors = "focused"
 auto_connect = false
@@ -233,6 +234,8 @@ stop_phrases = ["stop freefall"]
 threshold = 0.25
 chimes = true
 ```
+
+Reply text appears immediately by default. To reveal it progressively on Wayland layer-shell desktops, turn on **Settings → General → Typewriter animation** in the bar, set `typewriter = true`, or pass `--typewriter`. The toggle applies to the current overlay and future sessions. Turning it off finishes the current reply. Use `--no-typewriter` for instant replies. On X11, the GNOME Shell extension, Windows and the sandbox, replies always appear immediately. The setting leaves speech and local action results unchanged.
 
 ### Hands-free wake word (`--wake-word` and **Wake** toggle)
 

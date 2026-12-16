@@ -3,6 +3,7 @@ use std::{
     collections::HashMap,
     f64::consts::{FRAC_PI_2, PI},
     sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -228,7 +229,41 @@ impl TextBlock {
 
 struct ShapedLine {
     glyphs: Vec<LayoutGlyph>,
+    clusters: Vec<usize>,
     baseline: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineReveal {
+    None,
+    UpToStart(usize),
+    All,
+}
+
+// A reveal step must never split either a shaped glyph cluster or a grapheme.
+// Keep byte offsets in reading order, including for RTL and mixed-direction runs.
+fn logical_clusters(text: &str, glyphs: &[LayoutGlyph]) -> Vec<usize> {
+    use unicode_segmentation::GraphemeCursor;
+
+    let mut spans: Vec<_> = glyphs.iter().map(|g| (g.start, g.end, g.w)).collect();
+    spans.sort_unstable_by_key(|&(start, end, _)| (start, end));
+    let mut clusters = Vec::new();
+    let mut covered = 0;
+    for (start, end, width) in spans {
+        if let Some(last) = clusters.last_mut()
+            && (start < covered
+                || width == 0.0
+                || !GraphemeCursor::new(start, text.len(), true)
+                    .is_boundary(text, 0)
+                    .unwrap_or(false))
+        {
+            *last = start;
+        } else {
+            clusters.push(start);
+        }
+        covered = covered.max(end);
+    }
+    clusters
 }
 
 struct ShapedText {
@@ -237,14 +272,9 @@ struct ShapedText {
     line_height: f32,
 }
 
-fn shape_lines(
-    text: &str,
-    size: f64,
-    max_width: i32,
-    weight: Weight,
-    spacing: f64,
-) -> Result<ShapedText> {
-    let block = TextBlock::styled(text, size, max_width, weight, spacing)?;
+fn shape_lines(text: &str, size: f64, max_width: i32, animate: bool) -> Result<ShapedText> {
+    let spacing = 1.36;
+    let block = TextBlock::styled(text, size, max_width, Weight::MEDIUM, spacing)?;
     let font_size = (size as f32).max(1.0);
     let line_height = ((size * spacing).ceil() as f32).max(font_size + 1.0);
     let mut lines = Vec::new();
@@ -266,8 +296,14 @@ fn shape_lines(
             glyphs.iter().map(|g| g.x + g.w).fold(0.0_f32, f32::max)
         };
         max_w = max_w.max(line_w.ceil());
+        let clusters = if animate {
+            logical_clusters(run.text, &glyphs)
+        } else {
+            Vec::new()
+        };
         lines.push(ShapedLine {
             glyphs,
+            clusters,
             baseline: run.line_y - run.line_top,
         });
     }
@@ -281,6 +317,7 @@ fn shape_lines(
 
 struct TextLayout<'a> {
     lines: &'a [ShapedLine],
+    reveals: Option<&'a [LineReveal]>,
     pad_x: f32,
     pad_y: f32,
     line_height: f32,
@@ -305,8 +342,20 @@ fn rasterize_shaped_lines(
     let (ox, oy) = origin;
     let (dx, dy) = subpixel;
     for (index, line) in layout.lines.iter().enumerate() {
+        let reveal = layout
+            .reveals
+            .and_then(|r| r.get(index).copied())
+            .unwrap_or(LineReveal::All);
+        if reveal == LineReveal::None {
+            continue;
+        }
         let y = layout.pad_y + index as f32 * layout.line_height + line.baseline;
         for glyph in &line.glyphs {
+            if let LineReveal::UpToStart(max_start) = reveal
+                && glyph.start > max_start
+            {
+                continue;
+            }
             let physical = glyph.physical((layout.pad_x * scale + dx, y * scale + dy), scale);
             swash_cache.with_pixels(font_system, physical.cache_key, text_color, |x, y, c| {
                 let (r, g, b, a) = c.as_rgba_tuple();
@@ -718,10 +767,11 @@ impl InkItem {
         transform: Transform,
         canvas_w: i32,
         canvas_h: i32,
+        now: Option<Instant>,
     ) -> Result<()> {
         match self {
             Self::Pen(stroke) => stroke.paint(canvas, transform, canvas_w, canvas_h),
-            Self::Card(card) => card.paint(canvas, transform),
+            Self::Card(card) => card.paint(canvas, transform, now),
         }
     }
 
@@ -736,6 +786,7 @@ impl InkItem {
 pub struct Ink {
     width: i32,
     height: i32,
+    typewriter: bool,
     base_raster: Option<Pixmap>,
     // Only compacted cards need separate coverage to distinguish reply erasures from pen erasures.
     base_replies: Option<Pixmap>,
@@ -797,9 +848,14 @@ pub fn is_reply(cmd: &Value) -> bool {
 
 impl Ink {
     pub fn new(width: u32, height: u32) -> Self {
+        Self::with_typewriter(width, height, false)
+    }
+
+    pub fn with_typewriter(width: u32, height: u32, typewriter: bool) -> Self {
         Self {
             width: width as i32,
             height: height as i32,
+            typewriter,
             base_raster: None,
             base_replies: None,
             items: vec![],
@@ -817,8 +873,26 @@ impl Ink {
             && self.status.is_none()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn typewriter_enabled(&self) -> bool {
+        self.typewriter
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn set_typewriter(&mut self, enabled: bool) {
+        if self.typewriter && !enabled {
+            for item in &mut self.items {
+                if let InkItem::Card(card) = item {
+                    card.finish_reveal();
+                }
+            }
+        }
+        self.typewriter = enabled;
+    }
+
     pub fn reset(&mut self) {
-        *self = Self::new(self.width as u32, self.height as u32);
+        let typewriter = self.typewriter;
+        *self = Self::with_typewriter(self.width as u32, self.height as u32, typewriter);
     }
 
     pub fn set_status(&mut self, text: String, tone: Tone) {
@@ -827,6 +901,15 @@ impl Ink {
     }
 
     pub fn apply(&mut self, cmd: &Value) -> Result<bool> {
+        self.apply_inner(cmd, self.typewriter.then(Instant::now))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_at(&mut self, cmd: &Value, now: Instant) -> Result<bool> {
+        self.apply_inner(cmd, self.typewriter.then_some(now))
+    }
+
+    fn apply_inner(&mut self, cmd: &Value, now: Option<Instant>) -> Result<bool> {
         let kind = cmd["type"].as_str().context("Missing drawing type")?;
         ensure!(is_drawing(kind), "Unsupported drawing type");
         let short = kind.rsplit('.').next().unwrap_or_default();
@@ -838,11 +921,11 @@ impl Ink {
                 self.positions.clear();
                 self.shapes.clear();
             }
-            "ink" => return self.draw_ink(cmd, cmd["tool"].as_str().unwrap_or("pen")),
+            "ink" => return self.draw_ink(cmd, cmd["tool"].as_str().unwrap_or("pen"), now),
             "pen" | "pen2" | "pen3" | "pen4" | "pen5" | "pen6" | "pen7" | "eraser" => {
-                return self.draw_ink(cmd, short);
+                return self.draw_ink(cmd, short, now);
             }
-            "text1" if cmd["points"].is_array() => return self.draw_ink(cmd, short),
+            "text1" if cmd["points"].is_array() => return self.draw_ink(cmd, short, now),
             _ => {
                 // Validate before storing a shape that must be replayable on every redraw.
                 let mut scratch =
@@ -861,7 +944,7 @@ impl Ink {
         Ok(short == "clear")
     }
 
-    fn draw_ink(&mut self, cmd: &Value, tool: &str) -> Result<bool> {
+    fn draw_ink(&mut self, cmd: &Value, tool: &str, now: Option<Instant>) -> Result<bool> {
         let mut cleared = false;
         ensure!(
             matches!(
@@ -881,7 +964,7 @@ impl Ink {
         let color = Color::parse(cmd["color"].as_str().unwrap_or("primary"));
         if tool == "text1" {
             let text = cmd["text"].as_str().context("Missing ink text")?;
-            self.add_card(path[0], size, color, text)?;
+            self.add_card(path[0], size, color, text, now)?;
         } else if tool == "eraser" {
             let eraser = Eraser {
                 path: Arc::new(polyline(&path)?),
@@ -974,7 +1057,13 @@ impl Ink {
                     None,
                 );
             }
-            item.paint(&mut raster, Transform::identity(), self.width, self.height)?;
+            item.paint(
+                &mut raster,
+                Transform::identity(),
+                self.width,
+                self.height,
+                None,
+            )?;
         }
         if !empty(&raster) {
             self.base_raster = Some(raster);
@@ -994,6 +1083,45 @@ impl Ink {
         height: i32,
         view: Option<View>,
     ) -> Result<()> {
+        self.paint_with_time(pixmap, width, height, view, None)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn paint_at(
+        &self,
+        pixmap: &mut Pixmap,
+        width: i32,
+        height: i32,
+        view: Option<View>,
+        now: Instant,
+    ) -> Result<Option<Instant>> {
+        let time = self.typewriter.then_some(now);
+        self.paint_with_time(pixmap, width, height, view, time)?;
+        Ok(self.reveal_end(now))
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn reveal_end(&self, now: Instant) -> Option<Instant> {
+        if !self.typewriter {
+            return None;
+        }
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                InkItem::Card(card) => card.reveal_end(now),
+                InkItem::Pen(_) => None,
+            })
+            .max()
+    }
+
+    fn paint_with_time(
+        &self,
+        pixmap: &mut Pixmap,
+        width: i32,
+        height: i32,
+        view: Option<View>,
+        now: Option<Instant>,
+    ) -> Result<()> {
         let view = view.unwrap_or(View {
             x: 0.0,
             y: 0.0,
@@ -1011,7 +1139,7 @@ impl Ink {
             draw_raster(pixmap, raster, scale);
         }
         for item in &self.items {
-            item.paint(pixmap, scale, self.width, self.height)?;
+            item.paint(pixmap, scale, self.width, self.height, now)?;
         }
         if let Some((text, tone)) = self.status.as_ref().filter(|_| view.status) {
             let mut block = TextBlock::new(text, 20.0, width - 64)?;
@@ -1247,13 +1375,7 @@ impl LabelLayout {
         let size = size.min(h / 2.0).min(w / 2.0).max(1.0);
         let pad_x = (size * 0.76).round().max(12.0);
         let pad_y = (size * 0.43).round().max(8.0);
-        let shaped = shape_lines(
-            text,
-            size,
-            (canvas_w - 2 * pad_x as i32).max(1),
-            Weight::MEDIUM,
-            1.36,
-        )?;
+        let shaped = shape_lines(text, size, (canvas_w - 2 * pad_x as i32).max(1), false)?;
         let text_height = f64::from(shaped.line_height) * shaped.lines.len() as f64;
         let width = f64::from(shaped.width) + 2.0 * pad_x;
         let height = text_height + 2.0 * pad_y;
@@ -1354,6 +1476,7 @@ impl LabelLayout {
             placed,
             &TextLayout {
                 lines: &shaped.lines,
+                reveals: None,
                 pad_x: pad_x as f32,
                 pad_y: pad_y as f32,
                 line_height: shaped.line_height,
@@ -2084,15 +2207,9 @@ mod tests {
         ])?;
         let wrapped = "A desktop reply long enough to wrap onto another line of text.";
         assert_eq!(
-            shape_lines(
-                wrapped,
-                28.0 * 2.0 / 3.0,
-                (960.0 * 0.42) as i32,
-                Weight::MEDIUM,
-                1.36
-            )?
-            .lines
-            .len(),
+            shape_lines(wrapped, 28.0 * 2.0 / 3.0, (960.0 * 0.42) as i32, false)?
+                .lines
+                .len(),
             2
         );
         compare(&[(40, wrapped), (78, "next")])?;
@@ -2292,6 +2409,296 @@ mod tests {
         assert!(!ink.is_empty());
         ink.reset();
         assert!(ink.is_empty());
+        Ok(())
+    }
+
+    fn pixels_at(ink: &Ink, now: Instant) -> Result<(Vec<u32>, Option<Instant>)> {
+        let mut pixmap = Pixmap::new(ink.width as u32, ink.height as u32)
+            .context("Failed to allocate test pixmap")?;
+        let end = ink.paint_at(&mut pixmap, ink.width, ink.height, None, now)?;
+        let data = pixmap
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&[r, g, b, a]| u32::from_be_bytes([a, r, g, b]))
+            .collect();
+        Ok((data, end))
+    }
+
+    #[test]
+    fn typewriter_is_off_by_default_and_ignores_non_reply_drawings() -> Result<()> {
+        let t0 = Instant::now();
+        let mut plain = Ink::new(640, 480);
+        plain.apply_at(
+            &json!({"type":"text1","points":[[96,40]],"text":"Hello World"}),
+            t0,
+        )?;
+        assert!(plain.reveal_end(t0).is_none());
+        let plain_layout = shape_lines("Hello World", 20.0, 640, false)?;
+        assert!(
+            plain_layout
+                .lines
+                .iter()
+                .all(|line| line.clusters.is_empty())
+        );
+        let (animated, end) = pixels_at(&plain, t0)?;
+        assert!(end.is_none());
+        assert_eq!(animated, pixels(&plain)?);
+
+        let mut tw = Ink::with_typewriter(640, 480, true);
+        tw.apply_at(&outline(), t0)?;
+        tw.apply_at(
+            &json!({"type":"box","origin":[40,40],"size":[160,80],"label":"Box Label"}),
+            t0,
+        )?;
+        tw.apply_at(
+            &json!({"type":"annotations.label","x":60,"y":180,"text":"Standalone"}),
+            t0,
+        )?;
+        tw.set_status("Status banner".into(), Tone::Info);
+        assert!(tw.reveal_end(t0).is_none());
+        let (frame, end) = pixels_at(&tw, t0)?;
+        assert!(end.is_none());
+        assert_eq!(frame, pixels(&tw)?);
+        Ok(())
+    }
+
+    #[test]
+    fn switching_typewriter_mid_reply_finishes_once_and_preserves_existing_text() -> Result<()> {
+        let mut ink = Ink::with_typewriter(640, 360, true);
+        let t = Instant::now();
+        let first = json!({"type":"text1","points":[[50,40]],"text":"A long reply for testing the animation switch"});
+        ink.apply_at(&first, t)?;
+        let complete = pixels(&ink)?;
+        assert_ne!(pixels_at(&ink, t)?.0, complete);
+        ink.set_typewriter(false);
+        assert_eq!(pixels_at(&ink, t)?, (complete.clone(), None));
+        ink.set_typewriter(true);
+        assert_eq!(pixels_at(&ink, t)?, (complete, None));
+        ink.apply_at(
+            &json!({"type":"text1","points":[[50,80]],"text":"A second reply"}),
+            t,
+        )?;
+        assert!(ink.reveal_end(t).is_some());
+        ink.reset();
+        ink.apply_at(&first, t)?;
+        assert!(ink.reveal_end(t).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn typewriter_reveals_in_logical_order_for_ltr_rtl_bidi_and_combining() -> Result<()> {
+        let t0 = Instant::now();
+        let cyan_xs = |frame: &[u32], width: usize| -> Vec<usize> {
+            frame
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| (*p & 0xff) > 150 && ((*p >> 8) & 0xff) > 150)
+                .map(|(i, _)| i % width)
+                .collect()
+        };
+
+        // LTR reveals left-to-right and settles pixel-identically to instant paint.
+        let mut ltr = Ink::with_typewriter(640, 240, true);
+        ltr.apply_at(
+            &json!({"type":"text1","color":"cyan","size":28,"points":[[80,40]],"text":"Hello World"}),
+            t0,
+        )?;
+        let end = ltr.reveal_end(t0).expect("LTR reply should animate");
+        let (start_frame, start_end) = pixels_at(&ltr, t0)?;
+        assert_eq!(start_end, Some(end));
+        assert!(cyan_xs(&start_frame, 640).is_empty());
+
+        let settled = pixels(&ltr)?;
+        let settled_xs = cyan_xs(&settled, 640);
+        let mid_x = (*settled_xs.iter().min().unwrap() + *settled_xs.iter().max().unwrap()) / 2;
+
+        let (early_frame, early_end) = pixels_at(&ltr, t0 + (end - t0) / 4)?;
+        assert_eq!(early_end, Some(end));
+        let early_xs = cyan_xs(&early_frame, 640);
+        assert!(!early_xs.is_empty());
+        assert!(*early_xs.iter().max().unwrap() < mid_x);
+
+        let (done_frame, done_end) = pixels_at(&ltr, end)?;
+        assert!(done_end.is_none());
+        assert_eq!(done_frame, settled);
+
+        // RTL (Hebrew & Arabic) must reveal right-to-left (logical first character is on the right).
+        for (label, text) in [("hebrew", "שלום עולם"), ("arabic", "مرحبا بالعالم")]
+        {
+            let mut rtl = Ink::with_typewriter(640, 240, true);
+            rtl.apply_at(
+                &json!({"type":"text1","color":"cyan","size":28,"points":[[80,40]],"text":text}),
+                t0,
+            )?;
+            let end = rtl
+                .reveal_end(t0)
+                .unwrap_or_else(|| panic!("{label} should animate"));
+            let settled = pixels(&rtl)?;
+            let all_xs = cyan_xs(&settled, 640);
+            let min_x = *all_xs.iter().min().unwrap();
+            let max_x = *all_xs.iter().max().unwrap();
+            let mid_x = (min_x + max_x) / 2;
+
+            let (early, _) = pixels_at(&rtl, t0 + (end - t0) / 5)?;
+            let early_xs = cyan_xs(&early, 640);
+            assert!(!early_xs.is_empty(), "{label} early frame had no glyphs");
+            assert!(
+                *early_xs.iter().min().unwrap() > mid_x,
+                "{label} revealed left side before right side: min={} mid={}",
+                early_xs.iter().min().unwrap(),
+                mid_x
+            );
+            let (done, done_end) = pixels_at(&rtl, end)?;
+            assert!(done_end.is_none());
+            assert_eq!(done, settled);
+        }
+
+        // Combining marks stay attached to their base characters as single clusters.
+        let shaped = shape_lines("e\u{0301} a\u{0302}\u{0308}", 24.0, 400, true)?;
+        assert_eq!(shaped.lines.len(), 1);
+        assert_eq!(shaped.lines[0].clusters.len(), 3);
+
+        // Mixed Bidi and single-cluster / ZWSP edge cases settle cleanly without panicking.
+        let mut bidi = Ink::with_typewriter(640, 240, true);
+        bidi.apply_at(
+            &json!({"type":"text1","color":"cyan","size":28,"points":[[80,40]],"text":"OK שלום!"}),
+            t0,
+        )?;
+        let bidi_end = bidi.reveal_end(t0).expect("bidi should animate");
+        assert_eq!(pixels_at(&bidi, bidi_end)?.0, pixels(&bidi)?);
+
+        for instant_text in ["H", "\u{200b}", "🇯🇵", "👩‍💻", "שָׁ"] {
+            let mut single = Ink::with_typewriter(640, 240, true);
+            single.apply_at(
+                &json!({"type":"text1","points":[[80,40]],"text":instant_text}),
+                t0,
+            )?;
+            assert!(single.reveal_end(t0).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn typewriter_preserves_card_stacking_and_bounds_burst_duration() -> Result<()> {
+        let t0 = Instant::now();
+        let reply = |y, text: &str| json!({"type":"computer.ink","tool":"text1","color":"cyan","size":28,"points":[[96,y]],"text":text});
+        let mut ink = Ink::with_typewriter(960, 320, true);
+        ink.apply_at(&reply(40, "abcdefghij"), t0)?;
+        let first_end = ink.reveal_end(t0).expect("first line animates");
+        let mid = t0 + (first_end - t0) / 2;
+        let (before_stack, _) = pixels_at(&ink, mid)?;
+
+        // Stacking mid-reveal keeps one card, queues the new line after line 1, and does not
+        // rewind already-visible pixels on line 1.
+        ink.apply_at(&reply(66, "klmnopqrst"), mid)?;
+        assert_eq!(card_count(&ink), 1);
+        let second_end = ink.reveal_end(mid).expect("stacked line animates");
+        assert!(second_end > first_end);
+        let (at_mid, _) = pixels_at(&ink, mid)?;
+        for y in 40..72 {
+            let row = y * 960..(y + 1) * 960;
+            for (before, after) in before_stack[row.clone()].iter().zip(&at_mid[row]) {
+                if (*before & 0xff) > 150 {
+                    assert_eq!(*before, *after);
+                }
+            }
+        }
+        assert_eq!(pixels_at(&ink, second_end)?.0, pixels(&ink)?);
+
+        // Stacking after settle animates only the newly appended line starting at arrival time.
+        let later = second_end + Duration::from_secs(3);
+        ink.apply_at(&reply(92, "uvwxyz1234"), later)?;
+        assert_eq!(card_count(&ink), 1);
+        let third_end = ink.reveal_end(later).expect("appended line animates");
+        assert!(third_end > later);
+        assert_eq!(pixels_at(&ink, third_end)?.0, pixels(&ink)?);
+
+        // Huge replies and rapid stacked bursts stay strictly bounded to <= 2s.
+        let mut huge = Ink::with_typewriter(1280, 720, true);
+        huge.apply_at(
+            &json!({"type":"text1","points":[[32,32]],"text":"a very long message ".repeat(140)}),
+            t0,
+        )?;
+        let huge_end = huge.reveal_end(t0).expect("huge reply animates");
+        assert!(huge_end <= t0 + Duration::from_millis(2005));
+        assert_eq!(pixels_at(&huge, huge_end)?.0, pixels(&huge)?);
+        Ok(())
+    }
+
+    #[test]
+    fn pen_blots_out_reply_and_partial_erasure_during_reveal_persists() -> Result<()> {
+        let t0 = Instant::now();
+        for compact in [false, true] {
+            let mut ink = Ink::with_typewriter(480, 240, true);
+            ink.apply_at(
+                &json!({"type":"text1","points":[[96,40]],"text":"first line\nsecond line"}),
+                t0,
+            )?;
+            let end = ink.reveal_end(t0).expect("reply animates");
+            let mid = t0 + (end - t0) / 3;
+
+            // Pen stroke drawn during reveal blots out the reply both mid-reveal and settled.
+            ink.apply_at(
+                &json!({"type":"pen","size":20,"color":"#ff0000ff","points":[[135,55],[135,105]]}),
+                mid,
+            )?;
+
+            // Partial erasure during reveal hits once (never double-clears on repeat) and stays
+            // erased even as later lines finish revealing, at HiDPI scales, and after compaction.
+            let erase = json!({"type":"eraser","points":[[110,60],[110,100]],"size":20});
+            assert!(ink.apply_at(&erase, mid)?);
+            assert!(!ink.apply_at(&erase, mid)?);
+
+            if compact {
+                for _ in 0..MAX_VECTOR_ITEMS {
+                    ink.apply_at(&json!({"type":"pen","points":[[340,30],[380,30]]}), mid)?;
+                }
+                assert!(ink.base_replies.is_some());
+                assert!(ink.reveal_end(mid).is_none());
+            }
+
+            for t in [mid, end, end + Duration::from_secs(1)] {
+                for (w, h) in [(480, 240), (720, 360), (960, 480)] {
+                    let mut frame = Pixmap::new(w, h).unwrap();
+                    let _ = ink.paint_at(&mut frame, w as i32, h as i32, None, t)?;
+                    let at = |x, y| frame.pixel(x * w / 480, y * h / 240).unwrap();
+                    // Erased strip stays transparent on both line 1 and line 2.
+                    assert_eq!(at(110, 60).alpha(), 0, "compact={compact} {w}x{h}");
+                    assert_eq!(at(110, 100).alpha(), 0, "compact={compact} {w}x{h}");
+                    // Red pen blots out card pixels on both line 1 and line 2.
+                    assert_eq!(at(135, 60).red(), 255, "compact={compact} {w}x{h}");
+                    assert_eq!(at(135, 100).red(), 255, "compact={compact} {w}x{h}");
+                    // Unerased area remains present.
+                    assert_ne!(at(160, 60).alpha(), 0, "compact={compact} {w}x{h}");
+                }
+            }
+        }
+
+        // Full wipe during reveal stops animation immediately, and reset preserves typewriter.
+        let mut ink = Ink::with_typewriter(480, 240, true);
+        ink.apply_at(
+            &json!({"type":"text1","points":[[96,40]],"text":"wipe me"}),
+            t0,
+        )?;
+        assert!(ink.reveal_end(t0).is_some());
+        assert!(ink.apply_at(&json!({"type":"eraser","size":260,"points":[[120,60]]}), t0)?);
+        assert!(ink.reveal_end(t0).is_none());
+
+        ink.apply_at(
+            &json!({"type":"text1","points":[[96,40]],"text":"before reset"}),
+            t0,
+        )?;
+        assert!(ink.reveal_end(t0).is_some());
+        ink.reset();
+        assert!(ink.is_empty());
+        assert!(ink.reveal_end(t0).is_none());
+        ink.apply_at(
+            &json!({"type":"text1","points":[[96,40]],"text":"after reset"}),
+            t0,
+        )?;
+        assert!(ink.reveal_end(t0).is_some());
         Ok(())
     }
 }

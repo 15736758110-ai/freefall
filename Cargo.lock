@@ -1943,6 +1943,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tract-onnx",
+ "unicode-segmentation",
  "uuid",
  "wayland-client",
  "wayland-protocols",

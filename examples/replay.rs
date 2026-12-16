@@ -29,7 +29,13 @@ async fn main() -> Result<()> {
         outputs.len() == 1 && outputs[0]["name"] == "HEADLESS-1",
         "Unexpected display"
     );
-    let opts = Options::parse_from(["freefall", "--mode", "linux"]);
+    let mut args = vec![
+        "freefall".to_owned(),
+        "--mode".to_owned(),
+        "linux".to_owned(),
+    ];
+    args.extend(env::args().skip(1));
+    let opts = Options::parse_from(args);
     let mut backend = Backend::open(&opts).await?;
     ensure!(backend.screen.ink, "Layer shell required");
     let mut lines = BufReader::new(io::stdin()).lines();
