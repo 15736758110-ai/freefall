@@ -69,6 +69,7 @@ pub struct Options {
 
 #[derive(Default)]
 pub struct Stats {
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     report_voice: bool,
     sent: AtomicU64,
     received: AtomicU64,

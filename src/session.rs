@@ -567,7 +567,10 @@ impl Session<'_> {
             if deadline <= tokio::time::Instant::now() {
                 let reason = format!("Disconnected after {seconds}s of inactivity");
                 self.disconnected(&reason);
-                self.notify(SessionEvent::Log(reason));
+                self.notify(SessionEvent::Status {
+                    text: reason,
+                    tone: Tone::Info,
+                });
                 return Ok(());
             }
             tokio::time::sleep_until(deadline).await;
@@ -801,7 +804,12 @@ impl Session<'_> {
                     }
                     if matches!(
                         kind,
-                        "computer.label.updated" | "annotations.clear" | "input.accepted"
+                        "computer.label.updated"
+                            | "annotations.clear"
+                            | "input.accepted"
+                            | "computer.safety.started"
+                            | "computer.safety.finished"
+                            | "computer.confirm.cancel"
                     ) {
                         self.touch();
                     }
@@ -2419,8 +2427,10 @@ mod tests {
         .await??;
         assert!(start.elapsed() >= Duration::from_secs(1));
         assert!(
-            std::iter::from_fn(|| logs.try_recv().ok())
-                .any(|ev| matches!(ev, SessionEvent::Log(reason) if reason.contains("inactivity")))
+            std::iter::from_fn(|| logs.try_recv().ok()).any(|ev| matches!(
+                ev,
+                SessionEvent::Status { text, tone: Tone::Info } if text.contains("inactivity")
+            ))
         );
         Ok(())
     }
@@ -2484,6 +2494,16 @@ mod tests {
             ]}),
         )
         .await?;
+        assert!(timeout(pause, &mut run).await.is_err());
+        receive(&peer, json!({"type":"computer.safety.started"})).await?;
+        assert!(timeout(pause, &mut run).await.is_err());
+        receive(
+            &peer,
+            json!({"type":"computer.safety.finished","outcome":"allowed"}),
+        )
+        .await?;
+        assert!(timeout(pause, &mut run).await.is_err());
+        receive(&peer, json!({"type":"computer.confirm.cancel"})).await?;
         assert!(timeout(pause, &mut run).await.is_err());
         peer.incoming
             .send(json!({"kind":"stats","audio_tx":123}))
