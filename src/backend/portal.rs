@@ -62,6 +62,7 @@ use tokio::{
 use xkbcommon::xkb;
 
 use super::{
+    PortalGrants,
     capture::{ActionBanner, Dimensions, encode_rgba, scale_screen},
     keys,
 };
@@ -814,6 +815,7 @@ struct EisActor {
     connection: reis::event::Connection,
     epoch: Instant,
     sequence: u32,
+    grants: PortalGrants,
     mapping_id: Option<String>,
     logical_rect: Option<(i32, i32, u32, u32)>,
     pointer_abs: Option<EisDeviceSlot>,
@@ -826,16 +828,50 @@ struct EisActor {
     held_keys: BTreeSet<u32>,
 }
 
+fn eis_capabilities_for(grants: PortalGrants) -> BitFlags<DeviceCapability> {
+    let mut caps = BitFlags::empty();
+    if grants.pointer {
+        caps |=
+            DeviceCapability::PointerAbsolute | DeviceCapability::Button | DeviceCapability::Scroll;
+    }
+    if grants.keyboard {
+        caps |= DeviceCapability::Keyboard;
+    }
+    caps
+}
+
+fn missing_eis_devices(
+    grants: PortalGrants,
+    pointer_ready: bool,
+    keyboard_ready: bool,
+) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    if grants.pointer && !pointer_ready {
+        missing.push("pointer");
+    }
+    if grants.keyboard && !keyboard_ready {
+        missing.push("keyboard");
+    }
+    missing
+}
+
 impl EisActor {
     fn timestamp_us(&self) -> u64 {
         self.epoch.elapsed().as_micros() as u64
     }
 
+    fn pointer_ready(&self) -> bool {
+        self.pointer_abs.as_ref().is_some_and(|d| d.resumed)
+            && self.button.as_ref().is_some_and(|d| d.resumed)
+    }
+
+    fn keyboard_ready(&self) -> bool {
+        self.keyboard.as_ref().is_some_and(|d| d.resumed)
+    }
+
     fn is_ready(&self) -> bool {
-        let pointer_ready = self.pointer_abs.as_ref().is_some_and(|d| d.resumed)
-            && self.button.as_ref().is_some_and(|d| d.resumed);
-        let keyboard_ready = self.keyboard.as_ref().is_some_and(|d| d.resumed);
-        pointer_ready && keyboard_ready
+        (!self.grants.pointer || self.pointer_ready())
+            && (!self.grants.keyboard || self.keyboard_ready())
     }
 
     fn handle_event(&mut self, event: EiEvent) -> Result<bool> {
@@ -852,35 +888,35 @@ impl EisActor {
                 return Ok(false);
             }
             EiEvent::SeatAdded(added) => {
-                added.seat.bind_capabilities(
-                    BitFlags::from(DeviceCapability::PointerAbsolute)
-                        | DeviceCapability::Button
-                        | DeviceCapability::Scroll
-                        | DeviceCapability::Keyboard,
-                );
-                let _ = self.connection.flush();
+                let caps = eis_capabilities_for(self.grants);
+                if !caps.is_empty() {
+                    added.seat.bind_capabilities(caps);
+                    let _ = self.connection.flush();
+                }
             }
             EiEvent::DeviceAdded(added) => {
                 let dev = added.device;
-                if dev.interface::<ei::PointerAbsolute>().is_some() {
-                    self.pointer_abs = Some(EisDeviceSlot {
-                        device: dev.clone(),
-                        resumed: false,
-                    });
+                if self.grants.pointer {
+                    if dev.interface::<ei::PointerAbsolute>().is_some() {
+                        self.pointer_abs = Some(EisDeviceSlot {
+                            device: dev.clone(),
+                            resumed: false,
+                        });
+                    }
+                    if dev.interface::<ei::Button>().is_some() {
+                        self.button = Some(EisDeviceSlot {
+                            device: dev.clone(),
+                            resumed: false,
+                        });
+                    }
+                    if dev.interface::<ei::Scroll>().is_some() {
+                        self.scroll = Some(EisDeviceSlot {
+                            device: dev.clone(),
+                            resumed: false,
+                        });
+                    }
                 }
-                if dev.interface::<ei::Button>().is_some() {
-                    self.button = Some(EisDeviceSlot {
-                        device: dev.clone(),
-                        resumed: false,
-                    });
-                }
-                if dev.interface::<ei::Scroll>().is_some() {
-                    self.scroll = Some(EisDeviceSlot {
-                        device: dev.clone(),
-                        resumed: false,
-                    });
-                }
-                if dev.interface::<ei::Keyboard>().is_some() {
+                if self.grants.keyboard && dev.interface::<ei::Keyboard>().is_some() {
                     if let Some(km) = dev.keymap()
                         && let Ok(src) = read_keymap_fd(&km.fd, km.size)
                         && let Ok(lookup) = KeymapLookup::from_xkb_string(&src)
@@ -1180,6 +1216,7 @@ impl EisActor {
 
 async fn run_eis_actor(
     eis_fd: OwnedFd,
+    grants: PortalGrants,
     mapping_id: Option<String>,
     logical_rect: Option<(i32, i32, u32, u32)>,
     mut rx: mpsc::Receiver<EisCommand>,
@@ -1202,6 +1239,7 @@ async fn run_eis_actor(
             connection,
             epoch: Instant::now(),
             sequence: 0,
+            grants,
             mapping_id,
             logical_rect,
             pointer_abs: None,
@@ -1229,9 +1267,12 @@ async fn run_eis_actor(
                 None => bail!("EIS connection closed during device discovery"),
             }
         }
+        let missing =
+            missing_eis_devices(actor.grants, actor.pointer_ready(), actor.keyboard_ready());
         ensure!(
-            actor.pointer_abs.is_some() || actor.keyboard.is_some(),
-            "EIS server advertised no usable pointer or keyboard devices"
+            missing.is_empty(),
+            "EIS server advertised no usable {} device(s)",
+            missing.join(" or ")
         );
         Ok::<_, anyhow::Error>((actor, events))
     }
@@ -1278,6 +1319,7 @@ struct EisClient {
 impl EisClient {
     async fn connect(
         eis_fd: OwnedFd,
+        grants: PortalGrants,
         mapping_id: Option<String>,
         logical_rect: Option<(i32, i32, u32, u32)>,
     ) -> Result<Self> {
@@ -1289,6 +1331,7 @@ impl EisClient {
             .spawn(move || {
                 runtime.block_on(run_eis_actor(
                     eis_fd,
+                    grants,
                     mapping_id,
                     logical_rect,
                     rx,
@@ -1329,25 +1372,72 @@ struct DbusPortalInput {
     held_keys: BTreeSet<u32>,
 }
 
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FakePortalEvent {
+    Move { x: u32, y: u32 },
+    Button { code: u32, down: bool },
+    Scroll { dx: i32, dy: i32 },
+    KeyCode { code: u32, down: bool },
+    PressChord { code: u32, mods: Vec<u32> },
+    TypeText(String),
+    ReleaseAll,
+}
+
 enum PortalInputTransport {
     Eis(EisClient),
     Dbus(DbusPortalInput),
+    #[cfg(test)]
+    Fake(Arc<Mutex<Vec<FakePortalEvent>>>),
 }
 
 pub struct PortalInput {
     transport: PortalInputTransport,
-    _session: Arc<SessionCloser>,
+    grants: PortalGrants,
+    _session: Option<Arc<SessionCloser>>,
 }
 
 impl PortalInput {
+    #[cfg(test)]
+    pub(crate) fn fake(grants: PortalGrants, log: Arc<Mutex<Vec<FakePortalEvent>>>) -> Self {
+        Self {
+            transport: PortalInputTransport::Fake(log),
+            grants,
+            _session: None,
+        }
+    }
+
+    pub(crate) fn grants(&self) -> PortalGrants {
+        self.grants
+    }
+
     pub fn backend_label(&self) -> &'static str {
         match self.transport {
             PortalInputTransport::Eis(_) => "EIS (libei)",
             PortalInputTransport::Dbus(_) => "RemoteDesktop D-Bus",
+            #[cfg(test)]
+            PortalInputTransport::Fake(_) => "Fake portal",
         }
     }
 
+    fn require_pointer(&self) -> Result<()> {
+        ensure!(
+            self.grants.pointer,
+            "RemoteDesktop portal did not grant pointer input"
+        );
+        Ok(())
+    }
+
+    fn require_keyboard(&self) -> Result<()> {
+        ensure!(
+            self.grants.keyboard,
+            "RemoteDesktop portal did not grant keyboard input"
+        );
+        Ok(())
+    }
+
     pub async fn move_to(&mut self, cursor: Cursor, screen: Screen) -> Result<()> {
+        self.require_pointer()?;
         match &mut self.transport {
             PortalInputTransport::Eis(eis) => {
                 eis.call(|reply| EisCommand::MoveAbsolute {
@@ -1370,10 +1460,19 @@ impl PortalInput {
                     .await
                     .map_err(|e| anyhow!("Portal pointer move failed: {e}"))
             }
+            #[cfg(test)]
+            PortalInputTransport::Fake(log) => {
+                log.lock().unwrap().push(FakePortalEvent::Move {
+                    x: cursor.x,
+                    y: cursor.y,
+                });
+                Ok(())
+            }
         }
     }
 
     pub async fn button(&mut self, code: u32, down: bool) -> Result<()> {
+        self.require_pointer()?;
         match &mut self.transport {
             PortalInputTransport::Eis(eis) => {
                 eis.call(|reply| EisCommand::Button { code, down, reply })
@@ -1396,10 +1495,18 @@ impl PortalInput {
                 }
                 Ok(())
             }
+            #[cfg(test)]
+            PortalInputTransport::Fake(log) => {
+                log.lock()
+                    .unwrap()
+                    .push(FakePortalEvent::Button { code, down });
+                Ok(())
+            }
         }
     }
 
     pub async fn scroll(&mut self, dx: i32, dy: i32) -> Result<()> {
+        self.require_pointer()?;
         match &mut self.transport {
             PortalInputTransport::Eis(eis) => {
                 eis.call(|reply| EisCommand::Scroll { dx, dy, reply }).await
@@ -1429,10 +1536,16 @@ impl PortalInput {
                 }
                 Ok(())
             }
+            #[cfg(test)]
+            PortalInputTransport::Fake(log) => {
+                log.lock().unwrap().push(FakePortalEvent::Scroll { dx, dy });
+                Ok(())
+            }
         }
     }
 
     pub async fn key_code(&mut self, code: u32, down: bool) -> Result<()> {
+        self.require_keyboard()?;
         match &mut self.transport {
             PortalInputTransport::Eis(eis) => {
                 eis.call(|reply| EisCommand::KeyCode { code, down, reply })
@@ -1455,10 +1568,18 @@ impl PortalInput {
                 }
                 Ok(())
             }
+            #[cfg(test)]
+            PortalInputTransport::Fake(log) => {
+                log.lock()
+                    .unwrap()
+                    .push(FakePortalEvent::KeyCode { code, down });
+                Ok(())
+            }
         }
     }
 
     pub async fn press_chord(&mut self, code: u32, mods: &[u32]) -> Result<()> {
+        self.require_keyboard()?;
         match &mut self.transport {
             PortalInputTransport::Eis(eis) => {
                 let mods = mods.to_vec();
@@ -1479,10 +1600,19 @@ impl PortalInput {
                 }
                 res
             }
+            #[cfg(test)]
+            PortalInputTransport::Fake(log) => {
+                log.lock().unwrap().push(FakePortalEvent::PressChord {
+                    code,
+                    mods: mods.to_vec(),
+                });
+                Ok(())
+            }
         }
     }
 
     pub async fn type_text(&mut self, text: &str) -> Result<()> {
+        self.require_keyboard()?;
         match &mut self.transport {
             PortalInputTransport::Eis(eis) => {
                 let text = text.to_owned();
@@ -1517,6 +1647,13 @@ impl PortalInput {
                 }
                 Ok(())
             }
+            #[cfg(test)]
+            PortalInputTransport::Fake(log) => {
+                log.lock()
+                    .unwrap()
+                    .push(FakePortalEvent::TypeText(text.to_owned()));
+                Ok(())
+            }
         }
     }
 
@@ -1526,30 +1663,39 @@ impl PortalInput {
                 eis.call(|reply| EisCommand::ReleaseAll { reply }).await
             }
             PortalInputTransport::Dbus(dbus) => {
-                for code in dbus.held_buttons.clone() {
-                    let _ = dbus
-                        .proxy
-                        .notify_pointer_button(
-                            &dbus.session,
-                            code as i32,
-                            PortalKeyState::Released,
-                            Default::default(),
-                        )
-                        .await;
+                if self.grants.pointer {
+                    for code in dbus.held_buttons.clone() {
+                        let _ = dbus
+                            .proxy
+                            .notify_pointer_button(
+                                &dbus.session,
+                                code as i32,
+                                PortalKeyState::Released,
+                                Default::default(),
+                            )
+                            .await;
+                    }
                 }
                 dbus.held_buttons.clear();
-                for code in dbus.held_keys.clone() {
-                    let _ = dbus
-                        .proxy
-                        .notify_keyboard_keycode(
-                            &dbus.session,
-                            code as i32,
-                            PortalKeyState::Released,
-                            Default::default(),
-                        )
-                        .await;
+                if self.grants.keyboard {
+                    for code in dbus.held_keys.clone() {
+                        let _ = dbus
+                            .proxy
+                            .notify_keyboard_keycode(
+                                &dbus.session,
+                                code as i32,
+                                PortalKeyState::Released,
+                                Default::default(),
+                            )
+                            .await;
+                    }
                 }
                 dbus.held_keys.clear();
+                Ok(())
+            }
+            #[cfg(test)]
+            PortalInputTransport::Fake(log) => {
+                log.lock().unwrap().push(FakePortalEvent::ReleaseAll);
                 Ok(())
             }
         }
@@ -1571,15 +1717,73 @@ async fn preferred_cursor_mode(screencast: &Screencast) -> CursorMode {
     }
 }
 
+fn grants_from_devices(devices: DeviceType) -> PortalGrants {
+    PortalGrants {
+        pointer: devices.contains(DeviceType::POINTER),
+        keyboard: devices.contains(DeviceType::KEYBOARD),
+    }
+}
+
+fn missing_grant_labels(grants: PortalGrants) -> Vec<&'static str> {
+    let mut missing = Vec::new();
+    if !grants.pointer {
+        missing.push("pointer");
+    }
+    if !grants.keyboard {
+        missing.push("keyboard");
+    }
+    missing
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PortalTransportPlan {
+    ViewOnly,
+    UseDbus,
+    TryEis { allow_dbus_fallback: bool },
+}
+
+fn plan_portal_transport(
+    mode: PortalInputMode,
+    grants: PortalGrants,
+) -> Result<PortalTransportPlan> {
+    if !grants.any() {
+        if mode == PortalInputMode::Eis {
+            bail!(
+                "RemoteDesktop granted no pointer or keyboard; --portal-input eis requires \
+                 portal input permission (allow input in the portal dialog or use \
+                 --portal-input auto for view-only capture)"
+            );
+        }
+        return Ok(PortalTransportPlan::ViewOnly);
+    }
+    match mode {
+        PortalInputMode::Dbus => Ok(PortalTransportPlan::UseDbus),
+        PortalInputMode::Auto => Ok(PortalTransportPlan::TryEis {
+            allow_dbus_fallback: true,
+        }),
+        PortalInputMode::Eis => Ok(PortalTransportPlan::TryEis {
+            allow_dbus_fallback: false,
+        }),
+    }
+}
+
 pub async fn open(mode: PortalInputMode) -> Result<PortalOpenResult> {
-    match open_session(mode).await? {
+    open_with(mode, open_session).await
+}
+
+async fn open_with<T, F, Fut>(mode: PortalInputMode, mut attempt: F) -> Result<T>
+where
+    F: FnMut(PortalInputMode) -> Fut,
+    Fut: Future<Output = Result<SessionOpen<T>>>,
+{
+    match attempt(mode).await? {
         SessionOpen::Ready(opened) => Ok(opened),
         SessionOpen::EisUnusable(e) => {
             // ConnectToEIS makes the session EIS-only, so D-Bus input needs a new session.
             eprintln!(
                 "[INPUT] EIS unusable ({e:#}); reopening the portal session for RemoteDesktop D-Bus input"
             );
-            match open_session(PortalInputMode::Dbus).await? {
+            match attempt(PortalInputMode::Dbus).await? {
                 SessionOpen::Ready(opened) => Ok(opened),
                 SessionOpen::EisUnusable(e) => Err(e),
             }
@@ -1587,8 +1791,8 @@ pub async fn open(mode: PortalInputMode) -> Result<PortalOpenResult> {
     }
 }
 
-enum SessionOpen {
-    Ready(PortalOpenResult),
+enum SessionOpen<T = PortalOpenResult> {
+    Ready(T),
     EisUnusable(anyhow::Error),
 }
 
@@ -1608,6 +1812,10 @@ async fn open_session(mode: PortalInputMode) -> Result<SessionOpen> {
             .await
             .map_err(|e| anyhow!("RemoteDesktop CreateSession failed: {e}"))?,
     );
+    let closer = Arc::new(SessionCloser {
+        session: Mutex::new(Some(session.clone())),
+        runtime,
+    });
     let saved_token = load_restore_token(REMOTE_DESKTOP_TOKEN_FILE);
     remote_desktop
         .select_devices(
@@ -1640,6 +1848,15 @@ async fn open_session(mode: PortalInputMode) -> Result<SessionOpen> {
         .map_err(|e| anyhow!("RemoteDesktop Start failed: {e}"))?
         .response()
         .map_err(|e| anyhow!("RemoteDesktop permission denied or cancelled: {e}"))?;
+
+    let grants = grants_from_devices(started.devices());
+    let plan = match plan_portal_transport(mode, grants) {
+        Ok(plan) => plan,
+        Err(e) => {
+            closer.close().await;
+            return Err(e);
+        }
+    };
     save_restore_token(REMOTE_DESKTOP_TOKEN_FILE, started.restore_token());
 
     let stream = started
@@ -1652,38 +1869,33 @@ async fn open_session(mode: PortalInputMode) -> Result<SessionOpen> {
         .await
         .map_err(|e| anyhow!("OpenPipeWireRemote failed: {e}"))?;
 
-    let closer = Arc::new(SessionCloser {
-        session: Mutex::new(Some(session.clone())),
-        runtime,
-    });
     let capture = PortalCapture::start(pw_fd, &stream, closer.clone())?;
     let first_dims = capture.wait_first_frame(Duration::from_secs(5)).await?;
     let logical_rect = capture.logical_rect;
     let logical_size = logical_rect.map_or(first_dims, |(_, _, w, h)| (w, h));
     let screen = scale_screen(first_dims.0, first_dims.1)?;
 
-    let granted = started.devices();
     let node_id = stream.pipe_wire_node_id();
-    let missing: Vec<&str> = [
-        (DeviceType::POINTER, "pointer"),
-        (DeviceType::KEYBOARD, "keyboard"),
-    ]
-    .into_iter()
-    .filter(|(device, _)| !granted.contains(*device))
-    .map(|(_, name)| name)
-    .collect();
-    let transport = if !granted.intersects(DeviceType::POINTER | DeviceType::KEYBOARD) {
-        eprintln!("[INPUT] RemoteDesktop granted no pointer or keyboard; portal input disabled");
-        None
-    } else if mode == PortalInputMode::Dbus {
-        Some(dbus_input(remote_desktop, session, node_id, logical_size))
-    } else {
-        match remote_desktop
+    let missing = missing_grant_labels(grants);
+    let transport = match plan {
+        PortalTransportPlan::ViewOnly => {
+            eprintln!(
+                "[INPUT] RemoteDesktop granted no pointer or keyboard; portal input disabled (view-only)"
+            );
+            None
+        }
+        PortalTransportPlan::UseDbus => {
+            Some(dbus_input(remote_desktop, session, node_id, logical_size))
+        }
+        PortalTransportPlan::TryEis {
+            allow_dbus_fallback,
+        } => match remote_desktop
             .connect_to_eis(&session, ConnectToEISOptions::default())
             .await
         {
             Ok(eis_fd) => match EisClient::connect(
                 eis_fd,
+                grants,
                 stream.mapping_id().map(ToOwned::to_owned),
                 logical_rect,
             )
@@ -1693,7 +1905,7 @@ async fn open_session(mode: PortalInputMode) -> Result<SessionOpen> {
                 Err(e) => {
                     drop(capture);
                     closer.close().await;
-                    if mode == PortalInputMode::Eis {
+                    if !allow_dbus_fallback {
                         return Err(
                             e.context("EIS input unusable; pass --portal-input dbus to skip EIS")
                         );
@@ -1701,7 +1913,9 @@ async fn open_session(mode: PortalInputMode) -> Result<SessionOpen> {
                     return Ok(SessionOpen::EisUnusable(e));
                 }
             },
-            Err(e) if mode == PortalInputMode::Eis => {
+            Err(e) if !allow_dbus_fallback => {
+                drop(capture);
+                closer.close().await;
                 bail!("ConnectToEIS unavailable ({e}); pass --portal-input dbus to skip EIS")
             }
             Err(e) => {
@@ -1710,7 +1924,7 @@ async fn open_session(mode: PortalInputMode) -> Result<SessionOpen> {
                 );
                 Some(dbus_input(remote_desktop, session, node_id, logical_size))
             }
-        }
+        },
     };
     if transport.is_some() && !missing.is_empty() {
         eprintln!(
@@ -1721,7 +1935,8 @@ async fn open_session(mode: PortalInputMode) -> Result<SessionOpen> {
 
     let input = transport.map(|transport| PortalInput {
         transport,
-        _session: closer,
+        grants,
+        _session: Some(closer),
     });
     println!(
         "[PORTAL] Combined RemoteDesktop + ScreenCast ready (node {}, input {}, frame {}x{} -> {}x{})",
@@ -1911,6 +2126,224 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+        Ok(())
+    }
+
+    #[test]
+    fn portal_transport_plan_enforces_grants_and_explicit_eis() -> Result<()> {
+        let none = PortalGrants::NONE;
+        let pointer = PortalGrants {
+            pointer: true,
+            keyboard: false,
+        };
+        let keyboard = PortalGrants {
+            pointer: false,
+            keyboard: true,
+        };
+        let both = PortalGrants {
+            pointer: true,
+            keyboard: true,
+        };
+
+        assert_eq!(
+            plan_portal_transport(PortalInputMode::Auto, none)?,
+            PortalTransportPlan::ViewOnly
+        );
+        assert_eq!(
+            plan_portal_transport(PortalInputMode::Dbus, none)?,
+            PortalTransportPlan::ViewOnly
+        );
+        let eis_none_err = plan_portal_transport(PortalInputMode::Eis, none).unwrap_err();
+        assert!(
+            eis_none_err.to_string().contains("--portal-input eis"),
+            "{eis_none_err:#}"
+        );
+
+        for grants in [pointer, keyboard, both] {
+            assert_eq!(
+                plan_portal_transport(PortalInputMode::Auto, grants)?,
+                PortalTransportPlan::TryEis {
+                    allow_dbus_fallback: true
+                }
+            );
+            assert_eq!(
+                plan_portal_transport(PortalInputMode::Eis, grants)?,
+                PortalTransportPlan::TryEis {
+                    allow_dbus_fallback: false
+                }
+            );
+            assert_eq!(
+                plan_portal_transport(PortalInputMode::Dbus, grants)?,
+                PortalTransportPlan::UseDbus
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn eis_capabilities_and_readiness_follow_granted_devices() {
+        let pointer = PortalGrants {
+            pointer: true,
+            keyboard: false,
+        };
+        let keyboard = PortalGrants {
+            pointer: false,
+            keyboard: true,
+        };
+        let both = PortalGrants {
+            pointer: true,
+            keyboard: true,
+        };
+
+        assert!(eis_capabilities_for(PortalGrants::NONE).is_empty());
+
+        let ptr_caps = eis_capabilities_for(pointer);
+        assert!(ptr_caps.contains(DeviceCapability::PointerAbsolute));
+        assert!(ptr_caps.contains(DeviceCapability::Button));
+        assert!(ptr_caps.contains(DeviceCapability::Scroll));
+        assert!(!ptr_caps.contains(DeviceCapability::Keyboard));
+
+        let kb_caps = eis_capabilities_for(keyboard);
+        assert!(kb_caps.contains(DeviceCapability::Keyboard));
+        assert!(!kb_caps.contains(DeviceCapability::PointerAbsolute));
+        assert!(!kb_caps.contains(DeviceCapability::Button));
+        assert!(!kb_caps.contains(DeviceCapability::Scroll));
+
+        let both_caps = eis_capabilities_for(both);
+        assert!(both_caps.contains(DeviceCapability::PointerAbsolute));
+        assert!(both_caps.contains(DeviceCapability::Button));
+        assert!(both_caps.contains(DeviceCapability::Scroll));
+        assert!(both_caps.contains(DeviceCapability::Keyboard));
+
+        assert!(missing_eis_devices(pointer, true, false).is_empty());
+        assert_eq!(missing_eis_devices(pointer, false, true), ["pointer"]);
+        assert!(missing_eis_devices(keyboard, false, true).is_empty());
+        assert_eq!(missing_eis_devices(keyboard, true, false), ["keyboard"]);
+        assert!(missing_eis_devices(both, true, true).is_empty());
+        assert_eq!(missing_eis_devices(both, true, false), ["keyboard"]);
+        assert_eq!(missing_eis_devices(both, false, true), ["pointer"]);
+        assert_eq!(
+            missing_eis_devices(both, false, false),
+            ["pointer", "keyboard"]
+        );
+    }
+
+    #[tokio::test]
+    async fn open_with_reopens_for_dbus_only_when_eis_is_unusable() -> Result<()> {
+        let mut attempts = Vec::new();
+        let reopened = open_with(PortalInputMode::Auto, |mode| {
+            attempts.push(mode);
+            async move {
+                match mode {
+                    PortalInputMode::Auto => Ok(SessionOpen::EisUnusable(anyhow!("no eis device"))),
+                    PortalInputMode::Dbus => Ok(SessionOpen::Ready("dbus")),
+                    PortalInputMode::Eis => unreachable!(),
+                }
+            }
+        })
+        .await?;
+        assert_eq!(reopened, "dbus");
+        assert_eq!(attempts, [PortalInputMode::Auto, PortalInputMode::Dbus]);
+
+        let mut eis_attempts = Vec::new();
+        let err = open_with(PortalInputMode::Eis, |mode| {
+            eis_attempts.push(mode);
+            async move { Err::<SessionOpen<&str>, _>(anyhow!("eis required")) }
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("eis required"), "{err:#}");
+        assert_eq!(eis_attempts, [PortalInputMode::Eis]);
+
+        let mut dbus_attempts = Vec::new();
+        let direct = open_with(PortalInputMode::Dbus, |mode| {
+            dbus_attempts.push(mode);
+            async move { Ok(SessionOpen::Ready("dbus")) }
+        })
+        .await?;
+        assert_eq!(direct, "dbus");
+        assert_eq!(dbus_attempts, [PortalInputMode::Dbus]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn portal_input_enforces_partial_and_empty_grants() -> Result<()> {
+        let screen = Screen {
+            width: 1280,
+            height: 720,
+            ink: false,
+        };
+        let cursor = Cursor { x: 100, y: 200 };
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut ptr_only = PortalInput::fake(
+            PortalGrants {
+                pointer: true,
+                keyboard: false,
+            },
+            log.clone(),
+        );
+        ptr_only.move_to(cursor, screen).await?;
+        ptr_only.button(272, true).await?;
+        ptr_only.scroll(0, -1).await?;
+        assert!(ptr_only.key_code(30, true).await.is_err());
+        assert!(ptr_only.press_chord(30, &[29]).await.is_err());
+        assert!(ptr_only.type_text("hi").await.is_err());
+        ptr_only.release_all().await?;
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                FakePortalEvent::Move { x: 100, y: 200 },
+                FakePortalEvent::Button {
+                    code: 272,
+                    down: true,
+                },
+                FakePortalEvent::Scroll { dx: 0, dy: -1 },
+                FakePortalEvent::ReleaseAll,
+            ]
+        );
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut kb_only = PortalInput::fake(
+            PortalGrants {
+                pointer: false,
+                keyboard: true,
+            },
+            log.clone(),
+        );
+        kb_only.key_code(30, true).await?;
+        kb_only.press_chord(46, &[29]).await?;
+        kb_only.type_text("ok").await?;
+        assert!(kb_only.move_to(cursor, screen).await.is_err());
+        assert!(kb_only.button(272, true).await.is_err());
+        assert!(kb_only.scroll(0, 0).await.is_err());
+        kb_only.release_all().await?;
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                FakePortalEvent::KeyCode {
+                    code: 30,
+                    down: true,
+                },
+                FakePortalEvent::PressChord {
+                    code: 46,
+                    mods: vec![29],
+                },
+                FakePortalEvent::TypeText("ok".into()),
+                FakePortalEvent::ReleaseAll,
+            ]
+        );
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut empty = PortalInput::fake(PortalGrants::NONE, log.clone());
+        assert!(empty.move_to(cursor, screen).await.is_err());
+        assert!(empty.button(272, true).await.is_err());
+        assert!(empty.scroll(0, -1).await.is_err());
+        assert!(empty.key_code(30, true).await.is_err());
+        assert!(empty.press_chord(30, &[]).await.is_err());
+        assert!(empty.type_text("a").await.is_err());
+        empty.release_all().await?;
+        assert_eq!(*log.lock().unwrap(), [FakePortalEvent::ReleaseAll]);
         Ok(())
     }
 }

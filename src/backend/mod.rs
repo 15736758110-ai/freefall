@@ -32,6 +32,24 @@ use capture::{Compositor, Monitor, Source, current_compositor};
 use linux::Linux;
 use windows::Windows;
 
+/// Input device permissions granted by an XDG Desktop Portal RemoteDesktop session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PortalGrants {
+    pub pointer: bool,
+    pub keyboard: bool,
+}
+
+impl PortalGrants {
+    pub(crate) const NONE: Self = Self {
+        pointer: false,
+        keyboard: false,
+    };
+
+    pub(crate) fn any(self) -> bool {
+        self.pointer || self.keyboard
+    }
+}
+
 enum Input {
     Sandbox,
     Linux(Box<Linux>),
@@ -486,6 +504,58 @@ mod tests {
         };
         backend.reset().await?;
         assert_eq!(backend.step, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn view_only_portal_backend_supports_overlay_ink_and_reset() -> Result<()> {
+        for compositor in [
+            capture::Compositor::GnomeWayland,
+            capture::Compositor::KdeWayland,
+        ] {
+            let monitor = Monitor::default_for(compositor);
+            let screen = monitor.screen;
+            let (linux, capture) = Linux::new(monitor, None, false);
+            let renderer = Renderer::sandbox(false)?;
+            let initial = renderer.frame().await?;
+            let mut backend = Backend {
+                screen,
+                capture,
+                renderer: Some(renderer.clone()),
+                input: Input::Linux(Box::new(linux)),
+                actions: Actions::default(),
+                step: 1,
+            };
+
+            backend
+                .execute(&json!({
+                    "type": "computer.ink",
+                    "tool": "text1",
+                    "text": "View only",
+                    "points": ["100,100"]
+                }))
+                .await?;
+            assert!(renderer.frame().await? != initial);
+
+            backend
+                .execute(&json!({"type": "computer.wait", "ms": 0}))
+                .await?;
+            backend
+                .execute(&json!({"type": "computer.inspect"}))
+                .await?;
+
+            for cmd in [
+                json!({"type": "computer.click", "x": 100, "y": 100}),
+                json!({"type": "computer.text", "text": "blocked"}),
+                json!({"type": "computer.hotkey", "name": "spotlight"}),
+            ] {
+                let err = backend.execute(&cmd).await.unwrap_err();
+                assert!(err.to_string().contains("view-only"), "{cmd}: {err:#}");
+            }
+
+            backend.reset().await?;
+            assert!(renderer.frame().await? == initial);
+        }
         Ok(())
     }
 }

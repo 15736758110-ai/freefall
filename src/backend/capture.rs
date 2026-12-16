@@ -62,7 +62,6 @@ impl Compositor {
         self.is_wayland() && self != Self::GnomeWayland
     }
 
-    #[cfg(any(target_os = "linux", test))]
     pub fn uses_portal(self) -> bool {
         matches!(self, Self::GnomeWayland | Self::KdeWayland)
     }

@@ -17,6 +17,7 @@ use tokio::{
 #[cfg(target_os = "linux")]
 use super::portal::PortalInput;
 use super::{
+    PortalGrants,
     capture::{Capture, Compositor, DisplayTarget, Monitor, Source},
     keys,
 };
@@ -26,6 +27,9 @@ pub struct PortalInput;
 
 #[cfg(not(target_os = "linux"))]
 impl PortalInput {
+    pub(crate) fn grants(&self) -> PortalGrants {
+        PortalGrants::NONE
+    }
     pub async fn move_to(&mut self, _: Cursor, _: crate::protocol::Screen) -> Result<()> {
         bail!("Portal input is only supported on Linux")
     }
@@ -80,8 +84,6 @@ pub(crate) fn select_input_backend(
         Compositor::GnomeWayland | Compositor::KdeWayland => {
             if has_portal {
                 InputBackend::Portal
-            } else if has_ydotool && has_ydotool_socket {
-                InputBackend::GenericWaylandYdotool
             } else {
                 InputBackend::Unavailable
             }
@@ -279,16 +281,67 @@ impl Linux {
         self.monitor.compositor == Compositor::X11
     }
     fn generic_wayland(&self) -> bool {
-        matches!(
-            self.monitor.compositor,
-            Compositor::GenericWayland | Compositor::GnomeWayland | Compositor::KdeWayland
-        )
+        self.monitor.compositor == Compositor::GenericWayland
+    }
+
+    fn portal_scoped(&self) -> bool {
+        self.monitor.compositor.uses_portal() || self.portal.is_some()
+    }
+
+    fn portal_grants(&self) -> PortalGrants {
+        self.portal
+            .as_ref()
+            .map_or(PortalGrants::NONE, PortalInput::grants)
+    }
+
+    fn ensure_portal_pointer(&self) -> Result<()> {
+        let grants = self.portal_grants();
+        if !grants.any() {
+            bail!(
+                "Portal session has no granted input permissions (view-only); \
+                 pointer input is disabled"
+            );
+        }
+        ensure!(
+            grants.pointer,
+            "RemoteDesktop portal did not grant pointer input"
+        );
+        Ok(())
+    }
+
+    fn ensure_portal_keyboard(&self) -> Result<()> {
+        let grants = self.portal_grants();
+        if !grants.any() {
+            bail!(
+                "Portal session has no granted input permissions (view-only); \
+                 keyboard input is disabled"
+            );
+        }
+        ensure!(
+            grants.keyboard,
+            "RemoteDesktop portal did not grant keyboard input"
+        );
+        Ok(())
+    }
+
+    fn portal_pointer(&mut self) -> Result<&mut PortalInput> {
+        self.ensure_portal_pointer()?;
+        self.portal
+            .as_mut()
+            .context("Portal input transport unavailable")
+    }
+
+    fn portal_keyboard(&mut self) -> Result<&mut PortalInput> {
+        self.ensure_portal_keyboard()?;
+        self.portal
+            .as_mut()
+            .context("Portal input transport unavailable")
     }
 
     fn input_backend(&self) -> InputBackend {
         select_input_backend(
             self.monitor.compositor,
-            self.portal.is_some(),
+            self.portal.as_ref().is_some_and(|p| p.grants().any()),
             executable("ydotool").is_some(),
             ydotool_socket().is_some(),
         )
@@ -577,6 +630,10 @@ impl Linux {
             self.monitor.compositor
         );
         ensure!(
+            !self.portal_scoped(),
+            "Global ydotool input is disabled for portal sessions"
+        );
+        ensure!(
             self.monitor.compositor != Compositor::None,
             "No display server detected (set WAYLAND_DISPLAY or DISPLAY)"
         );
@@ -615,8 +672,9 @@ impl Linux {
                 &["movecursor", &sx.to_string(), &sy.to_string()],
             )
             .await?;
-        } else if let Some(portal) = &mut self.portal {
-            portal.move_to(cursor, self.monitor.screen).await?;
+        } else if self.portal_scoped() {
+            let screen = self.monitor.screen;
+            self.portal_pointer()?.move_to(cursor, screen).await?;
         } else if self.x11() {
             self.with_enigo(move |enigo| {
                 enigo
@@ -648,6 +706,17 @@ impl Linux {
 
     async fn button(&mut self, button: &str, down: bool) -> Result<()> {
         let code = keys::button(button)?;
+        if self.portal_scoped() {
+            self.ensure_portal_pointer()?;
+            if down {
+                self.buttons.insert(button.to_owned());
+            }
+            self.portal_pointer()?.button(code, down).await?;
+            if !down {
+                self.buttons.remove(button);
+            }
+            return Ok(());
+        }
         let virtual_input = self.use_virtual_input().await;
         // Track host presses before awaiting them. The worker releases unacknowledged
         // virtual presses on EOF.
@@ -660,8 +729,6 @@ impl Linux {
             if down {
                 self.buttons.insert(button.to_owned());
             }
-        } else if let Some(portal) = &mut self.portal {
-            portal.button(code, down).await?;
         } else if self.x11() {
             let enigo_button = keys::enigo_button(button)?;
             let dir = if down {
@@ -716,7 +783,8 @@ impl Linux {
         }
         if !self.pending_keys.is_empty() {
             let keys: Vec<u32> = self.pending_keys.drain(..).rev().collect();
-            if let Some(portal) = &mut self.portal {
+            if self.portal_scoped() {
+                let portal = self.portal_keyboard()?;
                 for code in keys {
                     portal.key_code(code, false).await?;
                 }
@@ -731,11 +799,12 @@ impl Linux {
         if self.modifiers.is_empty() || self.use_virtual_input().await {
             return Ok(());
         }
-        if let Some(portal) = &mut self.portal {
+        if self.portal_scoped() {
+            self.ensure_portal_keyboard()?;
             let codes = keys::codes(&self.modifiers)?;
             self.pending_keys = codes.clone();
             for code in codes {
-                portal.key_code(code, true).await?;
+                self.portal_keyboard()?.key_code(code, true).await?;
             }
             return Ok(());
         }
@@ -814,7 +883,8 @@ impl Linux {
         if self.x11() {
             return self.press_x11(key, mods).await;
         }
-        if self.portal.is_some() {
+        if self.portal_scoped() {
+            self.ensure_portal_keyboard()?;
             if mods.is_empty() && key.chars().count() == 1 && !key.contains(['\n', '\r', '\t']) {
                 return self.type_part(key).await;
             }
@@ -824,21 +894,11 @@ impl Linux {
                 if shifted && mask & 1 == 0 {
                     mod_codes.push(42);
                 }
-                return self
-                    .portal
-                    .as_mut()
-                    .unwrap()
-                    .press_chord(code, &mod_codes)
-                    .await;
+                return self.portal_keyboard()?.press_chord(code, &mod_codes).await;
             }
             if let Ok((_, code, _)) = keys::modifier(&key.to_ascii_lowercase()) {
                 let mod_codes = keys::codes(mods)?;
-                return self
-                    .portal
-                    .as_mut()
-                    .unwrap()
-                    .press_chord(code, &mod_codes)
-                    .await;
+                return self.portal_keyboard()?.press_chord(code, &mod_codes).await;
             }
             bail!("Unsupported key for portal input: {key}");
         }
@@ -916,8 +976,8 @@ impl Linux {
     }
 
     async fn type_part(&mut self, text: &str) -> Result<()> {
-        if let Some(portal) = &mut self.portal {
-            return portal.type_text(text).await;
+        if self.portal_scoped() {
+            return self.portal_keyboard()?.type_text(text).await;
         }
         if self.x11() {
             let owned = text.to_owned();
@@ -957,6 +1017,9 @@ impl Linux {
 
     async fn type_text(&mut self, text: &str) -> Result<()> {
         ensure!(!text.contains('\0'), "Invalid text");
+        if self.portal_scoped() {
+            self.ensure_portal_keyboard()?;
+        }
         if self.dms {
             self.wait_for_launcher(false).await?;
         }
@@ -997,6 +1060,9 @@ impl Linux {
     }
 
     async fn open_launcher(&mut self) -> Result<()> {
+        if self.portal_scoped() {
+            self.ensure_portal_keyboard()?;
+        }
         if let Some(launcher) = &mut self.launcher
             && launcher.try_wait()?.is_none()
         {
@@ -1015,12 +1081,11 @@ impl Linux {
                 sleep(Duration::from_millis(180)).await;
                 return Ok(());
             }
-            if self.portal.is_some() || self.ydotool_available() {
-                self.press("super", &[]).await?;
-                sleep(Duration::from_millis(220)).await;
-                return Ok(());
-            }
-            bail!("Could not open GNOME Overview search")
+            self.press("super", &[])
+                .await
+                .context("Could not open GNOME Overview search")?;
+            sleep(Duration::from_millis(220)).await;
+            return Ok(());
         }
         if self.kde() {
             if dbus_call_unit("org.kde.krunner", "/App", "org.kde.krunner.App", "display")
@@ -1030,12 +1095,14 @@ impl Linux {
                 sleep(Duration::from_millis(180)).await;
                 return Ok(());
             }
-            if self.portal.is_some() || self.ydotool_available() {
-                self.press("space", &["alt".into()]).await?;
-                sleep(Duration::from_millis(180)).await;
-                return Ok(());
-            }
-            bail!("Could not open KDE KRunner")
+            self.press("space", &["alt".into()])
+                .await
+                .context("Could not open KDE KRunner")?;
+            sleep(Duration::from_millis(180)).await;
+            return Ok(());
+        }
+        if self.portal_scoped() {
+            return self.press("super", &[]).await;
         }
         if self.hyprland()
             && executable("dms").is_some()
@@ -1079,16 +1146,16 @@ impl Linux {
                 return Ok(());
             }
         }
-        if self.x11()
-            || self.portal.is_some()
-            || (self.generic_wayland() && self.ydotool_available())
-        {
+        if self.x11() || (self.generic_wayland() && self.ydotool_available()) {
             return self.press("super", &[]).await;
         }
         bail!("No application launcher started")
     }
 
     async fn hotkey(&mut self, cmd: &Value) -> Result<()> {
+        if self.portal_scoped() {
+            self.ensure_portal_keyboard()?;
+        }
         if let Some(name) = cmd["name"].as_str() {
             return match name.to_ascii_lowercase().as_str() {
                 "spotlight" | "spotlight_window" => self.open_launcher().await,
@@ -1154,6 +1221,9 @@ impl Linux {
     }
 
     async fn drag(&mut self, cmd: &Value, button: &str) -> Result<()> {
+        if self.portal_scoped() {
+            self.ensure_portal_pointer()?;
+        }
         if let Some(start) = cmd.get("from") {
             self.move_to(self.cursor.target(start, self.monitor.screen)?)
                 .await?;
@@ -1180,6 +1250,20 @@ impl Linux {
     }
 
     async fn key_edge(&mut self, code: u32, down: bool) -> Result<()> {
+        if self.portal_scoped() {
+            self.ensure_portal_keyboard()?;
+            if self.held_keys.contains(&code) == down {
+                return Ok(());
+            }
+            if down {
+                self.held_keys.insert(code);
+            }
+            self.portal_keyboard()?.key_code(code, down).await?;
+            if !down {
+                self.held_keys.remove(&code);
+            }
+            return Ok(());
+        }
         if self.held_keys.contains(&code) == down {
             return Ok(());
         }
@@ -1197,8 +1281,6 @@ impl Linux {
             if down {
                 self.held_keys.insert(code);
             }
-        } else if let Some(portal) = &mut self.portal {
-            portal.key_code(code, down).await?;
         } else if self.x11() {
             let direction = if down {
                 Direction::Press
@@ -1232,6 +1314,9 @@ impl Linux {
             }
             Vec::new()
         } else {
+            if self.portal_scoped() {
+                self.ensure_portal_keyboard()?;
+            }
             let Ok((_, code, _)) = keys::modifier(key) else {
                 let (code, _) =
                     keys::key(key).with_context(|| format!("Unsupported held key: {key}"))?;
@@ -1298,6 +1383,9 @@ impl Linux {
                     .context("Invalid click count")?;
                 ensure!((1..=3).contains(&count), "Invalid click count");
                 keys::button(button)?;
+                if self.portal_scoped() {
+                    self.ensure_portal_pointer()?;
+                }
                 self.dms = false;
                 if cmd.get("x").is_some() || cmd.get("y").is_some() {
                     self.move_to(self.cursor.target(cmd, self.monitor.screen)?)
@@ -1314,15 +1402,18 @@ impl Linux {
             }
             "computer.drag" => self.drag(cmd, button).await?,
             "computer.scroll" => {
+                if self.portal_scoped() {
+                    self.ensure_portal_pointer()?;
+                }
                 self.ensure_output_cursor().await?;
                 let (dx, dy) = keys::scroll(cmd);
                 if self.use_virtual_input().await {
                     // A negative vertical service delta scrolls down, opposite to Wayland.
                     self.send_device_input(json!({"op":"scroll","dx":-dx,"dy":-dy}))
                         .await?;
-                } else if self.portal.is_some() {
+                } else if self.portal_scoped() {
                     self.start_pointer_modifiers().await?;
-                    let scroll_result = self.portal.as_mut().unwrap().scroll(dx, dy).await;
+                    let scroll_result = self.portal_pointer()?.scroll(dx, dy).await;
                     let release_result = self.release_pending_keys().await;
                     scroll_result?;
                     release_result?;
@@ -1690,6 +1781,297 @@ mod display_tests {
             },
         )
     }
+
+    #[test]
+    fn portal_view_only_blocks_all_input_and_unscoped_helpers() -> Result<()> {
+        isolated_on(
+            "backend::linux::display_tests::portal_view_only_blocks_all_input_and_unscoped_helpers",
+            "FREEFALL_PORTAL_TEST",
+            async {
+                use std::{io::ErrorKind, os::unix::net::UnixListener, path::Path};
+
+                // zbus falls back to $XDG_RUNTIME_DIR/bus when DBUS_SESSION_BUS_ADDRESS is unset.
+                let bus = UnixListener::bind("bus")?;
+                bus.set_nonblocking(true)?;
+
+                for compositor in [Compositor::GnomeWayland, Compositor::KdeWayland] {
+                    let (mut linux, _) = Linux::new(Monitor::default_for(compositor), None, false);
+                    assert_eq!(linux.input_backend(), InputBackend::Unavailable);
+
+                    let ydotool_err = linux.ydotool(&["click", "0x40"]).await.unwrap_err();
+                    assert!(
+                        ydotool_err
+                            .to_string()
+                            .contains("Global ydotool input is disabled for portal sessions"),
+                        "{ydotool_err:#}"
+                    );
+
+                    for (kind, cmd) in [
+                        ("computer.move", json!({"x": 100, "y": 200})),
+                        ("computer.click", json!({"x": 100, "y": 200})),
+                        ("computer.click", json!({})),
+                        (
+                            "computer.drag",
+                            json!({"from": {"x": 10, "y": 10}, "to": {"x": 50, "y": 50}}),
+                        ),
+                        ("computer.scroll", json!({"delta_y": -120})),
+                        ("computer.scroll", json!({"delta_x": 0, "delta_y": 0})),
+                        ("computer.hold", json!({"button": "left"})),
+                        ("computer.release", json!({"button": "left"})),
+                        ("computer.hold", json!({"key": "ctrl"})),
+                        ("computer.hold", json!({"key": "a"})),
+                        ("computer.release", json!({"key": "ctrl"})),
+                        ("computer.release", json!({"key": "a"})),
+                        ("computer.press", json!({"key": "return"})),
+                        ("computer.press", json!({"key": "a"})),
+                        ("computer.hotkey", json!({"keys": ["ctrl", "c"]})),
+                        ("computer.hotkey", json!({"name": "spotlight"})),
+                        ("computer.hotkey", json!({"name": "spotlight_window"})),
+                        ("computer.hotkey", json!({"name": "show_desktop"})),
+                        ("computer.hotkey", json!({"name": "space_left"})),
+                        ("computer.hotkey", json!({"name": "space_right"})),
+                        ("computer.text", json!({"text": "hello"})),
+                        ("computer.text", json!({"text": ""})),
+                    ] {
+                        let err = linux.execute(kind, &cmd).await.unwrap_err();
+                        assert!(
+                            err.to_string().contains("view-only"),
+                            "{compositor:?} {kind} {cmd}: {err:#}"
+                        );
+                    }
+
+                    // Release-all, inspect, and reset remain clean no-ops in view-only mode.
+                    linux.execute("computer.release", &json!({})).await?;
+                    linux.execute("computer.inspect", &json!({})).await?;
+                    linux.reset().await?;
+
+                    assert!(linux.modifiers.is_empty());
+                    assert!(linux.buttons.is_empty());
+                    assert!(linux.held_keys.is_empty());
+                    assert!(linux.pending_keys.is_empty());
+                }
+
+                assert!(
+                    !Path::new("calls").exists(),
+                    "unexpected helper calls: {:?}",
+                    fs::read_to_string("calls")
+                );
+                assert_eq!(bus.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn portal_partial_grants_scope_pointer_and_keyboard_independently() -> Result<()> {
+        isolated_on(
+            "backend::linux::display_tests::portal_partial_grants_scope_pointer_and_keyboard_independently",
+            "FREEFALL_PORTAL_TEST",
+            async {
+                use super::super::portal::FakePortalEvent;
+                use std::{io::ErrorKind, os::unix::net::UnixListener, path::Path};
+
+                let bus = UnixListener::bind("bus")?;
+                bus.set_nonblocking(true)?;
+
+                for compositor in [Compositor::GnomeWayland, Compositor::KdeWayland] {
+                    // Pointer-only grant: pointer actions work via portal, keyboard/hotkeys fail.
+                    let events = Arc::new(Mutex::new(Vec::new()));
+                    let portal = PortalInput::fake(
+                        PortalGrants {
+                            pointer: true,
+                            keyboard: false,
+                        },
+                        events.clone(),
+                    );
+                    let (mut linux, _) =
+                        Linux::new(Monitor::default_for(compositor), Some(portal), false);
+                    assert_eq!(linux.input_backend(), InputBackend::Portal);
+
+                    linux
+                        .execute("computer.move", &json!({"x": 120, "y": 240}))
+                        .await?;
+                    linux.execute("computer.click", &json!({})).await?;
+                    linux
+                        .execute("computer.scroll", &json!({"delta_y": -120}))
+                        .await?;
+                    linux
+                        .execute("computer.hold", &json!({"button": "left"}))
+                        .await?;
+
+                    // Denied keyboard command fails AND releases the held mouse button via portal.
+                    let err = linux
+                        .execute("computer.text", &json!({"text": "blocked"}))
+                        .await
+                        .unwrap_err();
+                    assert!(err.to_string().contains("keyboard"), "{err:#}");
+                    assert!(linux.buttons.is_empty());
+
+                    for (kind, cmd) in [
+                        ("computer.press", json!({"key": "return"})),
+                        ("computer.hotkey", json!({"keys": ["ctrl", "l"]})),
+                        ("computer.hotkey", json!({"name": "spotlight"})),
+                        ("computer.hotkey", json!({"name": "show_desktop"})),
+                        ("computer.hotkey", json!({"name": "space_left"})),
+                        ("computer.hotkey", json!({"name": "space_right"})),
+                        ("computer.hold", json!({"key": "ctrl"})),
+                        ("computer.hold", json!({"key": "a"})),
+                        ("computer.release", json!({"key": "ctrl"})),
+                        ("computer.release", json!({"key": "a"})),
+                    ] {
+                        let err = linux.execute(kind, &cmd).await.unwrap_err();
+                        assert!(
+                            err.to_string().contains("keyboard"),
+                            "{compositor:?} pointer-only {kind}: {err:#}"
+                        );
+                    }
+                    assert!(linux.modifiers.is_empty());
+                    assert!(linux.held_keys.is_empty());
+                    linux.execute("computer.release", &json!({})).await?;
+                    linux.reset().await?;
+
+                    let recorded = events.lock().unwrap().clone();
+                    assert!(
+                        recorded.iter().all(|ev| matches!(
+                            ev,
+                            FakePortalEvent::Move { .. }
+                                | FakePortalEvent::Button { .. }
+                                | FakePortalEvent::Scroll { .. }
+                                | FakePortalEvent::ReleaseAll
+                        )),
+                        "unexpected non-pointer event: {recorded:?}"
+                    );
+                    assert!(recorded.contains(&FakePortalEvent::Move { x: 120, y: 240 }));
+                    assert!(recorded.contains(&FakePortalEvent::Button {
+                        code: 272,
+                        down: true,
+                    }));
+                    assert!(recorded.contains(&FakePortalEvent::Button {
+                        code: 272,
+                        down: false,
+                    }));
+                    assert_eq!(bus.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+
+                    // Keyboard-only grant: keyboard actions work via portal, pointer actions fail
+                    // before sending any held pointer modifiers.
+                    let events = Arc::new(Mutex::new(Vec::new()));
+                    let portal = PortalInput::fake(
+                        PortalGrants {
+                            pointer: false,
+                            keyboard: true,
+                        },
+                        events.clone(),
+                    );
+                    let (mut linux, _) =
+                        Linux::new(Monitor::default_for(compositor), Some(portal), false);
+                    assert_eq!(linux.input_backend(), InputBackend::Portal);
+
+                    linux
+                        .execute("computer.text", &json!({"text": "hi"}))
+                        .await?;
+                    linux
+                        .execute("computer.hotkey", &json!({"keys": ["ctrl", "c"]}))
+                        .await?;
+                    linux
+                        .execute("computer.hold", &json!({"key": "ctrl"}))
+                        .await?;
+                    assert_eq!(linux.modifiers, ["ctrl"]);
+
+                    let before_denied_pointer = events.lock().unwrap().len();
+                    for (kind, cmd) in [
+                        ("computer.move", json!({"x": 50, "y": 60})),
+                        ("computer.click", json!({})),
+                        ("computer.click", json!({"x": 50, "y": 60})),
+                        (
+                            "computer.drag",
+                            json!({"from": {"x": 10, "y": 10}, "to": {"x": 20, "y": 20}}),
+                        ),
+                        ("computer.scroll", json!({"delta_y": -120})),
+                        ("computer.hold", json!({"button": "left"})),
+                        ("computer.release", json!({"button": "left"})),
+                    ] {
+                        let err = linux.execute(kind, &cmd).await.unwrap_err();
+                        assert!(
+                            err.to_string().contains("pointer"),
+                            "{compositor:?} keyboard-only {kind}: {err:#}"
+                        );
+                    }
+                    // No spurious Ctrl press/release should have been emitted for denied pointer ops.
+                    assert_eq!(events.lock().unwrap().len(), before_denied_pointer);
+                    assert!(linux.buttons.is_empty());
+
+                    // Holding a regular key then hitting a denied pointer op cleanly releases the key.
+                    linux.execute("computer.hold", &json!({"key": "a"})).await?;
+                    assert!(
+                        linux
+                            .execute("computer.move", &json!({"x": 10, "y": 10}))
+                            .await
+                            .is_err()
+                    );
+                    assert!(linux.held_keys.is_empty());
+                    linux.reset().await?;
+
+                    let recorded = events.lock().unwrap().clone();
+                    assert!(
+                        recorded.iter().all(|ev| matches!(
+                            ev,
+                            FakePortalEvent::KeyCode { .. }
+                                | FakePortalEvent::PressChord { .. }
+                                | FakePortalEvent::TypeText(_)
+                                | FakePortalEvent::ReleaseAll
+                        )),
+                        "unexpected non-keyboard event: {recorded:?}"
+                    );
+                    assert!(recorded.contains(&FakePortalEvent::TypeText("hi".into())));
+                    assert!(recorded.contains(&FakePortalEvent::KeyCode {
+                        code: 30,
+                        down: false,
+                    }));
+                }
+
+                assert!(
+                    !Path::new("calls").exists(),
+                    "unexpected helper calls: {:?}",
+                    fs::read_to_string("calls")
+                );
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn generic_wayland_without_portal_preserves_ydotool_and_wtype() -> Result<()> {
+        isolated_on(
+            "backend::linux::display_tests::generic_wayland_without_portal_preserves_ydotool_and_wtype",
+            "FREEFALL_GENERIC_WAYLAND_TEST",
+            async {
+                let (mut linux, _) = Linux::new(
+                    Monitor::default_for(Compositor::GenericWayland),
+                    None,
+                    false,
+                );
+                assert_eq!(linux.input_backend(), InputBackend::GenericWaylandYdotool);
+                linux
+                    .execute("computer.move", &json!({"x": 40, "y": 60}))
+                    .await?;
+                linux.execute("computer.click", &json!({})).await?;
+                linux
+                    .execute("computer.text", &json!({"text": "generic"}))
+                    .await?;
+                linux.reset().await?;
+                assert_eq!(
+                    fs::read_to_string("calls")?,
+                    concat!(
+                        "ydotool mousemove --absolute -x 40 -y 60\n",
+                        "ydotool click 0x40\n",
+                        "ydotool click 0x80\n",
+                        "wtype -s 45 -- generic\n",
+                    )
+                );
+                Ok(())
+            },
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1730,7 +2112,11 @@ mod tests {
         );
         assert_eq!(
             select_input_backend(Compositor::GnomeWayland, false, true, true),
-            InputBackend::GenericWaylandYdotool
+            InputBackend::Unavailable
+        );
+        assert_eq!(
+            select_input_backend(Compositor::KdeWayland, false, true, true),
+            InputBackend::Unavailable
         );
         assert_eq!(
             select_input_backend(Compositor::KdeWayland, false, false, false),
