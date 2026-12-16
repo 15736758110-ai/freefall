@@ -730,6 +730,16 @@ impl KeymapLookup {
         }
     }
 
+    /// Letters follow the active layout, so `ctrl+a` stays Ctrl+A on AZERTY or Dvorak. Layouts
+    /// without Latin letters keep the US position, which is what applications match there.
+    pub(crate) fn chord_code(&self, letter: Option<char>, us_code: u32) -> u32 {
+        letter
+            .filter(char::is_ascii_alphabetic)
+            .and_then(|c| self.lookup_char(c.to_ascii_lowercase()))
+            .filter(|stroke| !stroke.altgr)
+            .map_or(us_code, |stroke| stroke.evdev_code)
+    }
+
     pub(crate) fn lookup_char(&self, ch: char) -> Option<KeyStroke> {
         let sym = xkb::Keysym::from_char(ch);
         if sym == xkb::Keysym::NoSymbol {
@@ -775,6 +785,7 @@ enum EisCommand {
     PressChord {
         code: u32,
         mods: Vec<u32>,
+        letter: Option<char>,
         reply: oneshot::Sender<Result<()>>,
     },
     TypeText {
@@ -1119,7 +1130,16 @@ impl EisActor {
             EisCommand::KeyCode { code, down, reply } => {
                 let _ = reply.send(self.send_key(code, down));
             }
-            EisCommand::PressChord { code, mods, reply } => {
+            EisCommand::PressChord {
+                code,
+                mods,
+                letter,
+                reply,
+            } => {
+                let code = self
+                    .keymap
+                    .as_ref()
+                    .map_or(code, |km| km.chord_code(letter, code));
                 let res = (|| -> Result<()> {
                     for &m in &mods {
                         self.send_key(m, true)?;
@@ -1578,13 +1598,23 @@ impl PortalInput {
         }
     }
 
-    pub async fn press_chord(&mut self, code: u32, mods: &[u32]) -> Result<()> {
+    pub async fn press_chord(
+        &mut self,
+        code: u32,
+        mods: &[u32],
+        letter: Option<char>,
+    ) -> Result<()> {
         self.require_keyboard()?;
         match &mut self.transport {
             PortalInputTransport::Eis(eis) => {
                 let mods = mods.to_vec();
-                eis.call(|reply| EisCommand::PressChord { code, mods, reply })
-                    .await
+                eis.call(|reply| EisCommand::PressChord {
+                    code,
+                    mods,
+                    letter,
+                    reply,
+                })
+                .await
             }
             PortalInputTransport::Dbus(_) => {
                 for &m in mods {
@@ -2109,6 +2139,38 @@ mod tests {
         Ok(())
     }
 
+    fn layout(symbols: &str) -> Result<KeymapLookup> {
+        KeymapLookup::from_xkb_string(&format!(
+            r#"xkb_keymap {{
+                xkb_keycodes {{ include "evdev+aliases(qwerty)" }};
+                xkb_types {{ include "complete" }};
+                xkb_compatibility {{ include "complete" }};
+                xkb_symbols {{ include "{symbols}" }};
+            }};"#
+        ))
+    }
+
+    #[test]
+    fn chord_letters_follow_the_active_layout() -> Result<()> {
+        const KEY_A: u32 = 30;
+        const KEY_Q: u32 = 16;
+        const KEY_C: u32 = 46;
+        const KEY_I: u32 = 23;
+        const KEY_1: u32 = 2;
+
+        let azerty = layout("pc+fr")?;
+        assert_eq!(azerty.chord_code(Some('a'), KEY_A), KEY_Q);
+        assert_eq!(azerty.chord_code(Some('Q'), KEY_Q), KEY_A);
+        assert_eq!(azerty.chord_code(None, KEY_1), KEY_1);
+
+        let dvorak = layout("pc+us(dvorak)")?;
+        assert_eq!(dvorak.chord_code(Some('c'), KEY_C), KEY_I);
+
+        let russian = layout("pc+ru")?;
+        assert_eq!(russian.chord_code(Some('c'), KEY_C), KEY_C);
+        Ok(())
+    }
+
     #[test]
     fn restore_tokens_round_trip_with_private_mode() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -2287,7 +2349,7 @@ mod tests {
         ptr_only.button(272, true).await?;
         ptr_only.scroll(0, -1).await?;
         assert!(ptr_only.key_code(30, true).await.is_err());
-        assert!(ptr_only.press_chord(30, &[29]).await.is_err());
+        assert!(ptr_only.press_chord(30, &[29], None).await.is_err());
         assert!(ptr_only.type_text("hi").await.is_err());
         ptr_only.release_all().await?;
         assert_eq!(
@@ -2312,7 +2374,7 @@ mod tests {
             log.clone(),
         );
         kb_only.key_code(30, true).await?;
-        kb_only.press_chord(46, &[29]).await?;
+        kb_only.press_chord(46, &[29], None).await?;
         kb_only.type_text("ok").await?;
         assert!(kb_only.move_to(cursor, screen).await.is_err());
         assert!(kb_only.button(272, true).await.is_err());
@@ -2340,7 +2402,7 @@ mod tests {
         assert!(empty.button(272, true).await.is_err());
         assert!(empty.scroll(0, -1).await.is_err());
         assert!(empty.key_code(30, true).await.is_err());
-        assert!(empty.press_chord(30, &[]).await.is_err());
+        assert!(empty.press_chord(30, &[], None).await.is_err());
         assert!(empty.type_text("a").await.is_err());
         empty.release_all().await?;
         assert_eq!(*log.lock().unwrap(), [FakePortalEvent::ReleaseAll]);
