@@ -648,7 +648,7 @@ impl Source {
         let mut pcm = [0i16; FRAME];
         #[cfg(target_os = "linux")]
         let mic_source = matches!(self, Self::Mic | Self::MicPriority);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let mic_source = matches!(self, Self::Mic);
         loop {
             clock.tick().await;
