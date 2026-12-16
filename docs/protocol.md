@@ -73,13 +73,27 @@ On desktop overlays, `/overlay off` hides local ink without erasing it (skipping
 
 On the native Rust transport, stdout emits `[SKYDIVE TEXT]` for replies, `[SKYDIVE CLEAR]` when replies are erased or cleared or when a session resets, and a single `[DISCONNECTED]` line when the data channel or remote session closes.
 
-## Optional planner
+## Parent-directed sessions
 
-With `--planner`, Freefall describes the `[Planner]` prefix in the initial `session.context`. The original user request stays in `session.input`. Each subsequent suggestion uses the same `input.text.append` event and fresh IDs as typed input. Skydive chooses and executes individual actions under the existing user instructions and safety checks. The planner has no computer tools or separate input channel.
+With `--planner`, Freefall omits `session.input` and describes the operator role in Skydive's `session.context`. The initial goal, subsequent typed messages and transient session notes go to the parent. General `--context` applies to both models. Freefall places the saved `[planner].instructions` (also accepted as `meta_prompt`) in the parent instructions on every turn. It never copies the meta prompt into the Skydive offer. The parent can convey relevant constraints in its own messages.
 
-After `session.created` and a typed goal, Freefall samples a JPEG from the existing frame stream once the peer transport has accepted it. One review at a time goes to `https://chatgpt.com/backend-api/codex/responses` with the signaling client's credentials, `store: false`, an image, and a compact task summary. This is an unofficial endpoint. The review replaces its working notes and returns `steer`, `wait` or `done`. Only a complete, valid `steer` with changed guidance can produce a message. A new user message, a safety check, a display change or disconnection invalidates pending guidance. Reviews stop on failure without ending the Skydive session.
+After `session.created` and a typed goal, the controller samples a JPEG only after the transport accepts the frame. One request at a time goes to the unofficial `https://chatgpt.com/backend-api/codex/responses` endpoint with the signaling client's credentials and `store: false`. Each turn includes the goal, recent typed updates, current directive and message with receipt flags, working memory, recent observations and a fresh image. Freefall carries the previous function call and matching `function_call_output` into the next request, including encrypted reasoning when supplied. Only a complete stream with one validated function call can change the task.
 
-In a live two-button sandbox run, only the planner received the intended color order. Skydive acknowledged both instructions with `input.accepted` and clicked Green followed by Blue. The planner then returned `done`.
+| Parent tool | Effect |
+| --- | --- |
+| `set_directive` | Send `[Planner] Directive: …` to replace the current objective. |
+| `message_skydive` | Send `[Planner] Message: …` to answer a question or request a report under the current directive. |
+| `wait_for_update` | Leave the active directive in place without sending a message. |
+| `ask_user` | Hold the operator and show the question locally. The next typed answer continues the same goal. |
+| `finish_task` | Hold the operator, show the outcome and retire the goal. The session stays connected. |
+
+The parent has no desktop or confirmation tool. Skydive receives ordinary `input.text.append` events with fresh IDs. The client opens the input gate only after `input.accepted.client_event_id` matches the active directive. The acknowledgment indicates receipt only. A batch keeps the directive ID it arrived under. Replacing a directive invalidates queued actions and commands that began streaming under the old directive, even if they become ready later. Release, stop, hangup, wait and confirmation cancellation remain available. This checks which directive is active. Skydive still interprets its contents and chooses the individual actions.
+
+Skydive can address the parent with `[To Planner]` in a status label or successful `text1` ink reply where drawing is available. Freefall separates these reports from ordinary labels and replies, associates them with the current directive and keeps the latest 16 of each history. It summarizes action types and outcomes without forwarding raw `computer.text` payloads, keys or coordinates. Reports are observations. They cannot change the goal, grant permissions or resolve a human confirmation.
+
+Freefall measures the interval from the start of the last review. Changing `interval_seconds` (5–3600) or `review_on_report` reschedules the next review without interrupting a running call or revoking the directive. A shorter interval that has already elapsed makes the next shared frame eligible. When `review_on_report` is enabled, unread reports can advance that deadline to five seconds after the last review started. Reports arriving during a turn stay unread for the next turn, and a late report prevents stale completion. The local commands `/planner interval <seconds>` and `/planner reports on|off` only affect the current connection.
+
+A correction or note edit cancels the pending review, revokes any directive and requests an immediate review. Pausing, waiting for the user or encountering a planner error also revokes the directive. Freefall sends `[Planner] Hold` when retiring active work and releases held inputs locally. A safety block or failed confirmation ends the goal locally. A stale frame, changed display or disconnect invalidates pending output.
 
 ## Command delivery
 

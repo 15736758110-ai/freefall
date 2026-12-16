@@ -257,7 +257,7 @@ impl Linux {
         Ok(())
     }
 
-    fn has_holds(&self) -> bool {
+    pub(super) fn has_holds(&self) -> bool {
         !self.buttons.is_empty() || !self.held_keys.is_empty() || !self.modifiers.is_empty()
     }
 

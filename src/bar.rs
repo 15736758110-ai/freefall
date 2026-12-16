@@ -32,15 +32,16 @@ use crate::{
     },
     brand,
     config::{
-        ConfigFile, PlannerConfig, REASONING_EFFORTS, WakeWordSetting, WakeWordTable,
-        default_state_dir, display_path, format_argv, parse_argv, resolve_load_path,
+        ConfigFile, PLANNER_INTERVAL, PlannerConfig, REASONING_EFFORTS, ReviewChange,
+        WakeWordSetting, WakeWordTable, default_state_dir, display_path, format_argv, parse_argv,
+        resolve_load_path,
     },
     demo,
     ink::Tone,
     options::{BarTheme, Mode, Monitors, Options, PortalInputMode, WakeConfig},
     protocol::{ProbeReport, ProbeSeverity, Screen, Trace},
     renderer::Renderer,
-    session::{ConfirmRequest, ConnectionState, ControlCommand, SessionEvent},
+    session::{ConfirmRequest, ConnectionState, ControlCommand, PlannerStatus, SessionEvent},
     single_instance::{self, AcquireOutcome},
     tray::{TrayCommand, TrayHandle, TrayState},
     wake::{Chime, WakeEvent, WakeHandle, WakeKind, WakePhase, play_chime},
@@ -1167,6 +1168,8 @@ pub struct BarState {
     pub bar_visible: bool,
     pub close_to_tray: bool,
     pub prompt_draft: String,
+    live_planner: Option<bool>,
+    planner_status: Option<PlannerStatus>,
     pub mic: bool,
     pub live_mic: Option<bool>,
     pub mic_level: f32,
@@ -1229,6 +1232,8 @@ impl BarState {
             bar_visible: true,
             close_to_tray,
             prompt_draft,
+            live_planner: None,
+            planner_status: None,
             mic,
             live_mic: None,
             mic_level: 0.0,
@@ -1266,12 +1271,13 @@ impl BarState {
     }
 
     pub fn apply_saved_config(&mut self, cfg: &ConfigFile) -> BarAction {
+        let prev_text_only = self.base_opts.planner_text_only();
         let prev_mic = self.base_opts.mic();
         let prev_system_audio = self.base_opts.system_audio();
         let prev_overlay = self.base_opts.overlay() && self.base_opts.mode != Mode::Android;
         let prev_hyprland_bindings = self.base_opts.share_hyprland_bindings();
         let prev_monitors = self.base_opts.monitors();
-        let prev_wake = self.base_opts.wake_config();
+        let mut prev_wake = self.base_opts.wake_config();
         let prev_mic_device = self.base_opts.mic_device();
 
         self.base_opts.apply_config(cfg);
@@ -1285,13 +1291,17 @@ impl BarState {
         let new_wake = self.base_opts.wake_config();
         let new_mic_device = self.base_opts.mic_device();
 
+        let audio_defaults_changed = prev_text_only != self.base_opts.planner_text_only();
+        if audio_defaults_changed {
+            prev_wake.enabled = self.wake_word;
+        }
+        if audio_defaults_changed || (!self.is_active() && new_mic != prev_mic) {
+            self.mic = new_mic;
+        }
+        if audio_defaults_changed || (!self.is_active() && new_system_audio != prev_system_audio) {
+            self.system_audio = new_system_audio;
+        }
         if !self.is_active() {
-            if new_mic != prev_mic {
-                self.mic = new_mic;
-            }
-            if new_system_audio != prev_system_audio {
-                self.system_audio = new_system_audio;
-            }
             if new_overlay != prev_overlay {
                 self.overlay = new_overlay;
             }
@@ -1396,7 +1406,12 @@ impl BarState {
             && let Some(on) = self.live_mic
         {
             let next = !on;
-            self.mic = next;
+            if self
+                .live_planner
+                .is_none_or(|live| live == self.base_opts.planner_enabled())
+            {
+                self.mic = next;
+            }
             self.live_mic = Some(next);
             if !next {
                 self.mic_level = 0.0;
@@ -1681,6 +1696,8 @@ impl BarState {
     }
 
     fn on_session_disconnected(&mut self, was_active: bool) {
+        self.live_planner = None;
+        self.planner_status = None;
         self.applied_session_context = None;
         if was_active && self.clear_context_on_disconnect && !self.session_context.is_empty() {
             self.session_context.clear();
@@ -1788,6 +1805,7 @@ impl BarState {
         };
         let session_context = self.normalized_session_context();
         self.connection = ConnectionState::Connecting;
+        self.live_planner = Some(self.base_opts.planner_enabled());
         self.applied_session_context = Some(session_context.clone().unwrap_or_default());
         self.live_overlay = None;
         self.mic_level = 0.0;
@@ -1893,6 +1911,8 @@ impl BarState {
                 self.connection = state;
                 match state {
                     ConnectionState::Connecting => {
+                        self.live_planner
+                            .get_or_insert(self.base_opts.planner_enabled());
                         if self.applied_session_context.is_none() {
                             self.applied_session_context =
                                 Some(self.session_context.trim().to_owned());
@@ -1974,6 +1994,18 @@ impl BarState {
                 self.status_line = text.clone();
                 self.status_tone = Tone::Info;
                 self.push_log(LogKind::Reply, text);
+            }
+            SessionEvent::Planner(status) => {
+                self.push_log(LogKind::Reply, format!("[PLANNER] {}", status.text));
+                self.planner_status = Some(status);
+            }
+            SessionEvent::PlannerReview(change) => {
+                if let Some(status) = &mut self.planner_status {
+                    match change {
+                        ReviewChange::IntervalSeconds(seconds) => status.interval_seconds = seconds,
+                        ReviewChange::ReviewOnReport(enabled) => status.review_on_report = enabled,
+                    }
+                }
             }
             SessionEvent::Log(line) => {
                 let kind = if line.contains("error") || line.contains("failed") {
@@ -2852,15 +2884,33 @@ fn spawn_driver(
                             }
                         }
                         BarAction::ApplyConfig(cfg) => {
+                            let prev_text_only = base_opts.planner_text_only();
                             let prev_overlay =
                                 base_opts.overlay() && base_opts.mode != Mode::Android;
                             let prev_system_audio = base_opts.system_audio();
                             let prev_hyprland_bindings = base_opts.share_hyprland_bindings();
                             let prev_monitors = base_opts.monitors();
-                            let prev_wake = wake_cfg.clone();
+                            let mut prev_wake = wake_cfg.clone();
                             let prev_mic_device = base_opts.mic_device();
                             #[cfg(target_os = "linux")]
                             let old_typewriter = base_opts.typewriter_enabled();
+                            if let Some(session) = &active
+                                && base_opts.loaded_config.planner != cfg.planner
+                            {
+                                let defaults = PlannerConfig::default();
+                                let previous = base_opts.loaded_config.planner.as_ref().unwrap_or(&defaults);
+                                let next = cfg.planner.as_ref().unwrap_or(&defaults);
+                                if previous.interval_seconds != next.interval_seconds {
+                                    let _ = session.control.send(ControlCommand::PlannerReview(
+                                        ReviewChange::IntervalSeconds(next.interval_seconds)
+                                    )).await;
+                                }
+                                if previous.review_on_report != next.review_on_report {
+                                    let _ = session.control.send(ControlCommand::PlannerReview(
+                                        ReviewChange::ReviewOnReport(next.review_on_report)
+                                    )).await;
+                                }
+                            }
                             base_opts.apply_config(&cfg);
                             #[cfg(target_os = "linux")]
                             if old_typewriter != base_opts.typewriter_enabled()
@@ -2885,12 +2935,16 @@ fn spawn_driver(
                             let new_mic_device = base_opts.mic_device();
                             wake_cfg = base_opts.wake_config();
 
+                            let audio_defaults_changed = prev_text_only != base_opts.planner_text_only();
+                            if audio_defaults_changed {
+                                prev_wake.enabled = wake.is_some();
+                            }
+                            if audio_defaults_changed || (active.is_none() && new_system_audio != prev_system_audio) {
+                                prefs.system_audio = new_system_audio;
+                            }
                             if active.is_none() {
                                 if new_overlay != prev_overlay {
                                     prefs.overlay = new_overlay;
-                                }
-                                if new_system_audio != prev_system_audio {
-                                    prefs.system_audio = new_system_audio;
                                 }
                                 if new_hyprland_bindings != prev_hyprland_bindings {
                                     prefs.hyprland_bindings = new_hyprland_bindings;
@@ -3436,11 +3490,22 @@ impl BarApp {
         send_clicked: bool,
     ) -> egui::Response {
         let p = self.palette;
-        let hint = if !self.state.is_active() && self.state.base_opts.planner_enabled() {
+        let hint = if self
+            .state
+            .planner_status
+            .as_ref()
+            .is_some_and(|s| s.awaiting_reply)
+        {
+            "Answer the planner…"
+        } else if self
+            .state
+            .live_planner
+            .unwrap_or_else(|| self.state.base_opts.planner_enabled())
+        {
             if self.state.expanded {
-                "Ask Skydive with the planner… (uses additional Codex quota)"
+                "Goal or correction for the planner… (uses additional Codex quota)"
             } else {
-                "With planner…"
+                "Tell the planner…"
             }
         } else {
             hint
@@ -3460,6 +3525,54 @@ impl BarApp {
             input.request_focus();
         }
         input
+    }
+
+    fn planner_controls(&mut self, ui: &mut egui::Ui) {
+        let Some(status) = &self.state.planner_status else {
+            return;
+        };
+        let p = self.palette;
+        let (label, command) = if status.paused {
+            ("Resume", "/planner resume")
+        } else {
+            ("Pause", "/planner pause")
+        };
+        let mut edit = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Planner").size(12.0).strong().color(p.accent));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if action_button(ui, &p, label, p.secondary_tint(), true, ButtonSpec::CHIP)
+                    .clicked()
+                {
+                    self.dispatch(BarAction::SendText(command.into()));
+                }
+                let interval = format!("{} s", status.interval_seconds);
+                let hint = if status.review_on_report {
+                    "Reports can trigger earlier reviews."
+                } else {
+                    "Reports wait for the scheduled review."
+                };
+                edit = action_button(ui, &p, &interval, p.ghost_tint(), true, ButtonSpec::CHIP)
+                    .on_hover_text(format!("Review every {interval}. {hint} Click to change."))
+                    .clicked();
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let text = RichText::new(&status.text).size(12.5).color(p.text);
+                    if status.awaiting_reply {
+                        ui.add(egui::Label::new(text).wrap());
+                    } else {
+                        ui.add(egui::Label::new(text).truncate())
+                            .on_hover_text(&status.text);
+                    }
+                });
+            });
+        });
+        if edit {
+            self.state.expanded = true;
+            self.state.settings_open = true;
+            self.state.settings.tab = SettingsTab::Planner;
+            self.state.log_open = false;
+            self.state.context_open = false;
+        }
     }
 
     fn toggle_context_drawer(&mut self, ctx: &egui::Context) {
@@ -3649,6 +3762,7 @@ impl BarApp {
         } else if let Some(status) = self.status_text(now) {
             ui.add(egui::Label::new(status).truncate());
         }
+        self.planner_controls(ui);
         if self.state.sign_in.is_visible() {
             self.sign_in_panel_ui(ui, ctx, now);
         }
@@ -4012,6 +4126,7 @@ impl BarApp {
             });
         });
 
+        self.planner_controls(ui);
         let session_running = self.state.is_active();
         let wake_cfg = self.state.base_opts.wake_config();
         let wake_hint = format!(
@@ -4407,7 +4522,7 @@ impl BarApp {
                                 ButtonSpec::CHIP,
                             )
                             .on_hover_text(
-                                "Send these updated session notes into the active Skydive session now",
+                                "Apply these notes now. In planner mode they go to the parent.",
                             );
                             if inject_btn.clicked() {
                                 inject_clicked = true;
@@ -5125,42 +5240,61 @@ impl BarApp {
         mark_debounced: &mut bool,
     ) {
         let planner = &mut self.state.settings.planner;
-        ui.label(RichText::new("A second Codex model reviews shared frames and task progress to guide Skydive. Each review uses additional account quota.").size(12.5).color(p.text));
+        ui.label(RichText::new("A parent Codex model receives your text, reviews shared frames and directs Skydive. Each turn uses additional account quota.").size(12.5).color(p.text));
         ui.horizontal(|ui| {
-            if toggle_chip(
-                ui,
-                p,
-                &mut planner.enabled,
-                "Enable for typed goals",
-                true,
-                false,
-            )
-            .clicked()
-            {
+            if toggle_chip(ui, p, &mut planner.enabled, "Direct Skydive", true, false).clicked() {
                 *save_immediate = true;
             }
             ui.label(
-                RichText::new("Changes apply on the next connection.")
+                RichText::new("Mode, model and prompt apply on the next connection.")
                     .size(12.0)
                     .color(p.muted),
             );
         });
+        *save_immediate |= ui.checkbox(&mut planner.use_audio_settings,
+            "Use normal microphone, system audio and wake settings in planner mode")
+            .on_hover_text("Leave off to start with text only. You can still opt in before connecting. Audio goes to Skydive only.")
+            .changed();
         ui.horizontal(|ui| {
             ui.label(RichText::new("Model").size(12.0).color(p.muted));
             *mark_debounced |= ui
                 .add(TextEdit::singleline(&mut planner.model).desired_width(175.0))
                 .changed();
+        });
+        ui.horizontal(|ui| {
             ui.label(RichText::new("Review every").size(12.0).color(p.muted));
             *mark_debounced |= ui
                 .add(
                     egui::DragValue::new(&mut planner.interval_seconds)
-                        .range(5..=3600)
+                        .range(PLANNER_INTERVAL)
                         .suffix(" s"),
                 )
+                .on_hover_text("Drag or type 5–3600 seconds. Changes apply live.")
                 .changed();
+            for (secs, label) in [
+                (5, "5 s"),
+                (15, "15 s"),
+                (30, "30 s"),
+                (60, "1 min"),
+                (300, "5 min"),
+            ] {
+                if ui
+                    .selectable_value(&mut planner.interval_seconds, secs, label)
+                    .changed()
+                {
+                    *save_immediate = true;
+                }
+            }
         });
+        *save_immediate |= ui
+            .checkbox(
+                &mut planner.review_on_report,
+                "Review sooner when Skydive reports progress (5 s minimum)",
+            )
+            .changed();
+        ui.label(RichText::new("Review timing applies live. Turn off earlier reviews for a fixed interval. Typed corrections still take effect immediately.").size(12.0).color(p.muted));
         ui.label(
-            RichText::new("Strategy notes for the planner")
+            RichText::new("Persistent meta prompt for the parent")
                 .size(12.0)
                 .color(p.muted),
         );
@@ -5173,7 +5307,7 @@ impl BarApp {
                     .hint_text("Priorities, milestones or lessons from earlier attempts…"),
             )
             .changed();
-        ui.label(RichText::new("During a session, type /planner pause or /planner resume. Open Log to see guidance.").size(12.0).color(p.muted));
+        ui.label(RichText::new("Type /planner status, /planner pause or /planner resume. Open Log for directives and reports.").size(12.0).color(p.muted));
     }
 
     fn settings_account_tab(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -6890,6 +7024,11 @@ impl eframe::App for BarApp {
             expanded_bar_width(self.state.base_opts.mode)
         } else if self.prompt_open
             || self.state.pending_confirm.is_some()
+            || self
+                .state
+                .planner_status
+                .as_ref()
+                .is_some_and(|s| s.awaiting_reply)
             || self.state.sign_in.is_visible()
         {
             BAR_WIDTH_COLLAPSED
@@ -7669,6 +7808,69 @@ mod tests {
     }
 
     #[test]
+    fn planner_timing_updates_leave_the_last_answer_visible() {
+        let mut state = BarState::new(Options::parse_from(["freefall", "--bar", "--planner"]));
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        state.apply_event(SessionEvent::Planner(PlannerStatus {
+            text: "Finished — Blue selected".into(),
+            paused: false,
+            awaiting_reply: false,
+            interval_seconds: 15,
+            review_on_report: true,
+        }));
+        state.apply_event(SessionEvent::PlannerReview(ReviewChange::IntervalSeconds(
+            60,
+        )));
+        state.apply_event(SessionEvent::PlannerReview(ReviewChange::ReviewOnReport(
+            false,
+        )));
+        let status = state.planner_status.unwrap();
+        assert_eq!(status.text, "Finished — Blue selected");
+        assert_eq!(status.interval_seconds, 60);
+        assert!(!status.review_on_report);
+    }
+
+    #[test]
+    fn enabling_planner_resets_audio_for_the_next_connection_only() {
+        let mut opts = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
+        let mut cfg = ConfigFile {
+            mic: Some(true),
+            system_audio: Some(true),
+            ..Default::default()
+        };
+        opts.apply_config(&cfg);
+        let mut state = BarState::new(opts);
+        state.toggle_wake_word(true);
+        state.connect_action();
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        state.live_mic = Some(true);
+        cfg.planner = Some(PlannerConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        state.apply_saved_config(&cfg);
+        assert_eq!(state.live_planner, Some(false));
+        assert!(state.mic_on());
+        assert!(!state.wake_word);
+        assert_eq!(state.toggle_mic(), Some(BarAction::SetMic(false)));
+        assert_eq!(state.toggle_mic(), Some(BarAction::SetMic(true)));
+        state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+        assert!(!state.mic_on() && !state.system_audio);
+        assert!(matches!(
+            state.connect_action(),
+            Some(BarAction::Connect {
+                mic: false,
+                system_audio: false,
+                ..
+            })
+        ));
+        assert_eq!(state.live_planner, Some(true));
+        state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+        state.toggle_mic();
+        assert!(state.session_options(None).mic());
+    }
+
+    #[test]
     fn planner_edits_save_independently_of_one_time_overrides() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut opts = Options::parse_from([
@@ -7687,6 +7889,7 @@ mod tests {
         assert!(state.settings.to_config_file()?.planner.is_none());
         state.settings.planner.enabled = true;
         state.settings.planner.interval_seconds = 8;
+        state.settings.planner.review_on_report = false;
         state.settings.planner.instructions = "Watch the clock".into();
         let saved = state.settings.save_now().expect("valid planner settings");
         state.apply_saved_config(&saved);

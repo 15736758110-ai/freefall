@@ -22,6 +22,14 @@ pub const REASONING_EFFORTS: &[&str] = &["none", "xlow", "low", "medium", "high"
 pub const DEFAULT_REASONING_EFFORT: &str = "low";
 pub const DEFAULT_FPS: f64 = 10.0;
 pub const DEFAULT_MIC: bool = true;
+pub const PLANNER_INTERVAL: std::ops::RangeInclusive<u64> = 5..=3600;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewChange {
+    IntervalSeconds(u64),
+    ReviewOnReport(bool),
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -29,7 +37,9 @@ pub struct PlannerConfig {
     pub enabled: bool,
     pub model: String,
     pub interval_seconds: u64,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    pub review_on_report: bool,
+    pub use_audio_settings: bool,
+    #[serde(alias = "meta_prompt", skip_serializing_if = "String::is_empty")]
     pub instructions: String,
 }
 
@@ -39,12 +49,33 @@ impl Default for PlannerConfig {
             enabled: false,
             model: "gpt-6.3-astra".into(),
             interval_seconds: 15,
+            review_on_report: true,
+            use_audio_settings: false,
             instructions: String::new(),
         }
     }
 }
 
 impl PlannerConfig {
+    pub fn apply_review_change(&mut self, change: ReviewChange) -> Result<()> {
+        match change {
+            ReviewChange::IntervalSeconds(seconds) => {
+                Self::validate_interval(seconds)?;
+                self.interval_seconds = seconds;
+            }
+            ReviewChange::ReviewOnReport(enabled) => self.review_on_report = enabled,
+        }
+        Ok(())
+    }
+
+    fn validate_interval(seconds: u64) -> Result<()> {
+        ensure!(
+            PLANNER_INTERVAL.contains(&seconds),
+            "Use a planner interval between 5 and 3600 seconds"
+        );
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             !self.model.is_empty()
@@ -55,11 +86,7 @@ impl PlannerConfig {
                     .any(|c| c.is_control() || c.is_whitespace()),
             "Use a non-empty planner model name without spaces"
         );
-        ensure!(
-            (5..=3600).contains(&self.interval_seconds),
-            "Use a planner interval between 5 and 3600 seconds"
-        );
-        Ok(())
+        Self::validate_interval(self.interval_seconds)
     }
 }
 

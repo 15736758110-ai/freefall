@@ -12,8 +12,8 @@ use crate::{
     actions::Actions,
     audio_devices::{normalize_device_name, validate_device_name},
     config::{
-        ConfigFile, DEFAULT_FPS, DEFAULT_REASONING_EFFORT, PlannerConfig, default_config_dir,
-        resolve_load_path_in, resolve_save_path_in,
+        ConfigFile, DEFAULT_FPS, DEFAULT_REASONING_EFFORT, PlannerConfig, ReviewChange,
+        default_config_dir, resolve_load_path_in, resolve_save_path_in,
     },
 };
 
@@ -384,7 +384,7 @@ pub struct Options {
     /// Append private session events to a JSONL file.
     #[arg(long, value_name = "FILE")]
     pub trace: Option<PathBuf>,
-    /// Let a second Codex model review screen snapshots and steer Skydive on typed tasks (metered).
+    /// Send typed goals to a parent Codex model that directs Skydive (metered, audio off by default).
     #[arg(
         long,
         help_heading = "Advanced planning",
@@ -397,11 +397,19 @@ pub struct Options {
     /// Vision model for the planner (default: gpt-6.3-astra).
     #[arg(long, help_heading = "Advanced planning", value_name = "MODEL")]
     planner_model: Option<String>,
-    /// Minimum seconds between reviews (5..=3600, default: 15).
+    /// Seconds between routine planner reviews (5..=3600, default: 15).
     #[arg(long, help_heading = "Advanced planning", value_name = "SECONDS")]
     planner_interval: Option<u64>,
-    /// Strategy notes for the planner, separate from Skydive's session context.
-    #[arg(long, help_heading = "Advanced planning", value_name = "TEXT")]
+    /// Allow Skydive reports to bring the next review forward to 5 seconds (default: true).
+    #[arg(long, help_heading = "Advanced planning", value_name = "BOOL")]
+    planner_review_on_report: Option<bool>,
+    /// Persistent instructions included with every parent turn, separate from Skydive's context.
+    #[arg(
+        long,
+        visible_alias = "planner-meta-prompt",
+        help_heading = "Advanced planning",
+        value_name = "TEXT"
+    )]
     planner_instructions: Option<String>,
 }
 
@@ -435,10 +443,29 @@ impl Options {
         if let Some(interval) = self.planner_interval {
             config.interval_seconds = interval;
         }
+        if let Some(enabled) = self.planner_review_on_report {
+            config.review_on_report = enabled;
+        }
         if let Some(instructions) = &self.planner_instructions {
             config.instructions.clone_from(instructions);
         }
         config
+    }
+
+    pub(crate) fn planner_text_only(&self) -> bool {
+        self.planner_enabled()
+            && !self
+                .loaded_config
+                .planner
+                .as_ref()
+                .is_some_and(|p| p.use_audio_settings)
+    }
+
+    pub(crate) fn browser_mic(&self) -> bool {
+        self.ui
+            && !self.no_mic
+            && !self.planner_text_only()
+            && self.loaded_config.mic.unwrap_or(true)
     }
 
     pub(crate) fn has_local_actions(&self) -> bool {
@@ -458,7 +485,7 @@ impl Options {
     fn configured_mic(&self) -> Option<bool> {
         if self.mic {
             Some(true)
-        } else if self.no_mic {
+        } else if self.no_mic || self.planner_text_only() {
             Some(false)
         } else if self.native_audio_ok() {
             self.loaded_config.mic
@@ -496,6 +523,7 @@ impl Options {
             } else {
                 self.native_audio_ok()
                     && self.mode.is_desktop()
+                    && !self.planner_text_only()
                     && self.loaded_config.system_audio.unwrap_or(false)
             }
         }
@@ -589,7 +617,8 @@ impl Options {
             false
         } else if self.wake_word {
             true
-        } else if self.ui
+        } else if self.planner_text_only()
+            || self.ui
             || self.interactive
             || self.audio_input.is_some()
             || self.transport() == Transport::Chrome
@@ -706,6 +735,10 @@ impl Options {
             (self.planner_model.is_some(), "--planner-model"),
             (self.planner_interval.is_some(), "--planner-interval"),
             (
+                self.planner_review_on_report.is_some(),
+                "--planner-review-on-report",
+            ),
+            (
                 self.planner_instructions.is_some(),
                 "--planner-instructions",
             ),
@@ -737,6 +770,19 @@ impl Options {
     pub fn resolve_reload_path(&self) -> Option<PathBuf> {
         let dir = self.effective_config_dir();
         resolve_load_path_in(dir.as_deref(), self.session_config.as_deref())
+    }
+
+    pub(crate) fn save_review_change(&self, change: ReviewChange) -> Result<()> {
+        let mut saved = self
+            .resolve_reload_path()
+            .map(|path| ConfigFile::load_from_path(&path))
+            .transpose()?
+            .unwrap_or_default();
+        saved
+            .planner
+            .get_or_insert_default()
+            .apply_review_change(change)?;
+        saved.save_to_path(&self.save_config_path()?)
     }
 
     pub fn load_session_config(&mut self) -> Result<()> {
@@ -775,6 +821,10 @@ impl Options {
 
     pub fn validate(&self) -> Result<()> {
         self.planner_config().validate()?;
+        ensure!(
+            !self.planner || self.planner_enabled(),
+            "--planner needs a typed goal via --prompt, --bar, --interactive or --ui"
+        );
         let fps = self.fps();
         ensure!(
             fps > 0.0 && fps <= 30.0 && Duration::try_from_secs_f64(1.0 / fps).is_ok(),
@@ -1117,6 +1167,97 @@ mod tests {
         let mut opts = Options::parse_from(["freefall", "--mode", "linux"]);
         opts.loaded_config.mic = Some(false);
         assert!(!opts.mic());
+    }
+
+    #[test]
+    fn planner_is_text_first_even_with_saved_audio_defaults() -> Result<()> {
+        let mut cfg: ConfigFile = toml::from_str(
+            r#"
+            mic = true
+            wake_word = true
+            system_audio = true
+            [planner]
+            enabled = true
+            meta_prompt = "Verify each milestone"
+        "#,
+        )?;
+        let mut opts = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
+        opts.apply_config(&cfg);
+        assert!(opts.planner_enabled());
+        assert_eq!(opts.planner_config().instructions, "Verify each milestone");
+        assert!(!opts.mic() && !opts.system_audio() && !opts.wake_word_enabled());
+        let mut ui = Options::parse_from(["freefall", "--ui"]);
+        ui.apply_config(&cfg);
+        assert!(!ui.browser_mic());
+
+        let mut explicit = Options::parse_from(["freefall", "--bar", "--mic", "--wake-word"]);
+        explicit.apply_config(&cfg);
+        assert!(explicit.mic() && explicit.wake_word_enabled());
+        assert!(!explicit.system_audio());
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            let system = Options::parse_from([
+                "freefall",
+                "--mode",
+                "linux",
+                "--interactive",
+                "--planner",
+                "--system-audio",
+            ]);
+            assert!(system.system_audio() && !system.mic());
+        }
+        cfg.planner.as_mut().unwrap().use_audio_settings = true;
+        opts.apply_config(&cfg);
+        ui.apply_config(&cfg);
+        assert!(opts.mic() && opts.wake_word_enabled() && ui.browser_mic());
+        #[cfg(any(target_os = "linux", windows))]
+        assert!(opts.system_audio());
+        let no_goal = Options::parse_from(["freefall", "--mode", "linux", "--planner"]);
+        assert!(
+            no_goal
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("typed goal")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn planner_timing_edits_preserve_other_settings_and_do_not_save_cli_overrides() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut opts = Options::parse_from([
+            "freefall",
+            "--ui",
+            "--planner",
+            "--planner-interval",
+            "10",
+            "--planner-review-on-report",
+            "false",
+            "--planner-meta-prompt",
+            "One time",
+        ]);
+        opts.load_session_config_in(Some(dir.path()))?;
+        let active = opts.planner_config();
+        assert_eq!(active.interval_seconds, 10);
+        assert!(!active.review_on_report);
+        let path = opts.save_config_path()?;
+        opts.save_review_change(ReviewChange::IntervalSeconds(42))?;
+        let mut saved = ConfigFile::load_from_path(&path)?;
+        let planner = saved.planner.as_ref().unwrap();
+        assert!(!planner.enabled && planner.instructions.is_empty() && planner.review_on_report);
+        assert_eq!(planner.interval_seconds, 42);
+        saved.context = Some("Changed in another editor".into());
+        saved.save_to_path(&path)?;
+        opts.save_review_change(ReviewChange::ReviewOnReport(false))?;
+        saved.planner.as_mut().unwrap().review_on_report = false;
+        assert_eq!(ConfigFile::load_from_path(&path)?, saved);
+        assert!(
+            opts.save_review_change(ReviewChange::IntervalSeconds(4))
+                .is_err()
+        );
+        assert_eq!(ConfigFile::load_from_path(&path)?, saved);
+        Ok(())
     }
 
     #[test]
@@ -1623,6 +1764,7 @@ argv = ["uname", "-sm"]
             context: Some("permanent context".into()),
             planner: Some(PlannerConfig {
                 enabled: true,
+                use_audio_settings: true,
                 ..Default::default()
             }),
             wake_word: None,
