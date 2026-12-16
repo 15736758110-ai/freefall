@@ -3766,7 +3766,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let config_path = dir.path().join("freefall").join("config.toml");
 
-        let opts = Options::parse_from([
+        let mut opts = Options::parse_from([
             "freefall",
             "--bar",
             "--mode",
@@ -3774,9 +3774,14 @@ mod tests {
             "--config",
             config_path.to_str().unwrap(),
         ]);
+        opts.apply_config(&ConfigFile {
+            mic: Some(false),
+            ..Default::default()
+        });
         let mut state = BarState::new(opts);
         assert_eq!(state.settings.path.as_deref(), Some(config_path.as_path()));
         assert_eq!(state.settings.status, SaveStatus::Clean);
+        assert!(!state.mic);
 
         // Edit settings across tabs and save.
         state.settings.bar_theme = BarTheme::Dark;
@@ -3834,6 +3839,7 @@ mod tests {
         assert!((reloaded_opts.fps() - 15.0).abs() < 1e-6);
         assert_eq!(reloaded_opts.timeout_secs(), Some(120.0));
         assert_eq!(reloaded_opts.context(), Some("Prefer keyboard shortcuts."));
+        assert!(reloaded_opts.mic());
         assert!(reloaded_opts.wake_word_enabled());
         assert_eq!(
             reloaded_opts.wake_config().start_phrases,
@@ -4327,10 +4333,14 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let mut opts = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
         opts.load_session_config_in(Some(dir.path()))?;
+        opts.apply_config(&ConfigFile {
+            mic: Some(true),
+            ..Default::default()
+        });
         let mut state = BarState::new(opts);
 
         // User toggles live bar controls manually before opening Settings.
-        state.mic = true;
+        state.toggle_mic();
         state.overlay = false;
         state.hyprland_bindings = false;
         state.toggle_wake_word(true);
@@ -4340,12 +4350,13 @@ mod tests {
         let saved = state.settings.save_now().expect("save theme");
         state.apply_saved_config(&saved);
         assert_eq!(state.base_opts.bar_theme(), BarTheme::Dark);
-        assert!(state.mic);
+        assert!(!state.mic);
         assert!(!state.overlay);
         assert!(!state.hyprland_bindings);
         assert!(state.wake_word);
 
         // Editing a setting that has no CLI override still updates the live bar control.
+        state.toggle_mic();
         state.settings.mic = false;
         let saved = state.settings.save_now().expect("save mic off");
         state.apply_saved_config(&saved);
