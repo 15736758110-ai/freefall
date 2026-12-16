@@ -6,6 +6,8 @@ mod keys;
 mod linux;
 #[cfg(target_os = "linux")]
 pub(crate) mod portal;
+#[cfg(any(windows, test))]
+pub(crate) mod win_capture;
 mod windows;
 
 use std::{

@@ -16,6 +16,8 @@ use tokio::sync::watch;
 
 #[cfg(target_os = "linux")]
 use super::portal::{PortalCapture, PortalOpenResult};
+#[cfg(windows)]
+use super::win_capture::{MonitorTarget, WinCapturer};
 use crate::{
     cursor::Cursor,
     ink::{LabelChip, View},
@@ -307,7 +309,7 @@ pub struct Monitor {
     #[cfg(not(windows))]
     xcap: Option<xcap::Monitor>,
     #[cfg(windows)]
-    xcap_target: Option<(u32, i32, i32)>,
+    win_capturer: Option<Arc<Mutex<WinCapturer>>>,
     #[cfg(target_os = "linux")]
     portal: Option<PortalCapture>,
     wayland_capture: Arc<AtomicU8>,
@@ -331,7 +333,7 @@ impl Monitor {
             #[cfg(not(windows))]
             xcap: None,
             #[cfg(windows)]
-            xcap_target: None,
+            win_capturer: None,
             #[cfg(target_os = "linux")]
             portal: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
@@ -441,11 +443,11 @@ impl Monitor {
             screen.width, screen.height
         );
         #[cfg(windows)]
-        let xcap_target = Some((
-            target.id().unwrap_or(0),
-            offset.0.saturating_add((w / 2) as i32),
-            offset.1.saturating_add((h / 2) as i32),
-        ));
+        let win_capturer = Some(Arc::new(Mutex::new(WinCapturer::new(MonitorTarget {
+            id: target.id().unwrap_or(0),
+            offset,
+            dimensions: (w, h),
+        }))));
         Ok(Self {
             compositor,
             output: None,
@@ -458,7 +460,7 @@ impl Monitor {
             #[cfg(not(windows))]
             xcap: Some(target),
             #[cfg(windows)]
-            xcap_target,
+            win_capturer,
             #[cfg(target_os = "linux")]
             portal: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
@@ -718,7 +720,7 @@ impl Monitor {
             #[cfg(not(windows))]
             xcap: None,
             #[cfg(windows)]
-            xcap_target: None,
+            win_capturer: None,
             #[cfg(target_os = "linux")]
             portal: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_GRIM)),
@@ -732,7 +734,7 @@ impl Monitor {
         }
         #[cfg(windows)]
         {
-            self.xcap_target.is_some()
+            self.win_capturer.is_some()
         }
     }
 
@@ -1206,26 +1208,17 @@ async fn capture_xcap(monitor: &Monitor, banner: Option<ActionBanner>) -> Result
     }
     #[cfg(windows)]
     {
-        let (id, cx, cy) = monitor
-            .xcap_target
-            .context("No xcap monitor available for screen capture")?;
+        let capturer = monitor
+            .win_capturer
+            .clone()
+            .context("No Windows monitor available for screen capture")?;
         tokio::task::spawn_blocking(move || {
-            let xcap_monitor = xcap::Monitor::from_point(cx, cy)
-                .ok()
-                .or_else(|| {
-                    xcap::Monitor::all().ok().and_then(|list| {
-                        list.iter()
-                            .find(|m| m.id().ok() == Some(id))
-                            .or_else(|| list.iter().find(|m| m.is_primary().unwrap_or(false)))
-                            .or_else(|| list.first())
-                            .cloned()
-                    })
-                })
-                .context("Windows monitor no longer available for capture")?;
-            let image = xcap_monitor
-                .capture_image()
-                .context("xcap monitor capture failed")?;
-            encode_rgba(image, screen, Some(dimensions), banner.as_ref())
+            let mut guard = capturer
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Windows capture lock poisoned"))?;
+            let (jpeg, source_dims) = guard.capture_jpeg(screen, banner.as_ref())?;
+            *dimensions.write().unwrap() = source_dims;
+            Ok(jpeg)
         })
         .await?
     }

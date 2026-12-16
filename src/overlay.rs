@@ -941,42 +941,402 @@ mod linux {
     }
 }
 
+#[cfg(any(windows, test))]
+mod win_surface {
+    use anyhow::{Context as _, Result, ensure};
+    use tiny_skia::Pixmap;
+
+    use crate::ink::Ink;
+
+    pub(crate) const MAX_OVERLAY_PIXELS: u64 = 64 * 1024 * 1024;
+
+    pub(crate) fn validate_overlay_dimensions(width: u32, height: u32) -> Result<()> {
+        ensure!(
+            width > 0
+                && height > 0
+                && width <= i32::MAX as u32
+                && height <= i32::MAX as u32
+                && u64::from(width) * u64::from(height) <= MAX_OVERLAY_PIXELS,
+            "Invalid Windows overlay dimensions: {width}x{height}"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn is_all_zero(bytes: &[u8]) -> bool {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        chunks.iter().all(|c| u64::from_ne_bytes(*c) == 0) && rem.iter().all(|&b| b == 0)
+    }
+
+    pub(crate) fn copy_rgba_to_bgra(src: &[u8], dst: &mut [u8]) {
+        debug_assert_eq!(src.len(), dst.len());
+        for (s, d) in src
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0)
+        {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = s[3];
+        }
+    }
+
+    pub(crate) fn union_bounds(
+        a: Option<(usize, usize)>,
+        b: Option<(usize, usize)>,
+    ) -> Option<(usize, usize)> {
+        match (a, b) {
+            (Some((a0, a1)), Some((b0, b1))) => Some((a0.min(b0), a1.max(b1))),
+            (Some(range), None) | (None, Some(range)) => Some(range),
+            (None, None) => None,
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum PresentAction {
+        /// Backing buffer and presented layered window are already up to date.
+        Skip,
+        /// Present the full layered window (required on first update and after resize).
+        Full,
+        /// Present only the dirty horizontal scanline band `[top, bottom)`.
+        Band { top: u32, bottom: u32 },
+    }
+
+    /// Persistent CPU rendering state for the Windows layered overlay.
+    ///
+    /// Lazily allocates and reuses a single `Pixmap`, tracks dirty scanline spans
+    /// to avoid full-buffer clears/copies on sparse ink, and avoids touching pixels
+    /// when ink remains empty.
+    pub(crate) struct LayeredSurface {
+        dimensions: (u32, u32),
+        pixmap: Option<Pixmap>,
+        pixmap_dirty: Option<(usize, usize)>,
+        backing_dirty: Option<(usize, usize)>,
+        presented: bool,
+        presented_clear: bool,
+    }
+
+    impl LayeredSurface {
+        pub(crate) fn new(dimensions: (u32, u32)) -> Result<Self> {
+            validate_overlay_dimensions(dimensions.0, dimensions.1)?;
+            Ok(Self {
+                dimensions,
+                pixmap: None,
+                pixmap_dirty: None,
+                backing_dirty: None,
+                presented: false,
+                presented_clear: false,
+            })
+        }
+
+        pub(crate) fn reset_for_dimensions(&mut self, dimensions: (u32, u32)) -> Result<bool> {
+            validate_overlay_dimensions(dimensions.0, dimensions.1)?;
+            if self.dimensions == dimensions {
+                return Ok(false);
+            }
+            self.dimensions = dimensions;
+            self.pixmap = None;
+            self.pixmap_dirty = None;
+            self.backing_dirty = None;
+            self.presented = false;
+            self.presented_clear = false;
+            Ok(true)
+        }
+
+        #[cfg(test)]
+        pub(crate) fn has_pixmap(&self) -> bool {
+            self.pixmap.is_some()
+        }
+
+        #[cfg(test)]
+        pub(crate) fn backing_dirty_bounds(&self) -> Option<(usize, usize)> {
+            self.backing_dirty
+        }
+
+        /// Render `ink` into a persistent top-down 32-bit BGRA backing buffer.
+        ///
+        /// Assumes `dst_bgra` was zero-initialized on creation / resize and is not
+        /// mutated externally between calls.
+        pub(crate) fn render(&mut self, ink: &Ink, dst_bgra: &mut [u8]) -> Result<PresentAction> {
+            let (width, height) = self.dimensions;
+            let stride = width as usize * 4;
+            let expected_len = stride * height as usize;
+            ensure!(
+                dst_bgra.len() == expected_len,
+                "Invalid Windows overlay buffer length: got {}, expected {expected_len}",
+                dst_bgra.len()
+            );
+
+            if ink.is_empty() {
+                if let Some((y0, y1)) = self.backing_dirty.take() {
+                    dst_bgra[y0 * stride..y1 * stride].fill(0);
+                    let action = if self.presented {
+                        PresentAction::Band {
+                            top: y0 as u32,
+                            bottom: y1 as u32,
+                        }
+                    } else {
+                        PresentAction::Full
+                    };
+                    self.presented = true;
+                    self.presented_clear = true;
+                    return Ok(action);
+                }
+                if !self.presented || !self.presented_clear {
+                    self.presented = true;
+                    self.presented_clear = true;
+                    return Ok(PresentAction::Full);
+                }
+                return Ok(PresentAction::Skip);
+            }
+
+            let pixmap = match &mut self.pixmap {
+                Some(existing) if existing.width() == width && existing.height() == height => {
+                    if let Some((y0, y1)) = self.pixmap_dirty.take() {
+                        existing.data_mut()[y0 * stride..y1 * stride].fill(0);
+                    }
+                    existing
+                }
+                slot => {
+                    self.pixmap_dirty = None;
+                    let created =
+                        Pixmap::new(width, height).context("Failed to allocate overlay buffer")?;
+                    slot.insert(created)
+                }
+            };
+
+            if let Err(err) = ink.paint(pixmap, width as i32, height as i32) {
+                self.pixmap_dirty = Some((0, height as usize));
+                return Err(err);
+            }
+
+            let prev_backing = self.backing_dirty;
+            let mut new_dirty: Option<(usize, usize)> = None;
+            for (y, (src_row, dst_row)) in pixmap
+                .data()
+                .chunks_exact(stride)
+                .zip(dst_bgra.chunks_exact_mut(stride))
+                .enumerate()
+            {
+                if !is_all_zero(src_row) {
+                    copy_rgba_to_bgra(src_row, dst_row);
+                    new_dirty = Some(match new_dirty {
+                        Some((top, _)) => (top, y + 1),
+                        None => (y, y + 1),
+                    });
+                } else if prev_backing.is_some_and(|(py0, py1)| y >= py0 && y < py1) {
+                    dst_row.fill(0);
+                }
+            }
+
+            self.pixmap_dirty = new_dirty;
+            self.backing_dirty = new_dirty;
+            let update_band = union_bounds(prev_backing, new_dirty);
+            let was_presented = self.presented;
+            let was_presented_clear = self.presented_clear;
+            self.presented = true;
+            self.presented_clear = new_dirty.is_none();
+
+            if !was_presented {
+                Ok(PresentAction::Full)
+            } else if let Some((top, bottom)) = update_band {
+                Ok(PresentAction::Band {
+                    top: top as u32,
+                    bottom: bottom as u32,
+                })
+            } else if !was_presented_clear {
+                Ok(PresentAction::Full)
+            } else {
+                Ok(PresentAction::Skip)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use serde_json::json;
+
+        #[test]
+        fn validate_dimensions_rejects_zero_and_oversized() {
+            assert!(validate_overlay_dimensions(1920, 1080).is_ok());
+            assert!(validate_overlay_dimensions(3840, 2160).is_ok());
+            assert!(validate_overlay_dimensions(0, 1080).is_err());
+            assert!(validate_overlay_dimensions(1920, 0).is_err());
+            assert!(validate_overlay_dimensions(16384, 16384).is_err());
+        }
+
+        #[test]
+        fn copy_rgba_to_bgra_swaps_red_and_blue_channels() {
+            let src = [10, 20, 30, 40, 255, 128, 0, 200];
+            let mut dst = [0u8; 8];
+            copy_rgba_to_bgra(&src, &mut dst);
+            assert_eq!(dst, [30, 20, 10, 40, 0, 128, 255, 200]);
+        }
+
+        #[test]
+        fn empty_ink_skips_pixmap_allocation_and_redundant_presents() -> Result<()> {
+            let ink = Ink::new(64, 32);
+            let mut surface = LayeredSurface::new((64, 32))?;
+            let mut backing = vec![0u8; 64 * 32 * 4];
+
+            // First render presents full transparent window without allocating a Pixmap.
+            assert_eq!(surface.render(&ink, &mut backing)?, PresentAction::Full);
+            assert!(!surface.has_pixmap());
+            assert!(is_all_zero(&backing));
+
+            // Subsequent empty renders are a complete no-op.
+            assert_eq!(surface.render(&ink, &mut backing)?, PresentAction::Skip);
+            assert!(!surface.has_pixmap());
+            Ok(())
+        }
+
+        #[test]
+        fn persistent_surface_reuses_pixmap_tracks_dirty_bands_and_clears_cleanly() -> Result<()> {
+            let mut ink = Ink::new(128, 64);
+            let mut surface = LayeredSurface::new((128, 64))?;
+            let mut backing = vec![0u8; 128 * 64 * 4];
+
+            assert_eq!(surface.render(&ink, &mut backing)?, PresentAction::Full);
+
+            // Draw near the top half.
+            ink.apply(&json!({
+                "type": "computer.ink",
+                "tool": "pen",
+                "color": "red",
+                "size": 4,
+                "points": ["16,8", "96,12"]
+            }))?;
+            let first_draw = surface.render(&ink, &mut backing)?;
+            assert!(surface.has_pixmap());
+            let PresentAction::Band { top, bottom } = first_draw else {
+                panic!("expected dirty band on incremental draw, got {first_draw:?}");
+            };
+            assert!(bottom < 32, "expected top-half band, got {top}..{bottom}");
+            // Red in BGRA has high R (byte 2) and low B (byte 0).
+            assert!(
+                backing
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|px| px[3] > 0 && px[2] > px[0])
+            );
+
+            // Clear ink and draw near the bottom half: band should cover union of old + new rows,
+            // and the old top rows must be zeroed back out.
+            ink.reset();
+            ink.apply(&json!({
+                "type": "computer.ink",
+                "tool": "pen",
+                "color": "blue",
+                "size": 4,
+                "points": ["16,52", "96,56"]
+            }))?;
+            let moved = surface.render(&ink, &mut backing)?;
+            let PresentAction::Band {
+                top: move_top,
+                bottom: move_bottom,
+            } = moved
+            else {
+                panic!("expected dirty band covering old and new ink, got {moved:?}");
+            };
+            assert_eq!(move_top, top);
+            assert!(move_bottom > 48);
+            // Old top band must be completely cleared.
+            let stride = 128 * 4;
+            assert!(is_all_zero(&backing[..32 * stride]));
+            // New bottom band must have blue pixels (high B at byte 0).
+            assert!(
+                backing[40 * stride..]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|px| px[3] > 0 && px[0] > px[2])
+            );
+            let bottom_bounds = surface.backing_dirty_bounds().unwrap();
+            assert!(bottom_bounds.0 >= 40);
+
+            // Resetting ink clears only the bottom dirty band, then subsequent empty renders skip.
+            ink.reset();
+            let cleared = surface.render(&ink, &mut backing)?;
+            assert_eq!(
+                cleared,
+                PresentAction::Band {
+                    top: bottom_bounds.0 as u32,
+                    bottom: bottom_bounds.1 as u32,
+                }
+            );
+            assert!(is_all_zero(&backing));
+            assert_eq!(surface.render(&ink, &mut backing)?, PresentAction::Skip);
+            Ok(())
+        }
+
+        #[test]
+        fn resize_invalidates_pixmap_and_requires_full_present() -> Result<()> {
+            let mut ink = Ink::new(64, 32);
+            let mut surface = LayeredSurface::new((64, 32))?;
+            let mut backing = vec![0u8; 64 * 32 * 4];
+            ink.apply(&json!({
+                "type": "computer.ink",
+                "tool": "pen",
+                "color": "cyan",
+                "size": 4,
+                "points": ["8,8", "48,20"]
+            }))?;
+            assert_eq!(surface.render(&ink, &mut backing)?, PresentAction::Full);
+            assert!(surface.has_pixmap());
+
+            // Same-size reset is a no-op.
+            assert!(!surface.reset_for_dimensions((64, 32))?);
+            assert!(surface.has_pixmap());
+
+            // Dimension change resets cached Pixmap and forces a full present.
+            assert!(surface.reset_for_dimensions((96, 48))?);
+            assert!(!surface.has_pixmap());
+            let mut resized = vec![0u8; 96 * 48 * 4];
+            assert_eq!(surface.render(&ink, &mut resized)?, PresentAction::Full);
+            assert!(surface.has_pixmap());
+            assert!(!is_all_zero(&resized));
+            Ok(())
+        }
+    }
+}
+
 #[cfg(windows)]
 mod windows_overlay {
     use std::{
         mem::{size_of, zeroed},
-        ptr,
+        ptr, slice,
         sync::mpsc as std_mpsc,
     };
 
-    use anyhow::{Context as _, Result, anyhow, ensure};
-    use tiny_skia::Pixmap;
+    use anyhow::{Result, anyhow};
     use tokio::{runtime::Handle, sync::mpsc};
     use windows_sys::Win32::{
         Foundation::{
-            ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
+            ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SIZE,
+            WPARAM,
         },
         Graphics::Gdi::{
             AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
             CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
-            ReleaseDC, SelectObject,
+            HBITMAP, HDC, HGDIOBJ, ReleaseDC, SelectObject,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-            HTTRANSPARENT, HWND_TOPMOST, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-            SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
-            TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_CLOSE, WM_DESTROY,
+            HTTRANSPARENT, HWND_TOPMOST, IsWindow, MSG, PostMessageW, PostQuitMessage,
+            RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+            SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UPDATELAYEREDWINDOWINFO,
+            UpdateLayeredWindow, UpdateLayeredWindowIndirect, WM_APP, WM_CLOSE, WM_DESTROY,
             WM_NCHITTEST, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
             WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
         },
     };
 
-    use crate::{
-        ink::{Ink, pixmap_to_bgra_in_place},
-        protocol::Screen,
-        renderer::Request,
-    };
+    use super::win_surface::{LayeredSurface, PresentAction, validate_overlay_dimensions};
+    use crate::{ink::Ink, protocol::Screen, renderer::Request};
 
     const WM_FREEFALL_REQUEST: u32 = WM_APP + 1;
 
@@ -1008,21 +1368,128 @@ mod windows_overlay {
         }
     }
 
+    /// Persistent GDI memory DC and top-down 32-bit DIB section kept selected across redraws.
+    struct LayeredDib {
+        mem_dc: HDC,
+        dib: HBITMAP,
+        prev_obj: HGDIOBJ,
+        bits: *mut u8,
+        byte_len: usize,
+        dimensions: (u32, u32),
+    }
+
+    impl LayeredDib {
+        fn new(dimensions: (u32, u32)) -> Result<Self> {
+            let (width, height) = dimensions;
+            validate_overlay_dimensions(width, height)?;
+            let byte_len = width as usize * height as usize * 4;
+
+            unsafe {
+                let screen_dc = GetDC(ptr::null_mut());
+                if screen_dc.is_null() {
+                    return Err(anyhow!("GetDC failed"));
+                }
+                let mem_dc = CreateCompatibleDC(screen_dc);
+                ReleaseDC(ptr::null_mut(), screen_dc);
+                if mem_dc.is_null() {
+                    return Err(anyhow!("CreateCompatibleDC failed"));
+                }
+
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: width as i32,
+                        // Negative height requests a top-down DIB matching pixmap row order.
+                        biHeight: -(height as i32),
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB,
+                        ..zeroed()
+                    },
+                    bmiColors: [zeroed()],
+                };
+                let mut bits: *mut core::ffi::c_void = ptr::null_mut();
+                let dib =
+                    CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+                if dib.is_null() || bits.is_null() {
+                    if !dib.is_null() {
+                        DeleteObject(dib);
+                    }
+                    DeleteDC(mem_dc);
+                    return Err(anyhow!("CreateDIBSection failed"));
+                }
+
+                let prev_obj = SelectObject(mem_dc, dib);
+                if prev_obj.is_null() {
+                    DeleteObject(dib);
+                    DeleteDC(mem_dc);
+                    return Err(anyhow!("SelectObject failed for overlay DIB"));
+                }
+
+                let bits = bits.cast::<u8>();
+                ptr::write_bytes(bits, 0, byte_len);
+
+                Ok(Self {
+                    mem_dc,
+                    dib,
+                    prev_obj,
+                    bits,
+                    byte_len,
+                    dimensions,
+                })
+            }
+        }
+
+        fn as_bytes_mut(&mut self) -> &mut [u8] {
+            // SAFETY: `bits` points to `byte_len` writable bytes owned by `self.dib` for the
+            // lifetime of `LayeredDib`, and `&mut self` guarantees exclusive access.
+            unsafe { slice::from_raw_parts_mut(self.bits, self.byte_len) }
+        }
+    }
+
+    impl Drop for LayeredDib {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.mem_dc.is_null() {
+                    if !self.prev_obj.is_null() {
+                        SelectObject(self.mem_dc, self.prev_obj);
+                    }
+                    DeleteDC(self.mem_dc);
+                }
+                if !self.dib.is_null() {
+                    DeleteObject(self.dib);
+                }
+            }
+        }
+    }
+
     pub struct WinOverlay {
         hwnd: HWND,
         offset: (i32, i32),
         dimensions: (u32, u32),
         ink: Ink,
         visible: bool,
+        dirty: bool,
+        surface: LayeredSurface,
+        dib: Option<LayeredDib>,
+    }
+
+    impl Drop for WinOverlay {
+        fn drop(&mut self) {
+            // Release GDI surface resources before destroying the window.
+            self.dib = None;
+            unsafe {
+                if !self.hwnd.is_null() && IsWindow(self.hwnd) != 0 {
+                    DestroyWindow(self.hwnd);
+                }
+            }
+        }
     }
 
     impl WinOverlay {
         pub fn open(screen: Screen, offset: (i32, i32), dimensions: (u32, u32)) -> Result<Self> {
             let (width, height) = dimensions;
-            ensure!(
-                width > 0 && height > 0 && u64::from(width) * u64::from(height) <= 64 * 1024 * 1024,
-                "Invalid Windows overlay dimensions"
-            );
+            validate_overlay_dimensions(width, height)?;
             let class_name = wide_null("FreefallOverlayWindow");
             let title = wide_null("freefall-overlay");
             let hwnd = unsafe {
@@ -1077,18 +1544,37 @@ mod windows_overlay {
                 );
                 hwnd
             };
+            let surface = LayeredSurface::new(dimensions)?;
             let mut overlay = Self {
                 hwnd,
                 offset,
                 dimensions,
                 ink: Ink::new(screen.width, screen.height),
                 visible: true,
+                dirty: true,
+                surface,
+                dib: None,
             };
             overlay.redraw()?;
             Ok(overlay)
         }
 
+        fn ensure_dib(&mut self) -> Result<&mut LayeredDib> {
+            let needs_recreate = self
+                .dib
+                .as_ref()
+                .is_none_or(|d| d.dimensions != self.dimensions);
+            if needs_recreate {
+                self.dib = None;
+                let created = LayeredDib::new(self.dimensions)?;
+                self.surface.reset_for_dimensions(self.dimensions)?;
+                self.dib = Some(created);
+            }
+            Ok(self.dib.as_mut().expect("overlay DIB initialized"))
+        }
+
         fn redraw_ink(&mut self) -> Result<()> {
+            self.dirty = true;
             if self.visible {
                 self.redraw()?;
             }
@@ -1100,7 +1586,9 @@ mod windows_overlay {
                 return Ok(());
             }
             if visible {
-                self.redraw()?;
+                if self.dirty {
+                    self.redraw()?;
+                }
                 unsafe {
                     ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                 }
@@ -1113,78 +1601,85 @@ mod windows_overlay {
             Ok(())
         }
 
-        fn redraw(&mut self) -> Result<()> {
+        fn present_layered(&self, mem_dc: HDC, dirty_rect: Option<RECT>) -> Result<()> {
             let (width, height) = self.dimensions;
-            let (w, h) = (width as i32, height as i32);
-            let mut pixmap =
-                Pixmap::new(width, height).context("Failed to allocate overlay buffer")?;
-            if !self.ink.is_empty() {
-                self.ink.paint(&mut pixmap, w, h)?;
-                pixmap_to_bgra_in_place(&mut pixmap);
-            }
-            let bgra = pixmap.data();
+            let pt_dst = POINT {
+                x: self.offset.0,
+                y: self.offset.1,
+            };
+            let size = SIZE {
+                cx: width as i32,
+                cy: height as i32,
+            };
+            let pt_src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
 
             unsafe {
-                let screen_dc = GetDC(ptr::null_mut());
-                if screen_dc.is_null() {
-                    return Err(anyhow!("GetDC failed"));
+                if let Some(dirty) = dirty_rect {
+                    let info = UPDATELAYEREDWINDOWINFO {
+                        cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+                        hdcDst: ptr::null_mut(),
+                        pptDst: &pt_dst,
+                        psize: &size,
+                        hdcSrc: mem_dc,
+                        pptSrc: &pt_src,
+                        crKey: 0,
+                        pblend: &blend,
+                        dwFlags: ULW_ALPHA,
+                        prcDirty: &dirty,
+                    };
+                    if UpdateLayeredWindowIndirect(self.hwnd, &info) != 0 {
+                        return Ok(());
+                    }
                 }
-                let mem_dc = CreateCompatibleDC(screen_dc);
-                if mem_dc.is_null() {
-                    ReleaseDC(ptr::null_mut(), screen_dc);
-                    return Err(anyhow!("CreateCompatibleDC failed"));
-                }
-                let bmi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: w,
-                        // Negative height requests a top-down DIB matching pixmap row order.
-                        biHeight: -h,
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB,
-                        ..zeroed()
-                    },
-                    bmiColors: [zeroed()],
-                };
-                let mut bits: *mut core::ffi::c_void = ptr::null_mut();
-                let dib =
-                    CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
-                if dib.is_null() || bits.is_null() {
-                    DeleteDC(mem_dc);
-                    ReleaseDC(ptr::null_mut(), screen_dc);
-                    return Err(anyhow!("CreateDIBSection failed"));
-                }
-                ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
-                let prev = SelectObject(mem_dc, dib);
-                let pt_dst = POINT {
-                    x: self.offset.0,
-                    y: self.offset.1,
-                };
-                let size = SIZE { cx: w, cy: h };
-                let pt_src = POINT { x: 0, y: 0 };
-                let blend = BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                };
-                let ok = UpdateLayeredWindow(
-                    self.hwnd, screen_dc, &pt_dst, &size, mem_dc, &pt_src, 0, &blend, ULW_ALPHA,
-                );
-                let err = if ok == 0 {
-                    Some(std::io::Error::last_os_error())
-                } else {
-                    None
-                };
-                SelectObject(mem_dc, prev);
-                DeleteObject(dib);
-                DeleteDC(mem_dc);
-                ReleaseDC(ptr::null_mut(), screen_dc);
-                if let Some(err) = err {
-                    return Err(anyhow!("UpdateLayeredWindow failed: {err}"));
+                if UpdateLayeredWindow(
+                    self.hwnd,
+                    ptr::null_mut(),
+                    &pt_dst,
+                    &size,
+                    mem_dc,
+                    &pt_src,
+                    0,
+                    &blend,
+                    ULW_ALPHA,
+                ) == 0
+                {
+                    return Err(anyhow!(
+                        "UpdateLayeredWindow failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
                 }
             }
+            Ok(())
+        }
+
+        fn redraw(&mut self) -> Result<()> {
+            let dimensions = self.dimensions;
+            let _ = self.ensure_dib()?;
+            let (action, mem_dc) = {
+                let dib = self.dib.as_mut().expect("overlay DIB initialized");
+                let action = self.surface.render(&self.ink, dib.as_bytes_mut())?;
+                (action, dib.mem_dc)
+            };
+            match action {
+                PresentAction::Skip => {}
+                PresentAction::Full => self.present_layered(mem_dc, None)?,
+                PresentAction::Band { top, bottom } => {
+                    let rect = RECT {
+                        left: 0,
+                        top: top as i32,
+                        right: dimensions.0 as i32,
+                        bottom: bottom as i32,
+                    };
+                    self.present_layered(mem_dc, Some(rect))?;
+                }
+            }
+            self.dirty = false;
             Ok(())
         }
 
@@ -1235,6 +1730,7 @@ mod windows_overlay {
                                 }
                                 Request::Reset(reply) => {
                                     self.ink.reset();
+                                    self.dirty = true;
                                     let was_visible = self.visible;
                                     self.visible = true;
                                     let result = self.redraw();
@@ -1244,8 +1740,7 @@ mod windows_overlay {
                                     let _ = reply.send(result);
                                 }
                                 Request::Frame(reply) => {
-                                    let _ =
-                                        reply.send(Err(anyhow!("Use xcap for Windows capture")));
+                                    let _ = reply.send(Err(anyhow!("Use Windows capture backend")));
                                 }
                             }
                         }
