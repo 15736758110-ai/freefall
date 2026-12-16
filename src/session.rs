@@ -36,6 +36,7 @@ pub enum ConnectionState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlCommand {
     SubmitText(String),
+    UpdateSessionContext(String),
     TestOverlay,
     #[cfg(target_os = "linux")]
     Typewriter(bool),
@@ -733,6 +734,20 @@ impl Session<'_> {
                         break;
                     }
                     self.event(protocol::text_event(trimmed)).await?;
+                }
+                ControlCommand::UpdateSessionContext(context) => {
+                    if !*ready.borrow() && ready.wait_for(|r| *r).await.is_err() {
+                        break;
+                    }
+                    let trimmed = context.trim();
+                    self.event(protocol::session_context_update_event(trimmed))
+                        .await?;
+                    let summary = if trimmed.is_empty() {
+                        "Injected cleared session context".to_owned()
+                    } else {
+                        "Injected updated session context".to_owned()
+                    };
+                    self.notify(SessionEvent::Log(summary));
                 }
             }
         }
@@ -1685,6 +1700,90 @@ mod tests {
         assert!(saw_connected);
         assert!(saw_reply);
         assert!(saw_cleared);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn control_channel_injects_framed_session_context_updates_after_ready() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--bar"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(8);
+        let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
+        let session = session.with_observer(obs_tx);
+
+        // Queue a context update before session.created to confirm it waits for readiness.
+        ctrl_tx
+            .send(ControlCommand::UpdateSessionContext(
+                "Ask before submitting forms.".into(),
+            ))
+            .await?;
+
+        let driver = async {
+            receive(&peer, json!({"type":"session.created"})).await?;
+            let first = loop {
+                match peer.outgoing.recv().await.context("No context update")? {
+                    Packet::Frame(_, sent) => {
+                        sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+                    }
+                    Packet::Json(msg) => break msg,
+                }
+            };
+            assert_eq!(first["kind"], "dc_send");
+            assert_eq!(first["event"]["type"], "input.text.append");
+            assert!(
+                first["event"]["event_id"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("evt_")
+            );
+            assert_eq!(
+                first["event"]["text"],
+                "[Updated session context — apply for the rest of this session]:\nAsk before submitting forms."
+            );
+
+            ctrl_tx
+                .send(ControlCommand::UpdateSessionContext("   ".into()))
+                .await?;
+            let cleared = loop {
+                match peer.outgoing.recv().await.context("No cleared update")? {
+                    Packet::Frame(_, sent) => {
+                        sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+                    }
+                    Packet::Json(msg) => break msg,
+                }
+            };
+            assert_eq!(cleared["kind"], "dc_send");
+            assert_eq!(cleared["event"]["type"], "input.text.append");
+            assert_ne!(cleared["event"]["event_id"], first["event"]["event_id"]);
+            assert!(
+                cleared["event"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("cleared — no extra session notes")
+            );
+
+            ctrl_tx.send(ControlCommand::Disconnect).await?;
+            Ok::<(), anyhow::Error>(())
+        };
+
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                session.run_with_control(&mut backend, events, Some(ctrl_rx)),
+                driver
+            )
+        })
+        .await??;
+
+        let logs: Vec<String> = std::iter::from_fn(|| obs_rx.try_recv().ok())
+            .filter_map(|ev| match ev {
+                SessionEvent::Log(msg) => Some(msg),
+                _ => None,
+            })
+            .collect();
+        assert!(logs.iter().any(|m| m == "Injected updated session context"));
+        assert!(logs.iter().any(|m| m == "Injected cleared session context"));
         Ok(())
     }
     #[cfg(unix)]
