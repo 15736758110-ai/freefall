@@ -33,6 +33,10 @@ async fn run_async(opts: Options) -> Result<()> {
 }
 
 fn run(mut opts: Options) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if opts.list_displays {
+        return freefall::backend::list_x11_displays();
+    }
     opts.load_session_config()?;
     opts.validate()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()

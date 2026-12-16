@@ -544,6 +544,8 @@ pub struct Monitor {
     win_capturer: Option<Arc<Mutex<WinCapturer>>>,
     #[cfg(target_os = "linux")]
     portal: Option<PortalCapture>,
+    #[cfg(target_os = "linux")]
+    pub(crate) x11: Option<Arc<super::x11::Desktop>>,
     wayland_capture: Arc<AtomicU8>,
 }
 
@@ -570,6 +572,8 @@ impl Monitor {
             win_capturer: None,
             #[cfg(target_os = "linux")]
             portal: None,
+            #[cfg(target_os = "linux")]
+            x11: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
         }
     }
@@ -590,6 +594,8 @@ impl Monitor {
             windows_targets: Vec::new(),
             xcap: None,
             portal: Some(opened.capture.clone()),
+            #[cfg(target_os = "linux")]
+            x11: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
         }
     }
@@ -618,6 +624,27 @@ impl Monitor {
                 let data = run("umbriel", &["outputs", "--json"]).await?;
                 Self::umbriel(&serde_json::from_str(&data)?, monitors)
             }
+            #[cfg(target_os = "linux")]
+            Compositor::X11 => {
+                let target = monitors.clone();
+                let desktop =
+                    tokio::task::spawn_blocking(move || super::x11::Desktop::open(&target))
+                        .await??;
+                let layout = &desktop.layout;
+                let b = layout.bounds;
+                println!(
+                    "[LINUX] X11 {monitors} {}x{} at ({},{}) -> {}x{}",
+                    b.width, b.height, b.x, b.y, layout.screen.width, layout.screen.height
+                );
+                Ok(Self {
+                    offset: (b.x, b.y),
+                    dimensions: Arc::new(RwLock::new(b.size())),
+                    screen: layout.screen,
+                    x11: Some(desktop),
+                    ..Self::default_for(Compositor::X11)
+                })
+            }
+            #[cfg(not(target_os = "linux"))]
             Compositor::X11 => {
                 tokio::task::spawn_blocking(move || Self::detect_xcap_sync(Compositor::X11))
                     .await
@@ -731,6 +758,8 @@ impl Monitor {
                 })))),
                 #[cfg(target_os = "linux")]
                 portal: None,
+                #[cfg(target_os = "linux")]
+                x11: None,
                 wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
             });
         }
@@ -792,6 +821,8 @@ impl Monitor {
             win_capturer: None,
             #[cfg(target_os = "linux")]
             portal: None,
+            #[cfg(target_os = "linux")]
+            x11: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
         })
     }
@@ -894,6 +925,8 @@ impl Monitor {
             win_capturer,
             #[cfg(target_os = "linux")]
             portal: None,
+            #[cfg(target_os = "linux")]
+            x11: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
         })
     }
@@ -1170,6 +1203,10 @@ impl Monitor {
     }
 
     pub(crate) fn describe_layout(&self) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        if let Some(desktop) = &self.x11 {
+            return Some(desktop.layout.model_context());
+        }
         let views = self.views();
         if views.len() < 2 {
             return None;
@@ -1325,6 +1362,8 @@ impl Monitor {
             win_capturer: None,
             #[cfg(target_os = "linux")]
             portal: None,
+            #[cfg(target_os = "linux")]
+            x11: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_GRIM)),
         }
     }
@@ -1580,6 +1619,24 @@ impl Capture {
         self.banner.borrow().0
     }
 
+    // A stalled WebRTC consumer may leave a button down without requesting a
+    // new frame. Invalidate this session even while delivery is backpressured.
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn x11_layout_changed(&self) -> Result<()> {
+        let desktop = match &self.source {
+            Source::Linux(rx) => rx.borrow().as_ref().and_then(|d| d.monitor.x11.clone()),
+            _ => None,
+        };
+        let Some(desktop) = desktop else {
+            return std::future::pending().await;
+        };
+        loop {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let desktop = desktop.clone();
+            tokio::task::spawn_blocking(move || desktop.check()).await??;
+        }
+    }
+
     pub(crate) async fn display_changed(&mut self) -> Result<()> {
         if let Source::Linux(target) = &mut self.source {
             target.changed().await.context("Display unavailable")
@@ -1750,7 +1807,30 @@ impl Source {
                         #[cfg(not(target_os = "linux"))]
                         bail!("Wayland portal capture is only supported on Linux");
                     }
-                    Compositor::X11 | Compositor::Windows => {
+                    #[cfg(target_os = "linux")]
+                    Compositor::X11 => {
+                        let desktop = monitor.x11.clone().context("Missing X11 layout")?;
+                        let frame = tokio::task::spawn_blocking(move || {
+                            let image = desktop.capture()?;
+                            let frame = prepare_frame_from_rgba(
+                                &image,
+                                desktop.layout.screen,
+                                None,
+                                banner.as_ref(),
+                                encoding,
+                            )?;
+                            desktop.check()?;
+                            Ok::<_, anyhow::Error>(frame)
+                        })
+                        .await??;
+                        return Ok((!is_stale()).then_some(frame));
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    Compositor::X11 => {
+                        let frame = capture_xcap(monitor, banner, encoding).await?;
+                        return Ok((!is_stale()).then_some(frame));
+                    }
+                    Compositor::Windows => {
                         let frame = capture_xcap(monitor, banner, encoding).await?;
                         return Ok((!is_stale()).then_some(frame));
                     }

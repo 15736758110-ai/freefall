@@ -24,7 +24,7 @@ use crate::{
     options::{Options, Transport},
     protocol::{self, Screen, Trace},
     readback::Readback,
-    renderer::Renderer,
+    renderer::{Renderer, StatusKind},
 };
 
 mod planner;
@@ -425,7 +425,7 @@ enum Command {
     AudioClear,
     Status {
         text: String,
-        tone: Tone,
+        kind: StatusKind,
     },
     RemoteClear {
         ingress: Option<u64>,
@@ -819,7 +819,7 @@ impl Session<'_> {
                             self.confirm.cancel((batch_seq, 0), target.as_deref());
                             Command::Status {
                                 text: String::new(),
-                                tone: Tone::Info,
+                                kind: StatusKind::Message(Tone::Info),
                             }
                         }
                         "annotations.clear" => Command::RemoteClear { ingress },
@@ -835,7 +835,7 @@ impl Session<'_> {
                             }
                             Command::Status {
                                 text: text.to_owned(),
-                                tone: Tone::Info,
+                                kind: StatusKind::Message(Tone::Info),
                             }
                         }
                         "computer.safety.started" => {
@@ -844,7 +844,7 @@ impl Session<'_> {
                             }
                             Command::Status {
                                 text: "Safety check…".into(),
-                                tone: Tone::Warning,
+                                kind: StatusKind::SafetyCheck,
                             }
                         }
                         "computer.safety.finished" => {
@@ -863,12 +863,12 @@ impl Session<'_> {
                                 let why = event["explanation"].as_str().unwrap_or("Action blocked");
                                 Command::Status {
                                     text: format!("Blocked: {why}"),
-                                    tone: Tone::Error,
+                                    kind: StatusKind::SafetyBlocked,
                                 }
                             } else {
                                 Command::Status {
                                     text: String::new(),
-                                    tone: Tone::Info,
+                                    kind: StatusKind::SafetyFinished,
                                 }
                             }
                         }
@@ -996,8 +996,9 @@ impl Session<'_> {
             };
             let Some(command) = command else { break };
             match command {
-                Command::Status { text, tone } => {
-                    backend.status(&text, tone).await;
+                Command::Status { text, kind } => {
+                    let tone = kind.tone();
+                    backend.display_status(&text, kind).await;
                     self.notify(SessionEvent::Status { text, tone });
                 }
                 Command::RemoteClear { .. } | Command::LocalClearOverlay => {
@@ -1485,6 +1486,12 @@ impl Session<'_> {
         tokio::select! {
             result = self.receive(input, send) => result,
             result = self.commands(backend, commands, interactive_confirm) => result,
+            result = async {
+                #[cfg(target_os="linux")]
+                return self.freshness.capture.x11_layout_changed().await;
+                #[cfg(not(target_os="linux"))]
+                std::future::pending().await
+            } => result,
             result = self.frames() => result,
             Some(result) = futures_util::future::OptionFuture::from(planning) => result,
             result = self.startup(), if self.opts.transport()==Transport::Rust => result,

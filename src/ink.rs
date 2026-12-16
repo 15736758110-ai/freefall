@@ -174,6 +174,21 @@ impl TextBlock {
         Self::styled(text, size, max_width, Weight::BOLD, 1.25)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn line_count(&self) -> usize {
+        self.buffer.layout_runs().count()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_weight(
+        text: &str,
+        size: f64,
+        max_width: i32,
+        weight: Weight,
+    ) -> Result<Self> {
+        Self::styled(text, size, max_width, weight, 1.25)
+    }
+
     fn styled(text: &str, size: f64, max_width: i32, weight: Weight, spacing: f64) -> Result<Self> {
         ensure!(
             !text.contains('\0') && text.len() <= 64 * 1024,
@@ -456,7 +471,7 @@ fn points(values: &Value, mut last: Option<Point>) -> Result<Vec<Point>> {
         .collect()
 }
 
-fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+pub(crate) fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
     let r = r.max(0.0).min(w / 2.0).min(h / 2.0);
     let k = 0.552_284_8 * r;
     let mut pb = PathBuilder::new();
@@ -948,6 +963,64 @@ impl Ink {
         Ok(short == "clear")
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn caption<'a>(
+        &mut self,
+        cmd: &'a Value,
+        layout: &crate::backend::x11::Layout,
+    ) -> Result<Option<&'a str>> {
+        let raw = cmd["text"].as_str().context("Missing ink text")?;
+        let text = raw.strip_prefix("@label ").unwrap_or(raw);
+        ensure!(
+            !text.trim().is_empty() && !text.contains('\0') && text.len() <= 65536,
+            "Invalid ink text"
+        );
+        // A text reply has no spatial requirement. Missing, relative without an
+        // origin, or off-screen label positions can still yield readable text.
+        let Ok(path) = points(&cmd["points"], self.positions.get("text1").copied()) else {
+            return Ok(Some(text));
+        };
+        let (x, y) = path[0];
+        self.positions.insert("text1".into(), *path.last().unwrap());
+        if raw == text || x < 0. || y < 0. {
+            return Ok(Some(text));
+        }
+        let cursor = crate::cursor::Cursor {
+            x: x.round() as u32,
+            y: y.round() as u32,
+        };
+        let Ok(point) = layout.position(cursor) else {
+            return Ok(Some(text));
+        };
+        let Some(rect) = layout
+            .regions
+            .iter()
+            .map(|o| o.rect)
+            .find(|r| r.contains(point))
+        else {
+            return Ok(Some(text));
+        };
+        // Keep a short, intentional callout on its target output, including
+        // the background padding. Longer labels become floating captions.
+        let width = rect.width as i32;
+        let height = rect.height as i32;
+        let block = TextBlock::new(text, 17., (width - 16).min(480))?;
+        if block.line_count() != 1 || block.width + 16 > width || block.height + 8 > height {
+            return Ok(Some(text));
+        }
+        let at = layout.video_point((
+            point.0.clamp(rect.x + 8, rect.x + width - block.width - 8),
+            point
+                .1
+                .clamp(rect.y + 4, rect.y + height - block.height - 4),
+        ));
+        let scale = f64::from(layout.screen.height) / f64::from(layout.bounds.height);
+        self.apply(&serde_json::json!({
+            "type":"annotations.label", "text":text, "color":cmd["color"], "size": 17.0 * scale, "at":at
+        }))?;
+        Ok(None)
+    }
+
     fn draw_ink(&mut self, cmd: &Value, tool: &str, now: Option<Instant>) -> Result<bool> {
         let mut cleared = false;
         ensure!(
@@ -1145,12 +1218,42 @@ impl Ink {
         for item in &self.items {
             item.paint(pixmap, scale, self.width, self.height, now)?;
         }
-        if let Some((text, tone)) = self.status.as_ref().filter(|_| view.status) {
+        if view.status {
+            self.paint_status(pixmap, 0, 0, width)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn paint_with_status(
+        &self,
+        pixmap: &mut Pixmap,
+        width: i32,
+        height: i32,
+        (x, y, w): (i32, i32, i32),
+    ) -> Result<()> {
+        self.paint_view(
+            pixmap,
+            width,
+            height,
+            Some(View {
+                x: 0.,
+                y: 0.,
+                width: self.width as f32,
+                height: self.height as f32,
+                status: false,
+            }),
+        )?;
+        self.paint_status(pixmap, x, y, w)
+    }
+
+    fn paint_status(&self, pixmap: &mut Pixmap, left: i32, top: i32, width: i32) -> Result<()> {
+        if let Some((text, tone)) = self.status.as_ref() {
             let mut block = TextBlock::new(text, 20.0, width - 64)?;
             let w = (block.width + 44) as f32;
             let h = (block.height + 24) as f32;
-            let x = (width as f32 - w) / 2.0;
-            let y = 22.0f32;
+            let x = left as f32 + (width as f32 - w) / 2.0;
+            let y = top as f32 + 22.0;
             if let Some(pill) = rounded_rect_path(x, y, w, h, (h / 2.0).min(24.0)) {
                 let fill = Color(0.08, 0.11, 0.16, 0.90).paint();
                 pixmap.fill_path(&pill, &fill, FillRule::Winding, Transform::identity(), None);

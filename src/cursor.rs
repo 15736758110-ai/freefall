@@ -18,7 +18,11 @@ impl Cursor {
     }
 
     pub fn target(self, cmd: &Value, screen: Screen) -> Result<Self> {
-        fn axis(value: Option<&Value>, start: u32, extent: u32) -> Result<u32> {
+        self.resolve(cmd, screen, false)
+    }
+
+    pub fn resolve(self, cmd: &Value, screen: Screen, strict: bool) -> Result<Self> {
+        let axis = |value: Option<&Value>, start: u32, extent: u32| -> Result<u32> {
             let Some(value) = value else { return Ok(start) };
             let n = if let Some(delta) = value["relative"].as_f64() {
                 start as f64 + delta
@@ -29,8 +33,14 @@ impl Cursor {
                     .context("Invalid cursor coordinate")?
             };
             ensure!(extent > 0, "Empty screen");
+            if strict {
+                ensure!(
+                    (0.0..f64::from(extent)).contains(&n.round()),
+                    "Cursor outside selected display"
+                );
+            }
             Ok(n.round().clamp(0.0, (extent - 1) as f64) as u32)
-        }
+        };
         Ok(Self {
             x: axis(cmd.get("x"), self.x, screen.width)?,
             y: axis(cmd.get("y"), self.y, screen.height)?,

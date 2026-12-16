@@ -1,6 +1,8 @@
 //! A dedicated X connection owns all overlay resources. No input events, grabs or focus requests.
 //! SHAPE Input is empty before the first map. A separate bounding mask clips out every empty
 //! pixel, even on a server without a compositing manager or when the compositor restarts.
+pub(crate) mod replies;
+
 use anyhow::{Context, Result, anyhow, ensure};
 use tiny_skia::Pixmap;
 use tokio::sync::mpsc;
@@ -188,6 +190,8 @@ pub(crate) struct X11Overlay<C: Connection = RustConnection> {
     mask: Vec<u8>,
     alpha: bool,
     mapped: bool,
+    desktop: Option<std::sync::Arc<crate::backend::x11::Desktop>>,
+    replies: Option<Box<replies::Replies>>,
 }
 
 impl X11Overlay {
@@ -284,6 +288,8 @@ impl<C: Connection> X11Overlay<C> {
             mask,
             alpha: composited && depth == 32,
             mapped: false,
+            desktop: None,
+            replies: None,
         })
     }
 
@@ -324,9 +330,58 @@ impl<C: Connection> X11Overlay<C> {
         Ok(())
     }
 
+    pub(crate) fn attach(
+        &mut self,
+        desktop: std::sync::Arc<crate::backend::x11::Desktop>,
+        preferences: Option<tokio::sync::watch::Sender<replies::Preferences>>,
+        mic: bool,
+    ) {
+        self.desktop = Some(desktop);
+        self.replies = preferences.map(|prefs| Box::new(replies::Replies::new(prefs, mic)));
+    }
+
+    fn draw(&mut self, ink: &mut Ink, cmd: &serde_json::Value) -> Result<bool> {
+        if let Some(desktop) = &self.desktop {
+            desktop.check()?;
+            if let Some(samples) = cmd.as_array() {
+                for sample in samples {
+                    ink.apply(sample)?;
+                }
+                if let Some(bubble) = &mut self.replies {
+                    bubble.show(
+                        &desktop.layout,
+                        desktop.pointer()?,
+                        "Drag the logo to move this reply.",
+                        true,
+                    )?;
+                }
+                return Ok(false);
+            }
+            if let Some(bubble) = &mut self.replies
+                && crate::ink::is_reply(cmd)
+            {
+                if let Some(text) = ink.caption(cmd, &desktop.layout)? {
+                    bubble.show(&desktop.layout, desktop.pointer()?, text, false)?;
+                }
+                return Ok(false);
+            }
+        }
+        let cleared = ink.apply(cmd)?;
+        if cleared && let Some(bubble) = &mut self.replies {
+            bubble.clear();
+        }
+        Ok(cleared)
+    }
+
     fn redraw(&mut self, ink: &Ink, visible: bool) -> Result<()> {
         if !visible || ink.is_empty() {
             return self.hide();
+        }
+        if let Some(desktop) = &self.desktop {
+            desktop.check()?;
+            let mut pixels = desktop.layout.paint(ink)?;
+            desktop.check()?;
+            return self.present(pixels.data_mut());
         }
         let width = u32::from(self.layout.width);
         let height = u32::from(self.layout.height);
@@ -338,7 +393,7 @@ impl<C: Connection> X11Overlay<C> {
     fn handle_request(&mut self, request: Request, ink: &mut Ink, visible: &mut bool) {
         match request {
             Request::Apply(cmd, reply) => {
-                let result = ink.apply(&cmd).and_then(|cleared| {
+                let result = self.draw(ink, &cmd).and_then(|cleared| {
                     if *visible {
                         self.redraw(ink, true)?;
                     }
@@ -346,8 +401,17 @@ impl<C: Connection> X11Overlay<C> {
                 });
                 let _ = reply.send(result);
             }
-            Request::Status(text, tone, reply) => {
-                ink.set_status(text, tone);
+            Request::Status(text, kind, reply) => {
+                if let (Some(desktop), Some(bubble)) = (&self.desktop, &mut self.replies)
+                    && !matches!(kind, crate::renderer::StatusKind::Message(_))
+                {
+                    let result = desktop.check().and_then(|_| {
+                        bubble.safety(&desktop.layout, desktop.pointer()?, kind, text)
+                    });
+                    let _ = reply.send(result);
+                    return;
+                }
+                ink.set_status(text, kind.tone());
                 let result = if *visible {
                     self.redraw(ink, true)
                 } else {
@@ -363,6 +427,9 @@ impl<C: Connection> X11Overlay<C> {
                 };
                 if result.is_ok() {
                     *visible = next;
+                    if let Some(bubble) = &mut self.replies {
+                        bubble.set_visible(next);
+                    }
                 }
                 let _ = reply.send(result);
             }
@@ -378,6 +445,10 @@ impl<C: Connection> X11Overlay<C> {
             }
             Request::Reset(reply) => {
                 ink.reset();
+                if let Some(bubble) = &mut self.replies {
+                    bubble.clear();
+                    bubble.set_visible(true);
+                }
                 *visible = true;
                 let _ = reply.send(self.hide());
             }
@@ -390,11 +461,52 @@ impl<C: Connection> X11Overlay<C> {
         }
     }
 
-    pub(crate) fn run(mut self, screen: protocol::Screen, mut requests: mpsc::Receiver<Request>) {
+    pub(crate) fn run(
+        mut self,
+        screen: protocol::Screen,
+        mut requests: mpsc::Receiver<Request>,
+        runtime: tokio::runtime::Handle,
+    ) {
         let mut ink = Ink::new(screen.width, screen.height);
         let mut visible = true;
-        while let Some(request) = requests.blocking_recv() {
-            self.handle_request(request, &mut ink, &mut visible);
+        loop {
+            let active = visible && self.replies.as_ref().is_some_and(|b| b.active());
+            if !active && !self.mapped {
+                let Some(request) = requests.blocking_recv() else {
+                    break;
+                };
+                self.handle_request(request, &mut ink, &mut visible);
+                continue;
+            }
+            if let Some(desktop) = &self.desktop {
+                if desktop.check().is_err() {
+                    // Withdraw stale windows immediately. Leave the channel alive for
+                    // the session's normal Reset acknowledgement during teardown.
+                    ink.reset();
+                    if let Some(bubble) = &mut self.replies {
+                        bubble.clear();
+                    }
+                    if self.hide().is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                if active
+                    && let Some(bubble) = &mut self.replies
+                    && let Err(err) = bubble.tick(&desktop.layout)
+                {
+                    eprintln!("[OVERLAY] Reply failed: {err:#}");
+                    bubble.clear();
+                }
+            }
+            // Service the small drag handle even between model messages.
+            let interval = std::time::Duration::from_millis(if active { 25 } else { 200 });
+            match runtime.block_on(async { tokio::time::timeout(interval, requests.recv()).await })
+            {
+                Ok(Some(request)) => self.handle_request(request, &mut ink, &mut visible),
+                Ok(None) => break,
+                Err(_) => continue,
+            }
         }
     }
 }
