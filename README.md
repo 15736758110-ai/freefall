@@ -205,7 +205,7 @@ Keep `freefall-rtc.exe` next to `freefall.exe`.
 
 Freefall reads persistent defaults from `$XDG_CONFIG_HOME/freefall/config.toml` (default `~/.config/freefall/config.toml`, or `%APPDATA%\freefall\config.toml` on Windows), falling back to `session.json` in the same directory if `config.toml` does not exist. You can pass `--config FILE` (or `--session-config FILE`) to load and save a specific `.toml` or `.json` file.
 
-You can edit `config.toml` directly or use the **Settings** panel in `--bar`, which validates changes, applies them live, and writes `config.toml` automatically.
+You can edit `config.toml` directly or use the **Settings** panel in `--bar`, which validates changes, applies non-overridden defaults live, and writes `config.toml` automatically. **Settings** always edits the persistent config file independently of one-shot CLI flags (such as `--context`, `--mic`, `--no-overlay`, `--portal-input`, or `--no-wake-word`): explicit CLI flags are never saved into `config.toml` and keep precedence for the current run across saves and reloads.
 
 On Hyprland, freefall reads `hyprctl -j binds` automatically on each connection and shares up to 16 KiB of described `Super` shortcuts with Skydive, preferring simpler chords. It omits command arguments, Lua callbacks, submaps, mouse bindings, and shortcuts without descriptions.
 

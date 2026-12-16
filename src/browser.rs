@@ -45,7 +45,7 @@ use crate::{
 };
 
 fn page(opts: &Options, screen: Screen) -> String {
-    let connect = !opts.ui || opts.auto_connect;
+    let connect = !opts.ui || opts.auto_connect();
     let mut target = match opts.mode {
         Mode::Sandbox => "Sandbox",
         Mode::Linux => "Linux desktop",

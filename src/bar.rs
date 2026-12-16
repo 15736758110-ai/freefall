@@ -25,7 +25,8 @@ use crate::{
     },
     brand,
     config::{
-        ConfigFile, REASONING_EFFORTS, display_path, format_argv, parse_argv, resolve_load_path,
+        ConfigFile, REASONING_EFFORTS, WakeWordSetting, WakeWordTable, display_path, format_argv,
+        parse_argv, resolve_load_path,
     },
     demo,
     ink::Tone,
@@ -161,10 +162,12 @@ pub enum SaveStatus {
 }
 
 /// Editable projection of `ConfigFile` for the `--bar` Settings panel.
+/// Always reflects persistent config file values / built-in defaults, never one-shot CLI flags.
 #[derive(Clone, Debug)]
 pub struct SettingsEditor {
     pub path: Option<PathBuf>,
     pub loaded_from: Option<PathBuf>,
+    base_config: ConfigFile,
     pub tab: SettingsTab,
     pub bar_theme: BarTheme,
     pub reasoning_effort: String,
@@ -199,41 +202,44 @@ pub struct SettingsEditor {
 
 impl SettingsEditor {
     pub fn from_options(opts: &Options) -> Self {
-        let cfg = &opts.loaded_config;
-        let wake = if cfg.wake_word.is_some() {
-            cfg.resolved_wake_config()
-        } else {
-            opts.wake_config()
-        };
-        let timeout_val = cfg.timeout.or_else(|| opts.timeout_secs());
+        Self::from_config(
+            &opts.loaded_config,
+            opts.loaded_config_path.clone(),
+            opts.save_config_path().ok(),
+            SettingsTab::General,
+        )
+    }
+
+    fn from_config(
+        cfg: &ConfigFile,
+        source: Option<PathBuf>,
+        path: Option<PathBuf>,
+        tab: SettingsTab,
+    ) -> Self {
+        let wake = cfg.resolved_wake_config();
         Self {
-            path: opts.save_config_path().ok(),
-            loaded_from: opts.loaded_config_path.clone(),
-            tab: SettingsTab::General,
-            bar_theme: cfg.bar_theme.unwrap_or_else(|| opts.bar_theme()),
+            path,
+            tab,
+            loaded_from: source,
+            base_config: cfg.clone(),
+            bar_theme: cfg.bar_theme.unwrap_or_default(),
             reasoning_effort: cfg
                 .reasoning_effort
                 .clone()
-                .unwrap_or_else(|| opts.reasoning_effort().to_owned()),
-            fps: cfg.fps.unwrap_or_else(|| opts.fps()),
-            timeout_text: timeout_val.map(format_compact_number).unwrap_or_default(),
-            auto_connect: cfg.auto_connect.unwrap_or(opts.auto_connect),
-            overlay: cfg.overlay.unwrap_or(!opts.no_overlay),
+                .unwrap_or_else(|| crate::config::DEFAULT_REASONING_EFFORT.to_owned()),
+            fps: cfg.fps.unwrap_or(crate::config::DEFAULT_FPS),
+            timeout_text: cfg.timeout.map(format_compact_number).unwrap_or_default(),
+            auto_connect: cfg.auto_connect.unwrap_or(false),
+            overlay: cfg.overlay.unwrap_or(true),
             typewriter: cfg.typewriter,
-            hyprland_bindings: cfg
-                .hyprland_bindings
-                .unwrap_or_else(|| opts.share_hyprland_bindings()),
-            portal_input: cfg.portal_input.unwrap_or_else(|| opts.portal_input()),
-            monitors: cfg.monitors.unwrap_or_else(|| opts.monitors()),
-            context: cfg
-                .context
-                .clone()
-                .or_else(|| opts.context.clone())
-                .unwrap_or_default(),
-            mic: cfg.mic.unwrap_or(opts.mic),
-            system_audio: cfg.system_audio.unwrap_or(opts.system_audio),
-            play_audio: cfg.play_audio.unwrap_or(opts.play_audio),
-            speak_labels: cfg.speak_labels.unwrap_or(opts.speak_labels),
+            hyprland_bindings: cfg.hyprland_bindings.unwrap_or(true),
+            portal_input: cfg.portal_input.unwrap_or_default(),
+            monitors: cfg.monitors.unwrap_or_default(),
+            context: cfg.context.clone().unwrap_or_default(),
+            mic: cfg.mic.unwrap_or(false),
+            system_audio: cfg.system_audio.unwrap_or(false),
+            play_audio: cfg.play_audio.unwrap_or(false),
+            speak_labels: cfg.speak_labels.unwrap_or(false),
             wake_enabled: wake.enabled,
             wake_chimes: wake.chimes,
             wake_threshold: wake.threshold,
@@ -255,46 +261,11 @@ impl SettingsEditor {
     }
 
     pub fn load_from_config(&mut self, cfg: &ConfigFile, source: Option<PathBuf>) {
-        let wake = cfg.resolved_wake_config();
-        self.loaded_from = source;
-        self.bar_theme = cfg.bar_theme.unwrap_or_default();
-        self.reasoning_effort = cfg
-            .reasoning_effort
-            .clone()
-            .unwrap_or_else(|| crate::config::DEFAULT_REASONING_EFFORT.to_owned());
-        self.fps = cfg.fps.unwrap_or(crate::config::DEFAULT_FPS);
-        self.timeout_text = cfg.timeout.map(format_compact_number).unwrap_or_default();
-        self.auto_connect = cfg.auto_connect.unwrap_or(false);
-        self.overlay = cfg.overlay.unwrap_or(true);
-        self.typewriter = cfg.typewriter;
-        self.hyprland_bindings = cfg.hyprland_bindings.unwrap_or(true);
-        self.portal_input = cfg.portal_input.unwrap_or_default();
-        self.monitors = cfg.monitors.unwrap_or_default();
-        self.context = cfg.context.clone().unwrap_or_default();
-        self.mic = cfg.mic.unwrap_or(false);
-        self.system_audio = cfg.system_audio.unwrap_or(false);
-        self.play_audio = cfg.play_audio.unwrap_or(false);
-        self.speak_labels = cfg.speak_labels.unwrap_or(false);
-        self.wake_enabled = wake.enabled;
-        self.wake_chimes = wake.chimes;
-        self.wake_threshold = wake.threshold;
-        self.wake_start_text = wake.start_phrases.join("\n");
-        self.wake_stop_text = wake.stop_phrases.join("\n");
-        self.wake_model_dir = wake
-            .model_dir
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        self.actions = cfg.actions.clone();
-        self.editing_action = None;
-        self.action_name.clear();
-        self.action_description.clear();
-        self.action_argv.clear();
-        self.action_error = None;
-        self.dirty_since = None;
-        self.status = SaveStatus::Clean;
+        *self = Self::from_config(cfg, source, self.path.take(), self.tab);
     }
 
     pub fn to_config_file(&self) -> Result<ConfigFile> {
+        let base = &self.base_config;
         let timeout_trimmed = self.timeout_text.trim();
         let timeout = if timeout_trimmed.is_empty() {
             None
@@ -304,8 +275,19 @@ impl SettingsEditor {
                 .map_err(|_| anyhow::anyhow!("Timeout must be a positive number of seconds"))?;
             Some(parsed)
         };
-        let fps = (self.fps * 10.0).round() / 10.0;
-        let context = {
+        let fps = if let Some(orig) = base.fps {
+            if (self.fps - orig).abs() < 1e-9 {
+                Some(orig)
+            } else {
+                Some((self.fps * 10.0).round() / 10.0)
+            }
+        } else {
+            let rounded = (self.fps * 10.0).round() / 10.0;
+            ((rounded - crate::config::DEFAULT_FPS).abs() > 1e-9).then_some(rounded)
+        };
+        let context = if base.context.as_deref() == Some(self.context.as_str()) {
+            base.context.clone()
+        } else {
             let trimmed = self.context.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         };
@@ -315,43 +297,49 @@ impl SettingsEditor {
             let trimmed = self.wake_model_dir.trim();
             (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
         };
+        let base_wake = base.resolved_wake_config();
+        let threshold = if (self.wake_threshold - base_wake.threshold).abs() < 1e-6 {
+            base_wake.threshold
+        } else {
+            (self.wake_threshold * 100.0).round() / 100.0
+        };
         let wake = WakeConfig {
             enabled: self.wake_enabled,
             start_phrases,
             stop_phrases,
-            threshold: (self.wake_threshold * 100.0).round() / 100.0,
+            threshold,
             chimes: self.wake_chimes,
             model_dir,
         };
-        let mut cfg = ConfigFile {
-            bar_theme: Some(self.bar_theme),
-            mic: Some(self.mic),
-            system_audio: if cfg!(target_os = "linux") || self.system_audio {
-                Some(self.system_audio)
-            } else {
-                None
-            },
-            overlay: Some(self.overlay),
+        wake.validate()?;
+        let wake_word = merge_wake_setting(base.wake_word.as_ref(), &base_wake, &wake);
+        let cfg = ConfigFile {
+            bar_theme: merge_setting(base.bar_theme, self.bar_theme, BarTheme::default()),
+            mic: merge_setting(base.mic, self.mic, false),
+            system_audio: merge_setting(base.system_audio, self.system_audio, false),
+            overlay: merge_setting(base.overlay, self.overlay, true),
             typewriter: self.typewriter,
-            hyprland_bindings: Some(self.hyprland_bindings),
-            portal_input: if cfg!(target_os = "linux") || self.portal_input != PortalInputMode::Auto
-            {
-                Some(self.portal_input)
-            } else {
-                None
-            },
-            monitors: (self.monitors != Monitors::Focused).then_some(self.monitors),
-            auto_connect: Some(self.auto_connect),
-            play_audio: Some(self.play_audio),
-            speak_labels: Some(self.speak_labels),
-            reasoning_effort: Some(self.reasoning_effort.clone()),
-            fps: Some(fps),
+            monitors: merge_setting(base.monitors, self.monitors, Monitors::default()),
+            hyprland_bindings: merge_setting(base.hyprland_bindings, self.hyprland_bindings, true),
+            portal_input: merge_setting(
+                base.portal_input,
+                self.portal_input,
+                PortalInputMode::default(),
+            ),
+            auto_connect: merge_setting(base.auto_connect, self.auto_connect, false),
+            play_audio: merge_setting(base.play_audio, self.play_audio, false),
+            speak_labels: merge_setting(base.speak_labels, self.speak_labels, false),
+            reasoning_effort: merge_setting(
+                base.reasoning_effort.clone(),
+                self.reasoning_effort.clone(),
+                crate::config::DEFAULT_REASONING_EFFORT.to_owned(),
+            ),
+            fps,
             timeout,
             context,
-            wake_word: None,
+            wake_word,
             actions: self.actions.clone(),
         };
-        cfg.set_wake_config(&wake);
         cfg.validate()?;
         Ok(cfg)
     }
@@ -383,13 +371,18 @@ impl SettingsEditor {
             self.status = SaveStatus::Error(format!("{err:#}"));
             return None;
         }
+        self.base_config = cfg.clone();
         self.loaded_from = Some(path);
         self.status = SaveStatus::Saved;
         Some(cfg)
     }
 
     pub fn reload(&mut self, explicit: Option<&std::path::Path>) -> Option<ConfigFile> {
-        let Some(path) = resolve_load_path(explicit) else {
+        self.reload_from_path(resolve_load_path(explicit))
+    }
+
+    pub fn reload_from_path(&mut self, path: Option<PathBuf>) -> Option<ConfigFile> {
+        let Some(path) = path else {
             let defaults = ConfigFile::default();
             self.load_from_config(&defaults, None);
             return Some(defaults);
@@ -450,6 +443,109 @@ impl SettingsEditor {
             self.cancel_edit_action();
         }
         self.actions.remove(name).is_some()
+    }
+}
+
+fn merge_setting<T: PartialEq>(base: Option<T>, current: T, default: T) -> Option<T> {
+    if base.is_some() || current != default {
+        Some(current)
+    } else {
+        None
+    }
+}
+
+fn merge_wake_setting(
+    base_setting: Option<&WakeWordSetting>,
+    base_wake: &WakeConfig,
+    wake: &WakeConfig,
+) -> Option<WakeWordSetting> {
+    if wake == base_wake {
+        return base_setting.cloned();
+    }
+    let default_wake = WakeConfig::default();
+    let only_enabled_differs = wake.start_phrases == default_wake.start_phrases
+        && wake.stop_phrases == default_wake.stop_phrases
+        && (wake.threshold - default_wake.threshold).abs() < 1e-6
+        && wake.chimes == default_wake.chimes
+        && wake.model_dir.is_none();
+    if matches!(base_setting, Some(WakeWordSetting::Flag(_))) && only_enabled_differs {
+        return Some(WakeWordSetting::Flag(wake.enabled));
+    }
+    let base_table = match base_setting {
+        Some(WakeWordSetting::Table(table)) => table.clone(),
+        Some(WakeWordSetting::Flag(enabled)) => WakeWordTable {
+            enabled: Some(*enabled),
+            ..Default::default()
+        },
+        None => WakeWordTable::default(),
+    };
+    let rounded_threshold = (f64::from(wake.threshold) * 1000.0).round() / 1000.0;
+    let default_threshold = (f64::from(default_wake.threshold) * 1000.0).round() / 1000.0;
+    let table = WakeWordTable {
+        enabled: merge_setting(base_table.enabled, wake.enabled, default_wake.enabled),
+        start_phrases: merge_setting(
+            base_table.start_phrases,
+            wake.start_phrases.clone(),
+            default_wake.start_phrases,
+        ),
+        stop_phrases: merge_setting(
+            base_table.stop_phrases,
+            wake.stop_phrases.clone(),
+            default_wake.stop_phrases,
+        ),
+        threshold: if let Some(orig) = base_table.threshold
+            && (orig - rounded_threshold).abs() < 1e-6
+        {
+            Some(orig)
+        } else if base_table.threshold.is_some()
+            || (rounded_threshold - default_threshold).abs() > 1e-6
+        {
+            Some(rounded_threshold)
+        } else {
+            None
+        },
+        chimes: merge_setting(base_table.chimes, wake.chimes, default_wake.chimes),
+        model_dir: wake.model_dir.clone(),
+    };
+    if table == WakeWordTable::default() {
+        None
+    } else {
+        Some(WakeWordSetting::Table(table))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WakeUpdate {
+    Keep,
+    Start,
+    Restart,
+    Stop,
+}
+
+fn wake_listener_changed(prev: &WakeConfig, next: &WakeConfig) -> bool {
+    prev.start_phrases != next.start_phrases
+        || prev.stop_phrases != next.stop_phrases
+        || (prev.threshold - next.threshold).abs() > 1e-6
+        || prev.model_dir != next.model_dir
+}
+
+fn plan_wake_update(was_running: bool, prev: &WakeConfig, next: &WakeConfig) -> WakeUpdate {
+    let desired = if next.enabled != prev.enabled {
+        next.enabled
+    } else {
+        was_running
+    };
+    match (was_running, desired) {
+        (false, false) => WakeUpdate::Keep,
+        (false, true) => WakeUpdate::Start,
+        (true, false) => WakeUpdate::Stop,
+        (true, true) => {
+            if wake_listener_changed(prev, next) {
+                WakeUpdate::Restart
+            } else {
+                WakeUpdate::Keep
+            }
+        }
     }
 }
 
@@ -524,10 +620,10 @@ impl BarState {
     }
 
     fn with_compositor(opts: Options, compositor: Compositor) -> Self {
-        let mic = opts.mic;
-        let system_audio = opts.system_audio;
+        let mic = opts.mic();
+        let system_audio = opts.system_audio();
         let wake_word = opts.wake_word_enabled();
-        let overlay = !opts.no_overlay && opts.mode != Mode::Android;
+        let overlay = opts.overlay() && opts.mode != Mode::Android;
         let hyprland_bindings = opts.share_hyprland_bindings();
         let prompt_draft = opts.prompt().to_owned();
         let layer_shell_available = typewriter_supported_for(opts.mode, compositor);
@@ -566,29 +662,55 @@ impl BarState {
     }
 
     pub fn apply_saved_config(&mut self, cfg: &ConfigFile) -> BarAction {
+        let prev_mic = self.base_opts.mic();
+        let prev_system_audio = self.base_opts.system_audio();
+        let prev_overlay = self.base_opts.overlay() && self.base_opts.mode != Mode::Android;
+        let prev_hyprland_bindings = self.base_opts.share_hyprland_bindings();
         let prev_wake = self.base_opts.wake_config();
+
         self.base_opts.apply_config(cfg);
+
+        let new_mic = self.base_opts.mic();
+        let new_system_audio = self.base_opts.system_audio();
+        let new_overlay = self.base_opts.overlay() && self.base_opts.mode != Mode::Android;
+        let new_hyprland_bindings = self.base_opts.share_hyprland_bindings();
         let new_wake = self.base_opts.wake_config();
+
         if !self.is_active() {
-            self.mic = self.base_opts.mic;
-            self.system_audio = self.base_opts.system_audio;
-            self.overlay = !self.base_opts.no_overlay && self.base_opts.mode != Mode::Android;
-            self.hyprland_bindings = self.base_opts.share_hyprland_bindings();
-        }
-        let wake_enabled = self.base_opts.wake_word_enabled();
-        if self.wake_word != wake_enabled {
-            self.wake_word = wake_enabled;
-            self.wake_ready = false;
-            if !self.is_active() {
-                self.status_line = if wake_enabled {
-                    "Starting wake-word listener…".into()
-                } else {
-                    "Wake-word listening off".into()
-                };
-                self.status_tone = Tone::Info;
+            if new_mic != prev_mic {
+                self.mic = new_mic;
             }
-        } else if self.wake_word && prev_wake != new_wake {
-            self.wake_ready = false;
+            if new_system_audio != prev_system_audio {
+                self.system_audio = new_system_audio;
+            }
+            if new_overlay != prev_overlay {
+                self.overlay = new_overlay;
+            }
+            if new_hyprland_bindings != prev_hyprland_bindings {
+                self.hyprland_bindings = new_hyprland_bindings;
+            }
+        }
+        match plan_wake_update(self.wake_word, &prev_wake, &new_wake) {
+            WakeUpdate::Keep => {}
+            WakeUpdate::Start => {
+                self.wake_word = true;
+                self.wake_ready = false;
+                if !self.is_active() {
+                    self.status_line = "Starting wake-word listener…".into();
+                    self.status_tone = Tone::Info;
+                }
+            }
+            WakeUpdate::Stop => {
+                self.wake_word = false;
+                self.wake_ready = false;
+                if !self.is_active() {
+                    self.status_line = "Wake-word listening off".into();
+                    self.status_tone = Tone::Info;
+                }
+            }
+            WakeUpdate::Restart => {
+                self.wake_ready = false;
+            }
         }
         BarAction::ApplyConfig(Box::new(cfg.clone()))
     }
@@ -630,9 +752,9 @@ impl BarState {
     /// Build session `Options` reflecting the bar's current toggles and optional prompt.
     pub fn session_options(&self, prompt: Option<String>) -> Options {
         let mut opts = self.base_opts.clone();
-        opts.mic = self.mic;
-        opts.system_audio = self.system_audio;
-        opts.no_overlay = !self.overlay;
+        opts.set_mic(self.mic);
+        opts.set_system_audio(self.system_audio);
+        opts.set_overlay(self.overlay);
         opts.set_share_hyprland_bindings(self.hyprland_bindings);
         opts.set_prompt(prompt);
         opts
@@ -666,7 +788,7 @@ impl BarState {
 
     /// Action to dispatch immediately when the bar opens (for `--auto-connect`).
     pub fn initial_action(&mut self) -> Option<BarAction> {
-        if self.base_opts.auto_connect {
+        if self.base_opts.auto_connect() {
             self.connect_action()
         } else {
             None
@@ -889,14 +1011,14 @@ fn start_session(
     state_notify: &mpsc::UnboundedSender<ConnectionState>,
 ) -> Option<ActiveSession> {
     let mut session_opts = base_opts.clone();
-    session_opts.mic = mic;
-    session_opts.system_audio = system_audio;
-    session_opts.no_overlay = !overlay;
+    session_opts.set_mic(mic);
+    session_opts.set_system_audio(system_audio);
+    session_opts.set_overlay(overlay);
     session_opts.set_share_hyprland_bindings(hyprland_bindings);
     session_opts.set_prompt(prompt);
 
     #[cfg(not(windows))]
-    if (session_opts.mic || session_opts.system_audio)
+    if (session_opts.mic() || session_opts.system_audio())
         && crate::options::executable("pacat").is_none()
     {
         emit_session(
@@ -999,8 +1121,8 @@ fn spawn_driver(
         let mut wake: Option<WakeHandle> = None;
         let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<WakeEvent>();
         let (state_tx, mut state_rx) = mpsc::unbounded_channel::<ConnectionState>();
-        let mut pref_overlay = !base_opts.no_overlay && base_opts.mode != Mode::Android;
-        let mut pref_system_audio = base_opts.system_audio;
+        let mut pref_overlay = base_opts.overlay() && base_opts.mode != Mode::Android;
+        let mut pref_system_audio = base_opts.system_audio();
         let mut pref_hyprland_bindings = base_opts.share_hyprland_bindings();
 
         if base_opts.wake_word_enabled() {
@@ -1237,6 +1359,10 @@ fn spawn_driver(
                             }
                         }
                         BarAction::ApplyConfig(cfg) => {
+                            let prev_overlay =
+                                base_opts.overlay() && base_opts.mode != Mode::Android;
+                            let prev_system_audio = base_opts.system_audio();
+                            let prev_hyprland_bindings = base_opts.share_hyprland_bindings();
                             let prev_wake = wake_cfg.clone();
                             #[cfg(target_os = "linux")]
                             let old_typewriter = base_opts.typewriter_enabled();
@@ -1255,16 +1381,27 @@ fn spawn_driver(
                                     drop_preview(&mut preview).await;
                                 }
                             }
+
+                            let new_overlay =
+                                base_opts.overlay() && base_opts.mode != Mode::Android;
+                            let new_system_audio = base_opts.system_audio();
+                            let new_hyprland_bindings = base_opts.share_hyprland_bindings();
                             wake_cfg = base_opts.wake_config();
+
                             if active.is_none() {
-                                pref_overlay =
-                                    !base_opts.no_overlay && base_opts.mode != Mode::Android;
-                                pref_system_audio = base_opts.system_audio;
-                                pref_hyprland_bindings = base_opts.share_hyprland_bindings();
+                                if new_overlay != prev_overlay {
+                                    pref_overlay = new_overlay;
+                                }
+                                if new_system_audio != prev_system_audio {
+                                    pref_system_audio = new_system_audio;
+                                }
+                                if new_hyprland_bindings != prev_hyprland_bindings {
+                                    pref_hyprland_bindings = new_hyprland_bindings;
+                                }
                             }
-                            if wake_cfg.enabled {
-                                let restart = wake.is_none() || prev_wake != wake_cfg;
-                                if restart {
+                            match plan_wake_update(wake.is_some(), &prev_wake, &wake_cfg) {
+                                WakeUpdate::Keep => {}
+                                WakeUpdate::Start | WakeUpdate::Restart => {
                                     if let Some(old) = wake.take() {
                                         old.stop().await;
                                     }
@@ -1279,13 +1416,16 @@ fn spawn_driver(
                                         wake_tx.clone(),
                                     ));
                                 }
-                            } else if let Some(old) = wake.take() {
-                                old.stop().await;
-                                emit_session(
-                                    &events,
-                                    &repaint,
-                                    SessionEvent::Log("Wake-word listener stopped".into()),
-                                );
+                                WakeUpdate::Stop => {
+                                    if let Some(old) = wake.take() {
+                                        old.stop().await;
+                                        emit_session(
+                                            &events,
+                                            &repaint,
+                                            SessionEvent::Log("Wake-word listener stopped".into()),
+                                        );
+                                    }
+                                }
                             }
                         }
                         BarAction::UpdatePrefs {
@@ -1318,7 +1458,7 @@ fn spawn_driver(
                             }
                             if preview.is_none() {
                                 let mut preview_opts = base_opts.clone();
-                                preview_opts.no_overlay = !overlay;
+                                preview_opts.set_overlay(overlay);
                                 match demo::open_preview_renderer(&preview_opts).await {
                                     Ok((renderer, screen, true)) => {
                                         emit_session(&events, &repaint, SessionEvent::Log("Desktop overlay ready".into()));
@@ -1933,6 +2073,15 @@ impl BarApp {
                     ui.label(RichText::new(note).size(11.0).color(p.muted))
                         .on_hover_text(path.display().to_string());
                 }
+                let cli_overrides = self.state.base_opts.cli_config_override_flags();
+                if !cli_overrides.is_empty() {
+                    let list = cli_overrides.join(", ");
+                    ui.label(
+                        RichText::new(format!("This run uses command-line overrides ({list})."))
+                            .size(11.0)
+                            .color(p.amber),
+                    );
+                }
                 if let SaveStatus::Error(err) = &self.state.settings.status {
                     ui.label(RichText::new(err).size(11.5).color(p.red_text));
                 }
@@ -1976,8 +2125,8 @@ impl BarApp {
             });
 
         if trigger_reload {
-            let explicit = self.state.base_opts.session_config.clone();
-            if let Some(cfg) = self.state.settings.reload(explicit.as_deref()) {
+            let reload_path = self.state.base_opts.resolve_reload_path();
+            if let Some(cfg) = self.state.settings.reload_from_path(reload_path) {
                 self.apply_saved_config(ctx, &cfg);
             }
         } else if save_immediate {
@@ -1996,7 +2145,6 @@ impl BarApp {
         mark_debounced: &mut bool,
     ) {
         let typewriter_supported = self.state.typewriter_supported();
-        let forced = self.state.base_opts.typewriter || self.state.base_opts.no_typewriter;
         let s = &mut self.state.settings;
 
         // Theme + Reasoning effort
@@ -2039,7 +2187,7 @@ impl BarApp {
             let fps_resp = ui.add(
                 egui::Slider::new(&mut s.fps, 1.0..=30.0)
                     .step_by(0.5)
-                    .clamping(egui::SliderClamping::Always)
+                    .clamping(egui::SliderClamping::Edits)
                     .suffix(" fps"),
             );
             if fps_resp.drag_stopped() || (fps_resp.changed() && !fps_resp.dragged()) {
@@ -2109,12 +2257,7 @@ impl BarApp {
                     s.typewriter = Some(enabled);
                     *save_immediate = true;
                 }
-                let (hint, color) = if forced {
-                    (
-                        "A command-line flag overrides this setting for this run.",
-                        p.amber,
-                    )
-                } else if !s.overlay {
+                let (hint, color) = if !s.overlay {
                     ("Enable Overlay to see replies.", p.amber)
                 } else {
                     ("Show reply text one character at a time.", p.muted)
@@ -2306,7 +2449,7 @@ impl BarApp {
             let thr_resp = ui.add(
                 egui::Slider::new(&mut s.wake_threshold, 0.05..=0.95)
                     .step_by(0.01)
-                    .clamping(egui::SliderClamping::Always),
+                    .clamping(egui::SliderClamping::Edits),
             );
             if thr_resp.drag_stopped() || (thr_resp.changed() && !thr_resp.dragged()) {
                 *save_immediate = true;
@@ -3224,8 +3367,8 @@ mod tests {
         state.overlay = false;
         state.hyprland_bindings = false;
         let session_opts = state.session_options(Some("Open calculator".into()));
-        assert!(session_opts.mic);
-        assert!(session_opts.no_overlay);
+        assert!(session_opts.mic());
+        assert!(session_opts.no_overlay());
         assert!(!session_opts.share_hyprland_bindings());
         assert_eq!(session_opts.prompt(), "Open calculator");
     }
@@ -3235,14 +3378,14 @@ mod tests {
     fn bar_can_share_system_audio_independently_of_the_microphone() {
         let opts = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
         let bar = BarState::new(opts);
-        assert!(!bar.session_options(None).system_audio);
+        assert!(!bar.session_options(None).system_audio());
         let opts = Options::parse_from(["freefall", "--mode", "linux", "--bar", "--system-audio"]);
         let mut bar = BarState::new(opts);
-        assert!(bar.session_options(None).system_audio);
-        assert!(!bar.session_options(None).mic);
+        assert!(bar.session_options(None).system_audio());
+        assert!(!bar.session_options(None).mic());
         bar.system_audio = false;
         bar.mic = true;
-        assert!(!bar.session_options(None).system_audio);
+        assert!(!bar.session_options(None).system_audio());
         bar.system_audio = true;
         assert!(matches!(
             bar.connect_action(),
@@ -3543,10 +3686,7 @@ mod tests {
         assert_eq!(reloaded_opts.reasoning_effort(), "medium");
         assert!((reloaded_opts.fps() - 15.0).abs() < 1e-6);
         assert_eq!(reloaded_opts.timeout_secs(), Some(120.0));
-        assert_eq!(
-            reloaded_opts.context.as_deref(),
-            Some("Prefer keyboard shortcuts.")
-        );
+        assert_eq!(reloaded_opts.context(), Some("Prefer keyboard shortcuts."));
         assert!(reloaded_opts.wake_word_enabled());
         assert_eq!(
             reloaded_opts.wake_config().start_phrases,
@@ -3699,6 +3839,463 @@ mod tests {
             assert_eq!(ConfigFile::load_from_path(&path)?.typewriter, Some(saved));
             assert_eq!(state.settings.portal_input, PortalInputMode::Dbus);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn settings_autosave_does_not_persist_cli_overrides_and_preserves_live_precedence() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let mut opts = Options::parse_from([
+            "freefall",
+            "--mode",
+            "linux",
+            "--bar",
+            "--context",
+            "ONESHOT DO NOT SAVE",
+            "--mic",
+            "--no-overlay",
+            "--portal-input",
+            "eis",
+        ]);
+        opts.load_session_config_in(Some(dir.path()))?;
+        let mut state = BarState::new(opts);
+
+        // Settings editor starts from persistent defaults, never one-shot CLI flags.
+        assert_eq!(state.settings.bar_theme, BarTheme::Light);
+        assert_eq!(state.settings.context, "");
+        assert!(!state.settings.mic);
+        assert!(state.settings.overlay);
+        assert_eq!(state.settings.portal_input, PortalInputMode::Auto);
+
+        // Live bar state still honors all CLI flags.
+        assert!(state.mic);
+        assert!(!state.overlay);
+        assert_eq!(state.base_opts.context(), Some("ONESHOT DO NOT SAVE"));
+        assert_eq!(state.base_opts.portal_input(), PortalInputMode::Eis);
+
+        // Toggle Dark and autosave to isolated XDG config.toml.
+        state.settings.bar_theme = BarTheme::Dark;
+        let saved = state.settings.save_now().expect("dark theme should save");
+        let config_path = dir.path().join("freefall").join("config.toml");
+        assert_eq!(state.settings.path.as_deref(), Some(config_path.as_path()));
+
+        let raw = std::fs::read_to_string(&config_path)?;
+        assert!(raw.contains("bar_theme = \"dark\""));
+        assert!(!raw.contains("ONESHOT"));
+        assert!(!raw.contains("context"));
+        assert!(!raw.contains("mic"));
+        assert!(!raw.contains("overlay"));
+        assert!(!raw.contains("portal_input"));
+        assert!(!raw.contains("wake_word"));
+        assert_eq!(
+            ConfigFile::load_from_path(&config_path)?,
+            ConfigFile {
+                bar_theme: Some(BarTheme::Dark),
+                ..Default::default()
+            }
+        );
+
+        // Apply saved config: non-overridden Dark theme applies live, while CLI flags stay active.
+        state.apply_saved_config(&saved);
+        assert_eq!(state.base_opts.bar_theme(), BarTheme::Dark);
+        assert!(state.base_opts.mic());
+        assert!(state.mic);
+        assert!(!state.base_opts.overlay());
+        assert!(!state.overlay);
+        assert_eq!(state.base_opts.portal_input(), PortalInputMode::Eis);
+        assert_eq!(state.base_opts.context(), Some("ONESHOT DO NOT SAVE"));
+
+        let session_opts = state.session_options(None);
+        assert!(session_opts.mic());
+        assert!(!session_opts.overlay());
+        assert_eq!(session_opts.portal_input(), PortalInputMode::Eis);
+        assert_eq!(session_opts.context(), Some("ONESHOT DO NOT SAVE"));
+        let offer = crate::sandbox::SCREEN.session(&session_opts);
+        assert!(
+            offer["context"]
+                .as_str()
+                .unwrap()
+                .contains("ONESHOT DO NOT SAVE")
+        );
+
+        // Next session without CLI flags gets only the saved theme, not any CLI override.
+        let mut next = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
+        next.load_session_config_in(Some(dir.path()))?;
+        assert_eq!(next.bar_theme(), BarTheme::Dark);
+        assert_eq!(next.context(), None);
+        assert!(!next.mic());
+        assert!(next.overlay());
+        assert_eq!(next.portal_input(), PortalInputMode::Auto);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn no_wake_word_cannot_start_after_unrelated_autosave_or_reload() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let freefall_dir = dir.path().join("freefall");
+        std::fs::create_dir_all(&freefall_dir)?;
+        let config_path = freefall_dir.join("config.toml");
+        std::fs::write(&config_path, "wake_word = true\n")?;
+
+        let mut opts =
+            Options::parse_from(["freefall", "--mode", "linux", "--bar", "--no-wake-word"]);
+        opts.load_session_config_in(Some(dir.path()))?;
+        assert!(!opts.wake_word_enabled());
+
+        let mut state = BarState::new(opts);
+        assert!(!state.wake_word);
+        assert!(state.settings.wake_enabled);
+
+        let (action_tx, action_rx) = mpsc::unbounded_channel();
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let repaint = Arc::new(Mutex::new(None));
+        let driver = spawn_driver(
+            &Handle::current(),
+            state.base_opts.clone(),
+            Trace::default(),
+            action_rx,
+            event_tx,
+            repaint,
+        );
+
+        // Unrelated autosave (toggling Dark) must preserve wake_word = true on disk
+        // without starting the listener under --no-wake-word.
+        state.settings.bar_theme = BarTheme::Dark;
+        let saved = state.settings.save_now().expect("autosave should succeed");
+        let action = state.apply_saved_config(&saved);
+        assert_eq!(state.base_opts.bar_theme(), BarTheme::Dark);
+        assert!(!state.base_opts.wake_word_enabled());
+        assert!(!state.wake_word);
+        let raw = std::fs::read_to_string(&config_path)?;
+        assert!(raw.contains("bar_theme = \"dark\""));
+        assert!(raw.contains("wake_word = true"));
+        action_tx.send(action).unwrap();
+
+        // Reloading config from disk also must not bypass --no-wake-word.
+        let reloaded = state
+            .settings
+            .reload_from_path(state.base_opts.resolve_reload_path())
+            .expect("reload should succeed");
+        let reload_action = state.apply_saved_config(&reloaded);
+        assert!(!state.base_opts.wake_word_enabled());
+        assert!(!state.wake_word);
+        action_tx.send(reload_action).unwrap();
+
+        // Even toggling wake_enabled in Settings while --no-wake-word is active only updates
+        // the persistent config and must not start the listener for this run.
+        state.settings.wake_enabled = false;
+        let disabled = state.settings.save_now().expect("save wake off");
+        action_tx.send(state.apply_saved_config(&disabled)).unwrap();
+        state.settings.wake_enabled = true;
+        let enabled = state.settings.save_now().expect("save wake on");
+        action_tx.send(state.apply_saved_config(&enabled)).unwrap();
+        assert!(!state.base_opts.wake_word_enabled());
+        assert!(!state.wake_word);
+
+        action_tx.send(BarAction::Shutdown).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), driver).await??;
+
+        while let Ok(ev) = event_rx.try_recv() {
+            assert!(
+                !matches!(ev, BarEvent::WakeStatus { .. } | BarEvent::WakeError(_)),
+                "unexpected wake event while --no-wake-word is active: {ev:?}"
+            );
+        }
+
+        // Next session without --no-wake-word inherits the saved wake_word = true setting.
+        let mut next = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
+        next.load_session_config_in(Some(dir.path()))?;
+        assert!(next.wake_word_enabled());
+        assert_eq!(next.bar_theme(), BarTheme::Dark);
+        Ok(())
+    }
+
+    #[test]
+    fn existing_config_and_legacy_session_json_preserved_independently_of_cli_overrides()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let freefall_dir = dir.path().join("freefall");
+        std::fs::create_dir_all(&freefall_dir)?;
+        let json_path = freefall_dir.join("session.json");
+        let toml_path = freefall_dir.join("config.toml");
+        std::fs::write(
+            &json_path,
+            r#"{
+              "context": "Keep permanent context",
+              "hyprland_bindings": false,
+              "portal_input": "dbus",
+              "fps": 12.25,
+              "wake_word": {
+                "enabled": false,
+                "threshold": 0.35
+              },
+              "actions": {
+                "os": {
+                  "description": "Show OS",
+                  "argv": ["uname", "-sm"]
+                }
+              }
+            }"#,
+        )?;
+
+        let args = [
+            "freefall",
+            "--mode",
+            "linux",
+            "--bar",
+            "--bar-theme",
+            "light",
+            "--context",
+            "PRIVATE CLI CONTEXT",
+            "--hyprland-bindings",
+            "--portal-input",
+            "eis",
+            "--fps",
+            "5",
+            "--timeout",
+            "20",
+            "--reasoning-effort",
+            "high",
+            "--mic",
+            "--no-overlay",
+            "--play-audio",
+            "--speak-labels",
+            "--auto-connect",
+            "--wake-word",
+            "--wake-phrase",
+            "cli wake",
+            "--no-wake-chimes",
+            #[cfg(target_os = "linux")]
+            "--system-audio",
+        ];
+
+        let mut opts = Options::parse_from(args);
+        opts.load_session_config_in(Some(dir.path()))?;
+        let mut state = BarState::new(opts);
+
+        // Settings reflects session.json values, not CLI flags.
+        assert_eq!(
+            state.settings.loaded_from.as_deref(),
+            Some(json_path.as_path())
+        );
+        assert_eq!(state.settings.path.as_deref(), Some(toml_path.as_path()));
+        assert_eq!(state.settings.context, "Keep permanent context");
+        assert!(!state.settings.hyprland_bindings);
+        assert_eq!(state.settings.portal_input, PortalInputMode::Dbus);
+        assert!((state.settings.fps - 12.25).abs() < 1e-6);
+        assert_eq!(state.settings.timeout_text, "");
+        assert!(!state.settings.mic);
+        assert!(!state.settings.system_audio);
+        assert!(state.settings.overlay);
+        assert!(!state.settings.wake_enabled);
+        assert!(state.settings.wake_chimes);
+        assert_eq!(
+            state.settings.wake_start_text,
+            crate::options::DEFAULT_WAKE_PHRASE
+        );
+        assert_eq!(state.settings.actions.len(), 1);
+
+        // Edit theme, reasoning effort, and add a custom action -> saves to config.toml.
+        state.settings.bar_theme = BarTheme::Dark;
+        state.settings.reasoning_effort = "medium".into();
+        state.settings.action_name = "date".into();
+        state.settings.action_description = "Show date".into();
+        state.settings.action_argv = "date -u".into();
+        state.settings.commit_action_draft()?;
+        let saved = state.settings.save_now().expect("save to config.toml");
+
+        let raw = std::fs::read_to_string(&toml_path)?;
+        assert!(!raw.contains("PRIVATE CLI CONTEXT"));
+        assert!(!raw.contains("cli wake"));
+        assert!(!raw.contains("mic ="));
+        assert!(!raw.contains("system_audio ="));
+        assert!(!raw.contains("overlay ="));
+        assert!(!raw.contains("timeout ="));
+        assert!(!raw.contains("auto_connect ="));
+        assert!(!raw.contains("play_audio ="));
+        assert!(!raw.contains("speak_labels ="));
+
+        let on_disk = ConfigFile::load_from_path(&toml_path)?;
+        assert_eq!(on_disk.bar_theme, Some(BarTheme::Dark));
+        assert_eq!(on_disk.reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(on_disk.context.as_deref(), Some("Keep permanent context"));
+        assert_eq!(on_disk.hyprland_bindings, Some(false));
+        assert_eq!(on_disk.portal_input, Some(PortalInputMode::Dbus));
+        assert_eq!(on_disk.fps, Some(12.25));
+        assert_eq!(on_disk.actions.len(), 2);
+        assert!((on_disk.resolved_wake_config().threshold - 0.35).abs() < 1e-6);
+        assert!(!on_disk.resolved_wake_config().enabled);
+
+        // Live session preserves all CLI overrides while picking up new @ff actions.
+        state.apply_saved_config(&saved);
+        assert_eq!(state.base_opts.bar_theme(), BarTheme::Light);
+        assert_eq!(state.base_opts.context(), Some("PRIVATE CLI CONTEXT"));
+        assert!(state.base_opts.share_hyprland_bindings());
+        assert_eq!(state.base_opts.portal_input(), PortalInputMode::Eis);
+        assert!((state.base_opts.fps() - 5.0).abs() < 1e-6);
+        assert_eq!(state.base_opts.timeout_secs(), Some(20.0));
+        assert_eq!(state.base_opts.reasoning_effort(), "high");
+        assert!(state.base_opts.mic());
+        assert!(!state.base_opts.overlay());
+        assert!(state.base_opts.wake_word_enabled());
+        assert_eq!(
+            state.base_opts.wake_config().start_phrases,
+            vec!["cli wake"]
+        );
+        assert!(!state.base_opts.wake_config().chimes);
+        assert_eq!(state.base_opts.actions.len(), 2);
+
+        // Reloading config.toml preserves CLI overrides and reflects disk edits.
+        let reloaded = state
+            .settings
+            .reload_from_path(state.base_opts.resolve_reload_path())
+            .expect("reload should find config.toml");
+        state.apply_saved_config(&reloaded);
+        assert_eq!(state.base_opts.bar_theme(), BarTheme::Light);
+        assert_eq!(state.base_opts.context(), Some("PRIVATE CLI CONTEXT"));
+        assert_eq!(
+            state.settings.loaded_from.as_deref(),
+            Some(toml_path.as_path())
+        );
+
+        // Next session without CLI flags loads config.toml (shadowing legacy session.json).
+        let mut next = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
+        next.load_session_config_in(Some(dir.path()))?;
+        assert_eq!(next.bar_theme(), BarTheme::Dark);
+        assert_eq!(next.reasoning_effort(), "medium");
+        assert_eq!(next.context(), Some("Keep permanent context"));
+        assert!(!next.share_hyprland_bindings());
+        assert_eq!(next.portal_input(), PortalInputMode::Dbus);
+        assert!((next.fps() - 12.25).abs() < 1e-6);
+        assert!(!next.mic());
+        assert!(next.overlay());
+        assert!(!next.wake_word_enabled());
+        assert_eq!(next.actions.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn settings_changes_without_cli_overrides_apply_live_and_retain_bar_controls() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut opts = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
+        opts.load_session_config_in(Some(dir.path()))?;
+        let mut state = BarState::new(opts);
+
+        // User toggles live bar controls manually before opening Settings.
+        state.mic = true;
+        state.overlay = false;
+        state.hyprland_bindings = false;
+        state.toggle_wake_word(true);
+
+        // An unrelated Settings edit (Dark theme) applies live without clobbering bar toggles.
+        state.settings.bar_theme = BarTheme::Dark;
+        let saved = state.settings.save_now().expect("save theme");
+        state.apply_saved_config(&saved);
+        assert_eq!(state.base_opts.bar_theme(), BarTheme::Dark);
+        assert!(state.mic);
+        assert!(!state.overlay);
+        assert!(!state.hyprland_bindings);
+        assert!(state.wake_word);
+
+        // Editing a setting that has no CLI override still updates the live bar control.
+        state.settings.mic = true;
+        let saved = state.settings.save_now().expect("save mic on");
+        state.apply_saved_config(&saved);
+        assert!(state.base_opts.mic());
+        assert!(state.mic);
+
+        state.settings.mic = false;
+        let saved = state.settings.save_now().expect("save mic off");
+        state.apply_saved_config(&saved);
+        assert!(!state.base_opts.mic());
+        assert!(!state.mic);
+
+        state.settings.overlay = false;
+        let saved = state.settings.save_now().expect("save overlay off");
+        state.apply_saved_config(&saved);
+        assert!(!state.base_opts.overlay());
+        assert!(!state.overlay);
+
+        state.settings.overlay = true;
+        let saved = state.settings.save_now().expect("save overlay on");
+        state.apply_saved_config(&saved);
+        assert!(state.base_opts.overlay());
+        assert!(state.overlay);
+
+        // Verify wake listener transition planning across all edge cases.
+        let off = WakeConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        let on = WakeConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut on_chimes_off = on.clone();
+        on_chimes_off.chimes = false;
+        let mut on_new_phrase = on.clone();
+        on_new_phrase.start_phrases = vec!["wake computer".into()];
+
+        assert_eq!(plan_wake_update(false, &off, &off), WakeUpdate::Keep);
+        assert_eq!(plan_wake_update(true, &off, &off), WakeUpdate::Keep);
+        assert_eq!(plan_wake_update(false, &off, &on), WakeUpdate::Start);
+        assert_eq!(plan_wake_update(true, &off, &on), WakeUpdate::Keep);
+        assert_eq!(plan_wake_update(true, &on, &off), WakeUpdate::Stop);
+        assert_eq!(plan_wake_update(false, &on, &on), WakeUpdate::Keep);
+        assert_eq!(
+            plan_wake_update(true, &on, &on_chimes_off),
+            WakeUpdate::Keep
+        );
+        assert_eq!(
+            plan_wake_update(true, &on, &on_new_phrase),
+            WakeUpdate::Restart
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn no_overlay_cli_override_preserved_for_preview_and_connect() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut opts =
+            Options::parse_from(["freefall", "--mode", "linux", "--bar", "--no-overlay"]);
+        opts.load_session_config_in(Some(dir.path()))?;
+        let mut state = BarState::new(opts);
+        assert!(!state.overlay);
+
+        // Toggling Overlay off then on in Settings updates config.toml, not the --no-overlay run.
+        state.settings.overlay = false;
+        let saved = state.settings.save_now().expect("save overlay off");
+        state.apply_saved_config(&saved);
+        assert!(!state.overlay);
+        assert!(!state.base_opts.overlay());
+
+        state.settings.overlay = true;
+        let saved = state.settings.save_now().expect("save overlay on");
+        state.apply_saved_config(&saved);
+        assert!(!state.overlay);
+        assert!(!state.base_opts.overlay());
+
+        // Reloading also preserves --no-overlay.
+        let reloaded = state
+            .settings
+            .reload_from_path(state.base_opts.resolve_reload_path())
+            .expect("reload");
+        state.apply_saved_config(&reloaded);
+        assert!(!state.overlay);
+        assert!(matches!(
+            state.connect_action(),
+            Some(BarAction::Connect { overlay: false, .. })
+        ));
+        state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+
+        // Explicit bar Overlay toggle still works for the current session and survives autosave.
+        state.overlay = true;
+        state.settings.bar_theme = BarTheme::Dark;
+        let saved = state.settings.save_now().expect("save dark");
+        state.apply_saved_config(&saved);
+        assert!(state.overlay);
+        assert!(state.session_options(None).overlay());
         Ok(())
     }
 }
