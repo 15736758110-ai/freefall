@@ -163,6 +163,9 @@ pub struct Options {
     /// Color scheme for --bar (defaults to config.toml or light).
     #[arg(long, value_enum, requires = "bar")]
     bar_theme: Option<BarTheme>,
+    /// Allow launching another --bar instance alongside an already-running one.
+    #[arg(long)]
+    pub allow_multiple: bool,
     /// WebRTC peer. Defaults to Rust or Chrome with --ui.
     #[arg(long, value_enum)]
     transport: Option<Transport>,
@@ -474,6 +477,10 @@ impl Options {
         self.bar_theme
             .or(self.loaded_config.bar_theme)
             .unwrap_or_default()
+    }
+
+    pub fn close_to_tray(&self) -> bool {
+        self.loaded_config.close_to_tray.unwrap_or(false)
     }
 
     pub fn reasoning_effort(&self) -> &str {
@@ -1364,6 +1371,7 @@ argv = ["uname", "-sm"]
         let mut opts = Options::parse_from(args);
         let mut updated = ConfigFile {
             bar_theme: Some(BarTheme::Dark),
+            close_to_tray: Some(true),
             mic: Some(false),
             system_audio: Some(false),
             overlay: Some(true),
@@ -1434,6 +1442,7 @@ argv = ["uname", "-sm"]
         assert_eq!(plain.monitors(), Monitors::Focused);
         assert!(plain.typewriter_enabled());
         assert_eq!(plain.bar_theme(), BarTheme::Dark);
+        assert!(plain.close_to_tray());
         assert!(!plain.mic());
         assert!(plain.overlay());
         assert!(plain.share_hyprland_bindings());
@@ -1444,5 +1453,23 @@ argv = ["uname", "-sm"]
         assert_eq!(plain.context(), Some("permanent context"));
         assert!(plain.wake_word_enabled());
         assert_eq!(plain.wake_config().start_phrases, vec!["config start"]);
+    }
+
+    #[test]
+    fn allow_multiple_and_close_to_tray_defaults() {
+        let opts = Options::parse_from(["freefall", "--bar"]);
+        assert!(!opts.allow_multiple);
+        assert!(!opts.close_to_tray());
+
+        let multi = Options::parse_from(["freefall", "--bar", "--allow-multiple"]);
+        assert!(multi.allow_multiple);
+        assert!(multi.bar);
+
+        let mut with_cfg = Options::parse_from(["freefall", "--bar"]);
+        with_cfg.apply_config(&ConfigFile {
+            close_to_tray: Some(true),
+            ..ConfigFile::default()
+        });
+        assert!(with_cfg.close_to_tray());
     }
 }
