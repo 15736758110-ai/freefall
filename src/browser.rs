@@ -113,9 +113,9 @@ impl App {
     }
 
     async fn restore_display(&self, backend: &mut Backend) -> Result<()> {
-        backend.restore_display().await?;
+        let result = backend.restore_display().await;
         *self.renderer.lock().unwrap() = backend.renderer.clone();
-        Ok(())
+        result
     }
 }
 
@@ -213,20 +213,24 @@ async fn overlay(app: Shared, test: bool) -> Response {
 }
 
 async fn update_overlay(app: &App, test: bool) -> Result<Option<Vec<u8>>> {
-    let mut backend;
     let closed = app
         .renderer
         .lock()
         .unwrap()
         .as_ref()
         .is_some_and(Renderer::is_closed);
-    if (closed || app.capture.current_epoch().is_none()) && app.active.lock().unwrap().is_none() {
-        // Keep admission out until the control has reached the restored layer.
-        backend = timeout(Duration::from_secs(1), app.backend.lock())
+    // Keep admission out until the control has reached the restored layer.
+    let _backend_guard = if (closed || app.capture.current_epoch().is_none())
+        && app.active.lock().unwrap().is_none()
+    {
+        let mut backend = timeout(Duration::from_secs(1), app.backend.lock())
             .await
             .context("Display busy")?;
         app.restore_display(&mut backend).await?;
-    }
+        Some(backend)
+    } else {
+        None
+    };
     let renderer = app
         .renderer
         .lock()

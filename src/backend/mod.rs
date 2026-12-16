@@ -323,12 +323,12 @@ impl Backend {
             _ => Ok(()),
         };
         self.step = 1;
-        let overlay = if let Some(renderer) = &self.renderer {
-            renderer.reset().await.context("Resetting overlay")
-        } else {
-            Ok(())
-        };
-        input.and(overlay)
+        if let Some(renderer) = &self.renderer
+            && let Err(e) = renderer.reset().await
+        {
+            eprintln!("[OVERLAY] Reset failed: {e:#}");
+        }
+        input
     }
 }
 
@@ -415,6 +415,27 @@ mod tests {
             };
             assert!(backend.modifiers().is_empty());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reset_succeeds_when_overlay_channel_is_closed() -> Result<()> {
+        let monitor = Monitor::default_for(capture::Compositor::Niri);
+        let screen = monitor.screen;
+        let (linux, capture) = Linux::new(monitor, None);
+        let (renderer, requests) = Renderer::channel();
+        drop(requests);
+        assert!(renderer.is_closed());
+        let mut backend = Backend {
+            screen,
+            capture,
+            renderer: Some(renderer),
+            input: Input::Linux(Box::new(linux)),
+            actions: Actions::default(),
+            step: 3,
+        };
+        backend.reset().await?;
+        assert_eq!(backend.step, 1);
         Ok(())
     }
 }

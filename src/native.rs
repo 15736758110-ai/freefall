@@ -151,6 +151,11 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
         drained.context("Timed out stopping freefall-rtc")?
     };
     let (closed, reset) = tokio::join!(close, backend.reset());
+    if let Err(e) = &result
+        && reset.is_err()
+    {
+        eprintln!("[SESSION] {e:#}");
+    }
     reset?;
     result?;
     if !interrupted {
@@ -192,6 +197,9 @@ pub async fn run_controlled(
             biased;
             _ = cancel.cancelled() => {
                 let reset = backend.reset().await;
+                if let Err(e) = &reset {
+                    let _ = observer.send(SessionEvent::Log(format!("Reset error: {e:#}")));
+                }
                 let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
                 return reset;
             }
@@ -200,6 +208,9 @@ pub async fn run_controlled(
         if let Err(e) = checked {
             let reset = backend.reset().await;
             let _ = observer.send(SessionEvent::Log(format!("Capture error: {e:#}")));
+            if let Err(reset_err) = &reset {
+                let _ = observer.send(SessionEvent::Log(format!("Reset error: {reset_err:#}")));
+            }
             let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
             reset?;
             return Err(e);
@@ -211,6 +222,9 @@ pub async fn run_controlled(
         Err(e) => {
             let reset = backend.reset().await;
             let _ = observer.send(SessionEvent::Log(format!("Media worker error: {e:#}")));
+            if let Err(reset_err) = &reset {
+                let _ = observer.send(SessionEvent::Log(format!("Reset error: {reset_err:#}")));
+            }
             let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
             reset?;
             return Err(e);
@@ -278,6 +292,9 @@ pub async fn run_controlled(
 
     if let Err(e) = &result {
         let _ = observer.send(SessionEvent::Log(format!("Session error: {e:#}")));
+    }
+    if let Err(e) = &reset {
+        let _ = observer.send(SessionEvent::Log(format!("Reset error: {e:#}")));
     }
     let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
 

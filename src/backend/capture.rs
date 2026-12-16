@@ -84,19 +84,16 @@ struct DisplayEnv<'a> {
 #[cfg(target_os = "linux")]
 fn matching_sockets(display: &std::path::Path, ipc: &std::path::Path) -> Result<bool> {
     use rustix::net::{
-        AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
+        AddressFamily, SocketAddrUnix, SocketFlags, SocketType, UCred, connect, socket_with,
+        sockopt::socket_peercred,
     };
     use std::{
         fs,
         os::unix::fs::{FileTypeExt, MetadataExt},
         path::Path,
     };
-    use tokio::{
-        net::UnixStream,
-        runtime::{Builder, Handle},
-    };
 
-    fn peer(path: &Path) -> Result<tokio::net::unix::UCred> {
+    fn peer(path: &Path) -> Result<UCred> {
         // Setting O_NONBLOCK after connect would hang on a full listen queue.
         let fd = socket_with(
             AddressFamily::UNIX,
@@ -105,7 +102,7 @@ fn matching_sockets(display: &std::path::Path, ipc: &std::path::Path) -> Result<
             None,
         )?;
         connect(&fd, &SocketAddrUnix::new(path)?)?;
-        Ok(UnixStream::from_std(fd.into())?.peer_cred()?)
+        Ok(socket_peercred(&fd)?)
     }
 
     let a = fs::metadata(display)?;
@@ -117,15 +114,9 @@ fn matching_sockets(display: &std::path::Path, ipc: &std::path::Path) -> Result<
         return Ok(false);
     }
 
-    let runtime = if Handle::try_current().is_err() {
-        Some(Builder::new_current_thread().enable_io().build()?)
-    } else {
-        None
-    };
-    let _guard = runtime.as_ref().map(|rt| rt.enter());
     let a = peer(display)?;
     let b = peer(ipc)?;
-    Ok(a.pid().is_some_and(|pid| pid > 0) && a.pid() == b.pid() && a.uid() == b.uid())
+    Ok(a.pid.as_raw_nonzero().get() > 0 && a.pid == b.pid && a.uid == b.uid)
 }
 
 fn niri_socket_present() -> Option<bool> {
