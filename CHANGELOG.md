@@ -2,6 +2,18 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.4.0]
+
+### Added
+- Native cross-platform OAuth sign-in and in-bar Account status/sign-in flow.
+- Cross-platform single-instance guard, desktop system tray integration, and remembered floating bar window position.
+- Audio device pickers for microphone and speaker, plus cross-platform audio hot-plug and stream recovery.
+- Interactive `computer.confirm` approval prompts in `--bar`, `--interactive`, and `--ui`.
+- Floating bar upgrades: transient session-scoped context drawer, live overlay visibility toggle, real-time mic level meter, and in-bar Diagnostics (Doctor) tab with copyable session log.
+- Windows upgrades: WASAPI loopback for `--system-audio` with `MicPriority` VAD, multi-monitor selection (`--monitors all` and virtual-desktop input), DXGI/GDI cursor-composited capture, persistent layered overlay, and static CRT / Inno Setup installer / Scoop & WinGet manifests.
+- Native RTC raw RGB frame transport fast-path with static-frame caching.
+- Android `@ff` pinch-to-zoom gestures via Shizuku.
+
 ## [0.3.1]
 
 ### Added
