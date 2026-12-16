@@ -293,6 +293,172 @@ pub struct OutputRect {
     pub focused: bool,
 }
 
+/// Metadata for an active Windows display in physical virtual-desktop coordinates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowsMonitorInfo {
+    pub index: usize,
+    pub id: u32,
+    pub device_name: String,
+    pub friendly_name: String,
+    pub rect: Rect,
+    pub scale_percent: u32,
+    pub is_primary: bool,
+}
+
+impl WindowsMonitorInfo {
+    pub fn short_device_name(&self) -> &str {
+        self.device_name
+            .strip_prefix(r"\\.\")
+            .unwrap_or(&self.device_name)
+    }
+
+    pub fn clean_friendly_name(&self) -> Option<&str> {
+        let trimmed = self.friendly_name.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("Unknown Monitor")
+            || trimmed.eq_ignore_ascii_case("Generic PnP Monitor")
+        {
+            None
+        } else {
+            Some(trimmed)
+        }
+    }
+
+    pub fn display_label(&self) -> String {
+        let short = self.short_device_name();
+        match self.clean_friendly_name() {
+            Some(friendly) if !friendly.eq_ignore_ascii_case(short) => {
+                format!("{short} ({friendly})")
+            }
+            _ => short.to_owned(),
+        }
+    }
+
+    pub fn selector_value(&self) -> String {
+        self.short_device_name().to_owned()
+    }
+
+    pub fn summary(&self) -> String {
+        let (x, y, w, h) = self.rect;
+        let primary = if self.is_primary { ", primary" } else { "" };
+        format!(
+            "#{} {} ({w}x{h} at ({x}, {y}), {}%{primary})",
+            self.index,
+            self.display_label(),
+            self.scale_percent
+        )
+    }
+}
+
+pub(crate) fn normalize_windows_monitors(raw: Vec<WindowsMonitorInfo>) -> Vec<WindowsMonitorInfo> {
+    let mut active: Vec<_> = raw
+        .into_iter()
+        .filter(|m| m.rect.2 > 0 && m.rect.3 > 0)
+        .collect();
+    active.sort_by(|a, b| {
+        (!a.is_primary)
+            .cmp(&(!b.is_primary))
+            .then_with(|| a.rect.0.cmp(&b.rect.0))
+            .then_with(|| a.rect.1.cmp(&b.rect.1))
+            .then_with(|| a.device_name.cmp(&b.device_name))
+    });
+    for (i, monitor) in active.iter_mut().enumerate() {
+        monitor.index = i + 1;
+    }
+    active
+}
+
+pub(crate) fn select_windows_monitors(
+    monitors: &[WindowsMonitorInfo],
+    selection: &Monitors,
+) -> Result<Vec<WindowsMonitorInfo>> {
+    ensure!(!monitors.is_empty(), "No monitor reported by xcap");
+    match selection {
+        Monitors::Focused | Monitors::Primary => {
+            let target = monitors
+                .iter()
+                .find(|m| m.is_primary)
+                .or_else(|| monitors.first())
+                .context("No monitor reported by xcap")?;
+            Ok(vec![target.clone()])
+        }
+        Monitors::All => Ok(monitors.to_vec()),
+        Monitors::Select(selector) => {
+            let trimmed = selector.trim();
+            ensure!(!trimmed.is_empty(), "Monitor selector cannot be empty");
+            if let Some(found) = monitors
+                .iter()
+                .find(|m| m.device_name.eq_ignore_ascii_case(trimmed))
+                .or_else(|| {
+                    monitors
+                        .iter()
+                        .find(|m| m.short_device_name().eq_ignore_ascii_case(trimmed))
+                })
+                .or_else(|| {
+                    monitors.iter().find(|m| {
+                        !m.friendly_name.trim().is_empty()
+                            && m.friendly_name.trim().eq_ignore_ascii_case(trimmed)
+                    })
+                })
+                .or_else(|| {
+                    monitors
+                        .iter()
+                        .find(|m| m.display_label().eq_ignore_ascii_case(trimmed))
+                })
+            {
+                return Ok(vec![found.clone()]);
+            }
+            if trimmed.chars().all(|c| c.is_ascii_digit())
+                && let Ok(index) = trimmed.parse::<usize>()
+            {
+                if let Some(found) = monitors.iter().find(|m| m.index == index) {
+                    return Ok(vec![found.clone()]);
+                }
+                let available = monitors
+                    .iter()
+                    .map(WindowsMonitorInfo::summary)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                bail!("Monitor index {index} out of range; available monitors: {available}");
+            }
+            let needle = trimmed.to_ascii_lowercase();
+            let partial: Vec<_> = monitors
+                .iter()
+                .filter(|m| {
+                    m.friendly_name.to_ascii_lowercase().contains(&needle)
+                        || m.display_label().to_ascii_lowercase().contains(&needle)
+                })
+                .collect();
+            match partial.as_slice() {
+                [only] => Ok(vec![(*only).clone()]),
+                [] => {
+                    let available = monitors
+                        .iter()
+                        .map(WindowsMonitorInfo::summary)
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    bail!("Windows monitor {trimmed:?} not found; available monitors: {available}");
+                }
+                many => {
+                    let matched = many
+                        .iter()
+                        .map(|m| m.summary())
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    bail!("Windows monitor selector {trimmed:?} is ambiguous; matches: {matched}");
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WindowsCaptureTarget {
+    pub(crate) id: u32,
+    pub(crate) device_name: String,
+    pub(crate) rect: Rect,
+}
+
 #[derive(Clone)]
 pub struct Monitor {
     pub transform: OutputTransform,
@@ -304,10 +470,12 @@ pub struct Monitor {
     pub screen: Screen,
     /// Outputs inside `logical_rect` when one capture spans several of them.
     pub outputs: Vec<OutputRect>,
+    /// Live virtual-desktop origin for single-monitor Windows capture after display changes.
+    windows_offset: Option<Arc<RwLock<(i32, i32)>>>,
+    /// Windows display targets (one for single-monitor, multiple for `--monitors all`).
+    pub(crate) windows_targets: Vec<WindowsCaptureTarget>,
     #[cfg(not(windows))]
     xcap: Option<xcap::Monitor>,
-    #[cfg(windows)]
-    xcap_target: Option<(u32, i32, i32)>,
     #[cfg(target_os = "linux")]
     portal: Option<PortalCapture>,
     wayland_capture: Arc<AtomicU8>,
@@ -328,10 +496,10 @@ impl Monitor {
                 ink: false,
             },
             outputs: Vec::new(),
+            windows_offset: None,
+            windows_targets: Vec::new(),
             #[cfg(not(windows))]
             xcap: None,
-            #[cfg(windows)]
-            xcap_target: None,
             #[cfg(target_os = "linux")]
             portal: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
@@ -350,6 +518,8 @@ impl Monitor {
             dimensions: Arc::new(RwLock::new(opened.dimensions)),
             screen: opened.screen,
             outputs: Vec::new(),
+            windows_offset: None,
+            windows_targets: Vec::new(),
             xcap: None,
             portal: Some(opened.capture.clone()),
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
@@ -357,10 +527,10 @@ impl Monitor {
     }
 
     pub async fn detect(compositor: Compositor) -> Result<Self> {
-        Self::detect_with(compositor, Monitors::Focused).await
+        Self::detect_with(compositor, &Monitors::Focused).await
     }
 
-    pub async fn detect_with(compositor: Compositor, monitors: Monitors) -> Result<Self> {
+    pub async fn detect_with(compositor: Compositor, monitors: &Monitors) -> Result<Self> {
         match compositor {
             Compositor::Hyprland => {
                 let data = run("hyprctl", &["monitors", "-j"]).await?;
@@ -399,10 +569,181 @@ impl Monitor {
         }
     }
 
-    pub async fn detect_windows() -> Result<Self> {
-        tokio::task::spawn_blocking(|| Self::detect_xcap_sync(Compositor::Windows))
+    pub fn list_windows_sync() -> Result<Vec<WindowsMonitorInfo>> {
+        let monitors = xcap::Monitor::all().context("Failed to enumerate monitors via xcap")?;
+        let mut raw = Vec::with_capacity(monitors.len());
+        for m in monitors {
+            let Ok(width) = m.width() else { continue };
+            let Ok(height) = m.height() else { continue };
+            if width == 0 || height == 0 {
+                continue;
+            }
+            let x = m.x().unwrap_or(0);
+            let y = m.y().unwrap_or(0);
+            let scale_factor = m.scale_factor().unwrap_or(1.0);
+            let scale_percent = if scale_factor.is_finite() && scale_factor > 0.0 {
+                (f64::from(scale_factor) * 100.0).round() as u32
+            } else {
+                100
+            };
+            let device_name = m.name().unwrap_or_else(|_| "unknown".to_owned());
+            let friendly_name = m.friendly_name().unwrap_or_default();
+            raw.push(WindowsMonitorInfo {
+                index: 0,
+                id: m.id().unwrap_or(0),
+                device_name,
+                friendly_name,
+                rect: (x, y, width, height),
+                scale_percent,
+                is_primary: m.is_primary().unwrap_or(false),
+            });
+        }
+        Ok(normalize_windows_monitors(raw))
+    }
+
+    #[cfg(windows)]
+    pub async fn list_windows() -> Result<Vec<WindowsMonitorInfo>> {
+        tokio::task::spawn_blocking(Self::list_windows_sync)
             .await
-            .context("Windows monitor detection task failed")?
+            .context("Windows monitor enumeration task failed")?
+    }
+
+    pub async fn detect_windows_with(monitors: &Monitors) -> Result<Self> {
+        let selection = monitors.clone();
+        tokio::task::spawn_blocking(move || {
+            let list = Self::list_windows_sync()?;
+            Self::from_windows_monitors(&list, &selection)
+        })
+        .await
+        .context("Windows monitor detection task failed")?
+    }
+
+    pub(crate) fn from_windows_monitors(
+        list: &[WindowsMonitorInfo],
+        selection: &Monitors,
+    ) -> Result<Self> {
+        let normalized = normalize_windows_monitors(list.to_vec());
+        let selected = select_windows_monitors(&normalized, selection)?;
+        if selected.len() == 1 {
+            let target = &selected[0];
+            let (x, y, w, h) = target.rect;
+            let screen = scale_screen(w, h)?;
+            println!(
+                "[WINDOWS] Windows monitor {}: {w}x{h} at ({x}, {y}) -> {}x{}",
+                target.display_label(),
+                screen.width,
+                screen.height
+            );
+            return Ok(Self {
+                compositor: Compositor::Windows,
+                output: Some(target.device_name.clone()),
+                transform: OutputTransform::Normal,
+                logical_rect: Some((x, y, w, h)),
+                offset: (x, y),
+                dimensions: Arc::new(RwLock::new((w, h))),
+                screen,
+                outputs: Vec::new(),
+                windows_offset: Some(Arc::new(RwLock::new((x, y)))),
+                windows_targets: vec![WindowsCaptureTarget {
+                    id: target.id,
+                    device_name: target.device_name.clone(),
+                    rect: target.rect,
+                }],
+                #[cfg(not(windows))]
+                xcap: None,
+                #[cfg(target_os = "linux")]
+                portal: None,
+                wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
+            });
+        }
+
+        let edges = |(x, y, w, h): Rect| {
+            let (x, y) = (i64::from(x), i64::from(y));
+            (x, y, x + i64::from(w), y + i64::from(h))
+        };
+        let (left, top, right, bottom) = selected.iter().map(|m| edges(m.rect)).fold(
+            (i64::MAX, i64::MAX, i64::MIN, i64::MIN),
+            |(l, t, r, b), (x0, y0, x1, y1)| (l.min(x0), t.min(y0), r.max(x1), b.max(y1)),
+        );
+        let w = u32::try_from(right - left).context("Invalid Windows monitor layout")?;
+        let h = u32::try_from(bottom - top).context("Invalid Windows monitor layout")?;
+        let offset = (
+            i32::try_from(left).context("Invalid Windows monitor layout")?,
+            i32::try_from(top).context("Invalid Windows monitor layout")?,
+        );
+        let screen = scale_screen(w, h)?;
+        let labels = selected
+            .iter()
+            .map(WindowsMonitorInfo::display_label)
+            .collect::<Vec<_>>()
+            .join("+");
+        println!(
+            "[WINDOWS] Windows monitors {labels}: {w}x{h} at {offset:?} -> {}x{}",
+            screen.width, screen.height
+        );
+        let outputs = selected
+            .iter()
+            .map(|m| OutputRect {
+                name: m.display_label(),
+                rect: m.rect,
+                focused: m.is_primary,
+            })
+            .collect();
+        let windows_targets = selected
+            .iter()
+            .map(|m| WindowsCaptureTarget {
+                id: m.id,
+                device_name: m.device_name.clone(),
+                rect: m.rect,
+            })
+            .collect();
+        Ok(Self {
+            compositor: Compositor::Windows,
+            output: None,
+            transform: OutputTransform::Normal,
+            logical_rect: Some((offset.0, offset.1, w, h)),
+            offset,
+            dimensions: Arc::new(RwLock::new((w, h))),
+            screen,
+            outputs,
+            windows_offset: None,
+            windows_targets,
+            #[cfg(not(windows))]
+            xcap: None,
+            #[cfg(target_os = "linux")]
+            portal: None,
+            wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
+        })
+    }
+
+    pub(crate) fn windows_overlay_targets(&self) -> Vec<(Option<String>, Rect, Option<View>)> {
+        if self.outputs.len() >= 2 {
+            self.outputs
+                .iter()
+                .zip(self.views())
+                .enumerate()
+                .map(|(i, (output, (_, view)))| {
+                    let device_name = self
+                        .windows_targets
+                        .get(i)
+                        .map(|t| t.device_name.clone())
+                        .or_else(|| Some(output.name.clone()));
+                    (device_name, output.rect, Some(view))
+                })
+                .collect()
+        } else {
+            let (w, h) = *self.dimensions.read().unwrap();
+            let offset = self
+                .windows_offset
+                .as_ref()
+                .map_or(self.offset, |live| *live.read().unwrap());
+            let device_name = self
+                .windows_targets
+                .first()
+                .map(|t| t.device_name.clone())
+                .or_else(|| self.output.clone());
+            vec![(device_name, (offset.0, offset.1, w, h), None)]
+        }
     }
 
     fn detect_xcap_sync(compositor: Compositor) -> Result<Self> {
@@ -440,12 +781,15 @@ impl Monitor {
             "[{tag}] {label} monitor {name}: {w}x{h} at {offset:?} -> {}x{}",
             screen.width, screen.height
         );
-        #[cfg(windows)]
-        let xcap_target = Some((
-            target.id().unwrap_or(0),
-            offset.0.saturating_add((w / 2) as i32),
-            offset.1.saturating_add((h / 2) as i32),
-        ));
+        let windows_targets = if compositor == Compositor::Windows {
+            vec![WindowsCaptureTarget {
+                id: target.id().unwrap_or(0),
+                device_name: name,
+                rect: (offset.0, offset.1, w, h),
+            }]
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             compositor,
             output: None,
@@ -455,10 +799,11 @@ impl Monitor {
             dimensions: Arc::new(RwLock::new((w, h))),
             screen,
             outputs: Vec::new(),
+            windows_offset: (compositor == Compositor::Windows)
+                .then(|| Arc::new(RwLock::new(offset))),
+            windows_targets,
             #[cfg(not(windows))]
             xcap: Some(target),
-            #[cfg(windows)]
-            xcap_target,
             #[cfg(target_os = "linux")]
             portal: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
@@ -484,7 +829,7 @@ impl Monitor {
         Ok((name, (coordinate("x")?, coordinate("y")?, w, h)))
     }
 
-    fn hyprland(list: &Value, monitors: Monitors) -> Result<Self> {
+    fn hyprland(list: &Value, monitors: &Monitors) -> Result<Self> {
         let outputs = list.as_array().context("No Hyprland outputs")?;
         let target = outputs
             .iter()
@@ -492,27 +837,70 @@ impl Monitor {
             .or_else(|| outputs.first())
             .context("No Hyprland monitor")?;
         let (name, (x, y, w, h)) = Self::hyprland_rect(target)?;
-        let shown = match monitors {
-            Monitors::Focused => Vec::new(),
-            Monitors::All => outputs
-                .iter()
-                .filter(|v| {
-                    v["disabled"] != true && v["mirrorOf"].as_str().is_none_or(|m| m == "none")
-                })
-                .map(Self::hyprland_rect)
-                .collect::<Result<Vec<_>>>()?,
-        };
-        if shown.len() < 2 {
-            return Ok(Self::grim_output(GrimOutput {
+        match monitors {
+            Monitors::Focused | Monitors::Primary => Ok(Self::grim_output(GrimOutput {
                 compositor: Compositor::Hyprland,
                 name,
                 offset: (x, y),
                 dimensions: (w, h),
                 screen: scale_screen(w, h)?,
                 transform: OutputTransform::Normal,
-            }));
+            })),
+            Monitors::All => {
+                let shown = outputs
+                    .iter()
+                    .filter(|v| {
+                        v["disabled"] != true && v["mirrorOf"].as_str().is_none_or(|m| m == "none")
+                    })
+                    .map(Self::hyprland_rect)
+                    .collect::<Result<Vec<_>>>()?;
+                if shown.len() < 2 {
+                    return Ok(Self::grim_output(GrimOutput {
+                        compositor: Compositor::Hyprland,
+                        name,
+                        offset: (x, y),
+                        dimensions: (w, h),
+                        screen: scale_screen(w, h)?,
+                        transform: OutputTransform::Normal,
+                    }));
+                }
+                Self::layout(Compositor::Hyprland, &shown, name)
+            }
+            Monitors::Select(selector) => {
+                let active: Vec<(&str, Rect)> = outputs
+                    .iter()
+                    .filter(|v| v["disabled"] != true)
+                    .map(Self::hyprland_rect)
+                    .collect::<Result<Vec<_>>>()?;
+                let trimmed = selector.trim();
+                let picked = active
+                    .iter()
+                    .find(|(out_name, _)| out_name.eq_ignore_ascii_case(trimmed))
+                    .or_else(|| {
+                        trimmed
+                            .chars()
+                            .all(|c| c.is_ascii_digit())
+                            .then(|| trimmed.parse::<usize>().ok())
+                            .flatten()
+                            .and_then(|idx| idx.checked_sub(1).and_then(|i| active.get(i)))
+                    });
+                let Some((picked_name, (px, py, pw, ph))) = picked else {
+                    let names: Vec<_> = active.iter().map(|(n, _)| *n).collect();
+                    bail!(
+                        "Hyprland monitor {trimmed:?} not found; available monitors: {}",
+                        names.join(", ")
+                    );
+                };
+                Ok(Self::grim_output(GrimOutput {
+                    compositor: Compositor::Hyprland,
+                    name: picked_name,
+                    offset: (*px, *py),
+                    dimensions: (*pw, *ph),
+                    screen: scale_screen(*pw, *ph)?,
+                    transform: OutputTransform::Normal,
+                }))
+            }
         }
-        Self::layout(Compositor::Hyprland, &shown, name)
     }
 
     /// Captures the bounding box of several outputs as one screen.
@@ -589,7 +977,15 @@ impl Monitor {
                     (v.x + v.width).round() as i64,
                     (v.y + v.height).round() as i64,
                 );
-                let focused = if output.focused { ", focused" } else { "" };
+                let focused = if output.focused {
+                    if self.compositor == Compositor::Windows {
+                        ", primary"
+                    } else {
+                        ", focused"
+                    }
+                } else {
+                    ""
+                };
                 format!("{name} (x {x0}..{x1}, y {y0}..{y1}{focused})")
             })
             .collect();
@@ -715,10 +1111,10 @@ impl Monitor {
             dimensions: Arc::new(RwLock::new((w, h))),
             screen,
             outputs: Vec::new(),
+            windows_offset: None,
+            windows_targets: Vec::new(),
             #[cfg(not(windows))]
             xcap: None,
-            #[cfg(windows)]
-            xcap_target: None,
             #[cfg(target_os = "linux")]
             portal: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_GRIM)),
@@ -732,16 +1128,17 @@ impl Monitor {
         }
         #[cfg(windows)]
         {
-            self.xcap_target.is_some()
+            !self.windows_targets.is_empty()
         }
     }
 
     pub fn position(&self, cursor: Cursor) -> (i32, i32) {
         let (x, y) = cursor.scale(self.screen, *self.dimensions.read().unwrap());
-        (
-            x.saturating_add(self.offset.0),
-            y.saturating_add(self.offset.1),
-        )
+        let offset = self
+            .windows_offset
+            .as_ref()
+            .map_or(self.offset, |live| *live.read().unwrap());
+        (x.saturating_add(offset.0), y.saturating_add(offset.1))
     }
 }
 
@@ -1001,10 +1398,11 @@ impl Capture {
     }
 
     pub(crate) fn layout(&self) -> Option<String> {
-        let Source::Linux(target) = &self.source else {
-            return None;
-        };
-        target.borrow().as_ref()?.monitor.describe_layout()
+        match &self.source {
+            Source::Linux(target) => target.borrow().as_ref()?.monitor.describe_layout(),
+            Source::Windows(monitor) => monitor.describe_layout(),
+            _ => None,
+        }
     }
 
     pub(crate) fn niri_output(&self) -> Result<Option<String>> {
@@ -1187,6 +1585,148 @@ async fn capture_grim(
     Ok(Some(frame))
 }
 
+#[cfg(windows)]
+fn resolve_windows_xcap_monitor(
+    target: &WindowsCaptureTarget,
+    cached_list: Option<&[xcap::Monitor]>,
+    allow_fallback: bool,
+) -> Option<xcap::Monitor> {
+    let (x, y, w, h) = target.rect;
+    let cx = x.saturating_add((w / 2) as i32);
+    let cy = y.saturating_add((h / 2) as i32);
+    if cached_list.is_none()
+        && let Ok(found) = xcap::Monitor::from_point(cx, cy)
+    {
+        let name_matches = found
+            .name()
+            .ok()
+            .is_some_and(|n| n.eq_ignore_ascii_case(&target.device_name));
+        let id_matches = target.id != 0 && found.id().ok() == Some(target.id);
+        if name_matches || id_matches {
+            return Some(found);
+        }
+    }
+    let owned_list;
+    let list = match cached_list {
+        Some(existing) => existing,
+        None => {
+            owned_list = xcap::Monitor::all().ok()?;
+            &owned_list
+        }
+    };
+    list.iter()
+        .find(|m| {
+            m.name()
+                .ok()
+                .is_some_and(|n| n.eq_ignore_ascii_case(&target.device_name))
+        })
+        .or_else(|| {
+            (target.id != 0)
+                .then(|| list.iter().find(|m| m.id().ok() == Some(target.id)))
+                .flatten()
+        })
+        .or_else(|| {
+            list.iter().find(|m| {
+                let (Ok(mx), Ok(my), Ok(mw), Ok(mh)) = (m.x(), m.y(), m.width(), m.height()) else {
+                    return false;
+                };
+                cx >= mx
+                    && cy >= my
+                    && i64::from(cx) < i64::from(mx) + i64::from(mw)
+                    && i64::from(cy) < i64::from(my) + i64::from(mh)
+            })
+        })
+        .or_else(|| {
+            allow_fallback
+                .then(|| {
+                    list.iter()
+                        .find(|m| m.is_primary().unwrap_or(false))
+                        .or_else(|| list.first())
+                })
+                .flatten()
+        })
+        .cloned()
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn output_video_bounds(
+    logical_rect: Rect,
+    screen: Screen,
+    rect: Rect,
+) -> Option<(u32, u32, u32, u32)> {
+    let (ux, uy, uw, uh) = logical_rect;
+    if uw == 0 || uh == 0 || screen.width == 0 || screen.height == 0 {
+        return None;
+    }
+    let sx = f64::from(screen.width) / f64::from(uw);
+    let sy = f64::from(screen.height) / f64::from(uh);
+    let (x, y, w, h) = rect;
+    let x0 = ((i64::from(x) - i64::from(ux)) as f64 * sx)
+        .round()
+        .clamp(0.0, f64::from(screen.width)) as u32;
+    let y0 = ((i64::from(y) - i64::from(uy)) as f64 * sy)
+        .round()
+        .clamp(0.0, f64::from(screen.height)) as u32;
+    let x1 = ((i64::from(x) + i64::from(w) - i64::from(ux)) as f64 * sx)
+        .round()
+        .clamp(0.0, f64::from(screen.width)) as u32;
+    let y1 = ((i64::from(y) + i64::from(h) - i64::from(uy)) as f64 * sy)
+        .round()
+        .clamp(0.0, f64::from(screen.height)) as u32;
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn composite_multi_monitor_rgb(
+    screen: Screen,
+    logical_rect: Rect,
+    captures: &[(Rect, RgbaImage)],
+) -> Result<RgbImage> {
+    ensure!(
+        screen.width > 0 && screen.height > 0,
+        "Invalid capture screen dimensions"
+    );
+    let mut canvas = RgbImage::from_pixel(screen.width, screen.height, image::Rgb([0, 0, 0]));
+    let mut drew_any = false;
+    for (rect, rgba) in captures {
+        let src = rgba.dimensions();
+        ensure!(
+            src.0 > 0 && src.1 > 0 && u64::from(src.0) * u64::from(src.1) <= 64 * 1024 * 1024,
+            "Invalid capture dimensions"
+        );
+        let Some((dx, dy, dw, dh)) = output_video_bounds(logical_rect, screen, *rect) else {
+            continue;
+        };
+        let resized = if src == (dw, dh) {
+            image::DynamicImage::ImageRgba8(rgba.clone()).into_rgb8()
+        } else {
+            image::DynamicImage::ImageRgba8(rgba.clone())
+                .resize_exact(dw, dh, FilterType::Triangle)
+                .into_rgb8()
+        };
+        image::imageops::replace(&mut canvas, &resized, i64::from(dx), i64::from(dy));
+        drew_any = true;
+    }
+    ensure!(drew_any, "No monitor image fit inside layout bounds");
+    Ok(canvas)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn encode_multi_monitor_rgba(
+    screen: Screen,
+    logical_rect: Rect,
+    captures: &[(Rect, RgbaImage)],
+    banner: Option<&ActionBanner>,
+) -> Result<Vec<u8>> {
+    let mut rgb = composite_multi_monitor_rgb(screen, logical_rect, captures)?;
+    if let Some(banner) = banner {
+        banner.blend_rgb(&mut rgb);
+    }
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg, 80).encode_image(&rgb)?;
+    Ok(jpeg)
+}
+
 async fn capture_xcap(monitor: &Monitor, banner: Option<ActionBanner>) -> Result<Vec<u8>> {
     let screen = monitor.screen;
     let dimensions = monitor.dimensions.clone();
@@ -1206,25 +1746,53 @@ async fn capture_xcap(monitor: &Monitor, banner: Option<ActionBanner>) -> Result
     }
     #[cfg(windows)]
     {
-        let (id, cx, cy) = monitor
-            .xcap_target
+        if monitor.windows_targets.len() >= 2 {
+            let targets = monitor.windows_targets.clone();
+            let logical_rect = monitor
+                .logical_rect
+                .context("Missing multi-monitor layout bounds")?;
+            return tokio::task::spawn_blocking(move || {
+                let list = xcap::Monitor::all().context("Failed to enumerate Windows monitors")?;
+                let mut captures = Vec::with_capacity(targets.len());
+                let mut last_err = None;
+                for target in &targets {
+                    let Some(xcap_monitor) =
+                        resolve_windows_xcap_monitor(target, Some(&list), false)
+                    else {
+                        continue;
+                    };
+                    match xcap_monitor.capture_image() {
+                        Ok(image) => captures.push((target.rect, image)),
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                if captures.is_empty() {
+                    if let Some(err) = last_err {
+                        return Err(err).context("xcap multi-monitor capture failed");
+                    }
+                    bail!("No configured Windows monitors are currently available for capture");
+                }
+                encode_multi_monitor_rgba(screen, logical_rect, &captures, banner.as_ref())
+            })
+            .await?;
+        }
+        let target = monitor
+            .windows_targets
+            .first()
+            .cloned()
             .context("No xcap monitor available for screen capture")?;
+        let live_offset = monitor.windows_offset.clone();
         tokio::task::spawn_blocking(move || {
-            let xcap_monitor = xcap::Monitor::from_point(cx, cy)
-                .ok()
-                .or_else(|| {
-                    xcap::Monitor::all().ok().and_then(|list| {
-                        list.iter()
-                            .find(|m| m.id().ok() == Some(id))
-                            .or_else(|| list.iter().find(|m| m.is_primary().unwrap_or(false)))
-                            .or_else(|| list.first())
-                            .cloned()
-                    })
-                })
+            let xcap_monitor = resolve_windows_xcap_monitor(&target, None, true)
                 .context("Windows monitor no longer available for capture")?;
             let image = xcap_monitor
                 .capture_image()
                 .context("xcap monitor capture failed")?;
+            if let Some(offset_lock) = &live_offset
+                && let (Ok(mx), Ok(my)) = (xcap_monitor.x(), xcap_monitor.y())
+            {
+                *offset_lock.write().unwrap() = (mx, my);
+            }
             encode_rgba(image, screen, Some(dimensions), banner.as_ref())
         })
         .await?
@@ -1526,7 +2094,7 @@ mod tests {
     fn monitor_coordinates_use_focused_output_scale_and_signed_offsets() -> Result<()> {
         let monitor = Monitor::hyprland(
             &json!([{"name":"other"},{"focused":true,"name":"DP-2","width":4300,"height":1800,"scale":1.25,"x":-3440,"y":-120}]),
-            Monitors::Focused,
+            &Monitors::Focused,
         )?;
         assert_eq!(monitor.output.as_deref(), Some("DP-2"));
         assert_eq!(monitor.screen.width, 1720);
@@ -1542,11 +2110,11 @@ mod tests {
             {"name":"DP-3","width":1920,"height":1080,"x":0,"y":0,"mirrorOf":"DP-1"},
             {"name":"DP-4","width":1920,"height":1080,"x":9000,"y":0,"disabled":true},
         ]);
-        let focused = Monitor::hyprland(&list, Monitors::Focused)?;
+        let focused = Monitor::hyprland(&list, &Monitors::Focused)?;
         assert_eq!(focused.output.as_deref(), Some("DP-1"));
         assert!(focused.outputs.is_empty() && focused.describe_layout().is_none());
 
-        let all = Monitor::hyprland(&list, Monitors::All)?;
+        let all = Monitor::hyprland(&list, &Monitors::All)?;
         assert_eq!(all.output, None);
         assert_eq!(all.logical_rect, Some((0, -1080, 3440, 2520)));
         assert_eq!((all.screen.width, all.screen.height), (984, 720));
@@ -1579,7 +2147,7 @@ mod tests {
 
         let single = json!([{"focused":true,"name":"DP-1","width":1920,"height":1080}]);
         assert!(
-            Monitor::hyprland(&single, Monitors::All)?
+            Monitor::hyprland(&single, &Monitors::All)?
                 .outputs
                 .is_empty()
         );
@@ -1926,5 +2494,198 @@ mod tests {
         fn assert_traits<T: Clone + Send + Sync>() {}
         assert_traits::<Capture>();
         assert_traits::<Monitor>();
+    }
+
+    fn sample_windows_monitors() -> Vec<WindowsMonitorInfo> {
+        vec![
+            WindowsMonitorInfo {
+                index: 0,
+                id: 202,
+                device_name: r"\\.\DISPLAY2".into(),
+                friendly_name: "LG UltraGear".into(),
+                rect: (-1920, 540, 1920, 1080),
+                scale_percent: 100,
+                is_primary: false,
+            },
+            WindowsMonitorInfo {
+                index: 0,
+                id: 101,
+                device_name: r"\\.\DISPLAY1".into(),
+                friendly_name: "Dell U2720Q".into(),
+                rect: (0, 0, 3840, 2160),
+                scale_percent: 150,
+                is_primary: true,
+            },
+            WindowsMonitorInfo {
+                index: 0,
+                id: 303,
+                device_name: r"\\.\DISPLAY3".into(),
+                friendly_name: "Generic PnP Monitor".into(),
+                rect: (640, -1440, 2560, 1440),
+                scale_percent: 125,
+                is_primary: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn windows_monitor_selection_matches_primary_index_device_and_friendly_name() -> Result<()> {
+        let raw = sample_windows_monitors();
+        let normalized = normalize_windows_monitors(raw.clone());
+        assert_eq!(normalized.len(), 3);
+        // Primary is always index 1, followed by left-to-right, top-to-bottom.
+        assert_eq!(normalized[0].device_name, r"\\.\DISPLAY1");
+        assert_eq!(normalized[0].index, 1);
+        assert_eq!(normalized[1].device_name, r"\\.\DISPLAY2");
+        assert_eq!(normalized[1].index, 2);
+        assert_eq!(normalized[2].device_name, r"\\.\DISPLAY3");
+        assert_eq!(normalized[2].index, 3);
+        assert_eq!(normalized[0].display_label(), "DISPLAY1 (Dell U2720Q)");
+        assert_eq!(normalized[2].display_label(), "DISPLAY3");
+
+        for selection in [
+            Monitors::Focused,
+            Monitors::Primary,
+            Monitors::Select("1".into()),
+        ] {
+            let mon = Monitor::from_windows_monitors(&raw, &selection)?;
+            assert_eq!(mon.output.as_deref(), Some(r"\\.\DISPLAY1"));
+            assert_eq!(mon.offset, (0, 0));
+            assert_eq!(*mon.dimensions.read().unwrap(), (3840, 2160));
+            assert!(mon.outputs.is_empty());
+            assert!(mon.describe_layout().is_none());
+        }
+
+        for selector in [
+            r"\\.\DISPLAY2",
+            "display2",
+            "LG UltraGear",
+            "ultragear",
+            "2",
+        ] {
+            let mon = Monitor::from_windows_monitors(&raw, &Monitors::Select(selector.into()))?;
+            assert_eq!(mon.output.as_deref(), Some(r"\\.\DISPLAY2"), "{selector}");
+            assert_eq!(mon.offset, (-1920, 540));
+            assert_eq!(mon.logical_rect, Some((-1920, 540, 1920, 1080)));
+            assert_eq!(mon.position(Cursor { x: 0, y: 0 }), (-1920, 540));
+            assert_eq!(mon.position(Cursor::center(mon.screen)), (-960, 1080));
+            let overlay_targets = mon.windows_overlay_targets();
+            assert_eq!(overlay_targets.len(), 1);
+            assert_eq!(overlay_targets[0].0.as_deref(), Some(r"\\.\DISPLAY2"));
+            assert_eq!(overlay_targets[0].1, (-1920, 540, 1920, 1080));
+            assert!(overlay_targets[0].2.is_none());
+        }
+
+        let err = Monitor::from_windows_monitors(&raw, &Monitors::Select("9".into()))
+            .err()
+            .context("expected out of range error")?;
+        assert!(err.to_string().contains("DISPLAY1"));
+
+        let missing = Monitor::from_windows_monitors(&raw, &Monitors::Select("nonexistent".into()))
+            .err()
+            .context("expected missing monitor error")?;
+        assert!(missing.to_string().contains("not found"));
+
+        let ambiguous = Monitor::from_windows_monitors(&raw, &Monitors::Select("DISPLAY".into()))
+            .err()
+            .context("expected ambiguous error")?;
+        assert!(ambiguous.to_string().contains("ambiguous"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn windows_all_monitors_layout_compositing_overlay_targets_and_context() -> Result<()> {
+        use crate::options::Options;
+        use clap::Parser;
+
+        let raw = sample_windows_monitors();
+        let all = Monitor::from_windows_monitors(&raw, &Monitors::All)?;
+        assert_eq!(all.output, None);
+        assert_eq!(all.offset, (-1920, -1440));
+        assert_eq!(all.logical_rect, Some((-1920, -1440, 5760, 3600)));
+        assert_eq!(*all.dimensions.read().unwrap(), (5760, 3600));
+        assert_eq!((all.screen.width, all.screen.height), (1152, 720));
+
+        let targets = all.windows_overlay_targets();
+        assert_eq!(targets.len(), 3);
+        assert_eq!(targets[0].0.as_deref(), Some(r"\\.\DISPLAY1"));
+        assert_eq!(targets[0].1, (0, 0, 3840, 2160));
+        assert!(targets[0].2.expect("primary view").status);
+        assert_eq!(targets[1].0.as_deref(), Some(r"\\.\DISPLAY2"));
+        assert_eq!(targets[1].1, (-1920, 540, 1920, 1080));
+        assert!(!targets[1].2.expect("left view").status);
+        assert_eq!(targets[2].0.as_deref(), Some(r"\\.\DISPLAY3"));
+        assert_eq!(targets[2].1, (640, -1440, 2560, 1440));
+        assert!(!targets[2].2.expect("top view").status);
+
+        let layout = all.describe_layout().context("expected layout")?;
+        assert!(layout.contains("DISPLAY1 (Dell U2720Q)"), "{layout}");
+        assert!(layout.contains(", primary)"), "{layout}");
+        assert!(layout.contains("DISPLAY2 (LG UltraGear)"), "{layout}");
+        assert!(layout.contains("DISPLAY3 (x"), "{layout}");
+
+        // Capture::layout and Screen::prepare_session include the Windows multi-monitor layout.
+        let capture = Capture::new(Source::Windows(all.clone()));
+        assert_eq!(capture.layout().as_deref(), Some(layout.as_str()));
+        let opts = Options::parse_from(["freefall", "--mode", "windows", "--monitors", "all"]);
+        let session = all.screen.prepare_session(&opts, &capture).await?;
+        let context = session["context"].as_str().context("session context")?;
+        assert!(context.contains("DISPLAY1 (Dell U2720Q)"), "{context}");
+        assert!(
+            context.contains("Black areas are outside every display"),
+            "{context}"
+        );
+
+        // Multi-monitor compositing places each display at its exact video bounds and leaves dead zones black.
+        let captures = vec![
+            (
+                (0, 0, 3840, 2160),
+                RgbaImage::from_pixel(32, 18, image::Rgba([220, 40, 40, 255])),
+            ),
+            (
+                (-1920, 540, 1920, 1080),
+                RgbaImage::from_pixel(32, 18, image::Rgba([40, 220, 40, 255])),
+            ),
+            (
+                (640, -1440, 2560, 1440),
+                RgbaImage::from_pixel(32, 18, image::Rgba([40, 80, 220, 255])),
+            ),
+        ];
+        let composite =
+            composite_multi_monitor_rgb(all.screen, all.logical_rect.unwrap(), &captures)?;
+        // Top-left dead zone (-1920, -1440) has no monitor -> pure black.
+        assert_eq!(*composite.get_pixel(10, 10), image::Rgb([0, 0, 0]));
+        // Center of DISPLAY1 (primary, red): x = 384..1152, y = 288..720 -> (768, 504)
+        assert_eq!(*composite.get_pixel(768, 504), image::Rgb([220, 40, 40]));
+        // Center of DISPLAY2 (left, green): x = 0..384, y = 396..612 -> (192, 504)
+        assert_eq!(*composite.get_pixel(192, 504), image::Rgb([40, 220, 40]));
+        // Center of DISPLAY3 (top, blue): x = 512..1024, y = 0..288 -> (768, 144)
+        assert_eq!(*composite.get_pixel(768, 144), image::Rgb([40, 80, 220]));
+
+        let jpeg =
+            encode_multi_monitor_rgba(all.screen, all.logical_rect.unwrap(), &captures, None)?;
+        assert!(jpeg.starts_with(&[0xff, 0xd8]));
+
+        // Single-monitor --monitors all degrades cleanly to single-monitor mode.
+        let single = vec![raw[1].clone()];
+        let mon = Monitor::from_windows_monitors(&single, &Monitors::All)?;
+        assert!(mon.outputs.is_empty());
+        assert!(mon.describe_layout().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn hyprland_selects_specific_monitor_by_name_or_index() -> Result<()> {
+        let list = json!([
+            {"focused":true,"name":"DP-1","width":3440,"height":1440,"scale":1.0,"x":0,"y":0},
+            {"name":"HDMI-A-1","width":2880,"height":1620,"scale":1.5,"x":760,"y":-1080},
+        ]);
+        let by_name = Monitor::hyprland(&list, &Monitors::Select("hdmi-a-1".into()))?;
+        assert_eq!(by_name.output.as_deref(), Some("HDMI-A-1"));
+        assert_eq!(by_name.offset, (760, -1080));
+        let by_index = Monitor::hyprland(&list, &Monitors::Select("2".into()))?;
+        assert_eq!(by_index.output.as_deref(), Some("HDMI-A-1"));
+        assert!(Monitor::hyprland(&list, &Monitors::Select("DP-9".into())).is_err());
+        Ok(())
     }
 }

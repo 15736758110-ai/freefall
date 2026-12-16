@@ -13,7 +13,12 @@ use tokio::{
 
 #[cfg(target_os = "linux")]
 use crate::ink::View;
-use crate::{ink::Tone, overlay::OutputTarget, protocol::Screen, sandbox::Sandbox};
+use crate::{
+    ink::Tone,
+    overlay::{OutputTarget, WinOverlayTarget},
+    protocol::Screen,
+    sandbox::Sandbox,
+};
 
 #[derive(Debug, Default)]
 pub struct Applied {
@@ -141,7 +146,7 @@ impl Renderer {
         Ok(Self::fan_out(children))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn fan_out(children: Vec<Self>) -> Self {
         use futures_util::future::{select_all, try_join_all};
 
@@ -163,6 +168,7 @@ impl Renderer {
                             try_join_all(children.iter().map(|c| c.status(&text, tone))).await;
                         let _ = reply.send(results.map(drop));
                     }
+                    #[cfg(target_os = "linux")]
                     Request::Typewriter(enabled, reply) => {
                         let results =
                             try_join_all(children.iter().map(|c| c.set_typewriter(enabled))).await;
@@ -177,6 +183,7 @@ impl Renderer {
                         let results = try_join_all(children.iter().map(Self::reset)).await;
                         let _ = reply.send(results.map(drop));
                     }
+                    #[cfg(target_os = "linux")]
                     Request::Retarget(output, reply) => {
                         let _ = reply.send(Err(anyhow::anyhow!(
                             "Cannot move a multi-output overlay to {output}"
@@ -184,7 +191,7 @@ impl Renderer {
                     }
                     Request::Frame(reply) => {
                         let _ = reply.send(Err(anyhow::anyhow!(
-                            "Use grim or PipeWire for Wayland capture"
+                            "Overlay does not provide screen capture frames"
                         )));
                     }
                 }
@@ -268,18 +275,14 @@ impl Renderer {
     }
 
     #[cfg(windows)]
-    pub async fn windows(
-        screen: Screen,
-        offset: (i32, i32),
-        dimensions: (u32, u32),
-    ) -> Result<Self> {
+    pub async fn windows(screen: Screen, target: WinOverlayTarget) -> Result<Self> {
         let (renderer, requests) = Self::channel();
         let (started, ready) = oneshot::channel();
         let runtime = Handle::current();
         thread::Builder::new()
             .name("overlay".into())
             .spawn(
-                move || match crate::overlay::WinOverlay::open(screen, offset, dimensions) {
+                move || match crate::overlay::WinOverlay::open(screen, target) {
                     Ok(overlay) => {
                         if started.send(Ok(())).is_ok()
                             && let Err(e) = overlay.run(&runtime, requests)
@@ -298,12 +301,32 @@ impl Renderer {
         Ok(renderer)
     }
 
+    /// One topmost layered window per Windows monitor, each rendering its slice of the shared video.
+    #[cfg(windows)]
+    pub async fn windows_outputs(screen: Screen, targets: Vec<WinOverlayTarget>) -> Result<Self> {
+        anyhow::ensure!(!targets.is_empty(), "No Windows monitors to share");
+        let mut children = Vec::with_capacity(targets.len());
+        for target in targets {
+            let label = target
+                .device_name
+                .clone()
+                .unwrap_or_else(|| format!("{:?}", target.rect));
+            children.push(
+                Self::windows(screen, target)
+                    .await
+                    .with_context(|| format!("Windows overlay on {label}"))?,
+            );
+        }
+        Ok(Self::fan_out(children))
+    }
+
     #[cfg(not(windows))]
-    pub async fn windows(
-        _screen: Screen,
-        _offset: (i32, i32),
-        _dimensions: (u32, u32),
-    ) -> Result<Self> {
+    pub async fn windows(_screen: Screen, _target: WinOverlayTarget) -> Result<Self> {
+        bail!("Windows overlay is only supported on Windows")
+    }
+
+    #[cfg(not(windows))]
+    pub async fn windows_outputs(_screen: Screen, _targets: Vec<WinOverlayTarget>) -> Result<Self> {
         bail!("Windows overlay is only supported on Windows")
     }
 

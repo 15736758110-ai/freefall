@@ -294,16 +294,20 @@ pub async fn probe() -> Result<()> {
 
     #[cfg(windows)]
     {
-        let monitor_count =
-            tokio::task::spawn_blocking(|| xcap::Monitor::all().map(|list| list.len()))
-                .await
-                .ok()
-                .and_then(Result::ok);
-        let display_mode = match monitor_count {
-            Some(count) if count > 0 => format!("Windows desktop ({count} monitor(s))"),
-            _ => "Windows desktop (no monitors reported)".to_owned(),
+        let monitors = Monitor::list_windows().await.ok().unwrap_or_default();
+        let display_mode = if monitors.is_empty() {
+            "Windows desktop (no monitors reported)".to_owned()
+        } else {
+            format!("Windows desktop ({} monitor(s))", monitors.len())
         };
         println!("  {:28}: {display_mode}", "display_mode");
+        for monitor in &monitors {
+            println!(
+                "  {:28}: {}",
+                format!("monitor[{}]", monitor.index),
+                monitor.summary()
+            );
+        }
         println!("  {:28}: Win32 layered window", "overlay");
         println!("  {:28}: WASAPI (cpal)", "audio_backend");
     }

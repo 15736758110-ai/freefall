@@ -220,6 +220,9 @@ impl ConfigFile {
                 "Use a positive, finite timeout"
             );
         }
+        if let Some(monitors) = &self.monitors {
+            monitors.validate()?;
+        }
         self.resolved_wake_config().validate()?;
         if let Some(planner) = &self.planner {
             planner.validate()?;

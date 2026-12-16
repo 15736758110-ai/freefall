@@ -1,4 +1,5 @@
-//! Windows desktop input backend using `enigo` (`SendInput`).
+//! Windows desktop input backend using Win32 virtual-desktop `SendInput` for
+//! pointer positioning and `enigo` for buttons, scroll, and keyboard input.
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex},
@@ -6,12 +7,55 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use enigo::{Axis, Coordinate, Direction, Enigo, Key as EnigoKey, Keyboard, Mouse, Settings};
+#[cfg(not(windows))]
+use enigo::Coordinate;
+use enigo::{Axis, Direction, Enigo, Key as EnigoKey, Keyboard, Mouse, Settings};
 use serde_json::Value;
 use tokio::time::{sleep, timeout};
 
 use super::{capture::Monitor, keys};
 use crate::cursor::Cursor;
+
+/// Windows virtual-desktop bounds in physical pixels (`SM_*VIRTUALSCREEN`).
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VirtualDesktop {
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+}
+
+/// Map a signed physical virtual-desktop pixel coordinate `(target_x, target_y)`
+/// into `[0, 65535]` for Win32 `SendInput` with
+/// `MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`.
+///
+/// Targets the center of the pixel's `[0, 65536)` bucket so Windows' internal
+/// `floor(dx * width / 65536) + x` lands on the exact target pixel across
+/// negative-offset and mixed-DPI multi-monitor layouts.
+#[cfg(any(windows, test))]
+pub(crate) fn virtual_desktop_absolute(
+    target_x: i32,
+    target_y: i32,
+    desktop: VirtualDesktop,
+) -> Result<(i32, i32)> {
+    ensure!(
+        desktop.width > 0 && desktop.height > 0,
+        "Invalid Windows virtual desktop size ({}x{})",
+        desktop.width,
+        desktop.height
+    );
+    let axis = |coord: i32, origin: i32, extent: i32| -> i32 {
+        let extent = i64::from(extent);
+        let rel = (i64::from(coord) - i64::from(origin)).clamp(0, extent - 1);
+        let normalized = ((rel * 2 + 1) * 65_536) / (2 * extent);
+        normalized.clamp(0, 65_535) as i32
+    };
+    Ok((
+        axis(target_x, desktop.x, desktop.width),
+        axis(target_y, desktop.y, desktop.height),
+    ))
+}
 
 pub struct Windows {
     monitor: Monitor,
@@ -69,12 +113,24 @@ impl Windows {
 
     async fn move_to(&mut self, cursor: Cursor) -> Result<()> {
         let (sx, sy) = self.monitor.position(cursor);
-        self.with_enigo(move |enigo| {
-            enigo
-                .move_mouse(sx, sy, Coordinate::Abs)
-                .map_err(|e| anyhow!("Windows pointer move failed: {e}"))
-        })
-        .await?;
+        #[cfg(windows)]
+        {
+            timeout(
+                Duration::from_secs(3),
+                tokio::task::spawn_blocking(move || send_virtual_desktop_move(sx, sy)),
+            )
+            .await
+            .context("Windows pointer move timed out")???;
+        }
+        #[cfg(not(windows))]
+        {
+            self.with_enigo(move |enigo| {
+                enigo
+                    .move_mouse(sx, sy, Coordinate::Abs)
+                    .map_err(|e| anyhow!("Windows pointer move failed: {e}"))
+            })
+            .await?;
+        }
         self.cursor = cursor;
         Ok(())
     }
@@ -391,6 +447,54 @@ impl Windows {
 }
 
 #[cfg(windows)]
+fn current_virtual_desktop() -> VirtualDesktop {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+    unsafe {
+        VirtualDesktop {
+            x: GetSystemMetrics(SM_XVIRTUALSCREEN),
+            y: GetSystemMetrics(SM_YVIRTUALSCREEN),
+            width: GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            height: GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn send_virtual_desktop_move(target_x: i32, target_y: i32) -> Result<()> {
+    use std::mem::size_of;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
+        MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
+    };
+
+    let desktop = current_virtual_desktop();
+    let (dx, dy) = virtual_desktop_absolute(target_x, target_y, desktop)?;
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let sent = unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) };
+    ensure!(
+        sent == 1,
+        "Windows SendInput pointer move failed: {}",
+        std::io::Error::last_os_error()
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
 fn foreground_window_title() -> Option<String> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
     unsafe {
@@ -441,6 +545,172 @@ mod tests {
         assert!(win.enigo.is_none());
 
         win.reset().await;
+        Ok(())
+    }
+
+    fn windows_floor_inverse(dx: i32, dy: i32, desktop: VirtualDesktop) -> (i32, i32) {
+        let px = desktop.x + ((i64::from(dx) * i64::from(desktop.width)) / 65_536) as i32;
+        let py = desktop.y + ((i64::from(dy) * i64::from(desktop.height)) / 65_536) as i32;
+        (px, py)
+    }
+
+    fn windows_round_inverse(dx: i32, dy: i32, desktop: VirtualDesktop) -> (i32, i32) {
+        let axis = |n: i32, origin: i32, extent: i32| {
+            if extent <= 1 {
+                origin
+            } else {
+                origin + ((f64::from(n) * f64::from(extent - 1)) / 65_535.0).round() as i32
+            }
+        };
+        (
+            axis(dx, desktop.x, desktop.width),
+            axis(dy, desktop.y, desktop.height),
+        )
+    }
+
+    #[test]
+    fn virtual_desktop_absolute_maps_negative_offsets_and_mixed_dpi_seams_exactly() -> Result<()> {
+        // 1080p @ 100% left of 4K @ 150% primary, plus 1440p @ 125% above primary.
+        let desktop = VirtualDesktop {
+            x: -1920,
+            y: -1440,
+            width: 5760,
+            height: 3600,
+        };
+        let points = [
+            // Far top-left of virtual desktop (negative X and negative Y)
+            (-1920, -1440),
+            // Left monitor corners & center
+            (-1920, 540),
+            (-960, 1080),
+            (-1, 1619),
+            // Exact seam between left monitor (x = -1) and primary (x = 0)
+            (-1, 0),
+            (0, 0),
+            // Upper monitor corners & seam with primary (y = -1 vs y = 0)
+            (640, -1440),
+            (1920, -720),
+            (1920, -1),
+            (1920, 0),
+            // Primary monitor center and bottom-right corner
+            (1920, 1080),
+            (3839, 2159),
+        ];
+        for (x, y) in points {
+            let (dx, dy) = virtual_desktop_absolute(x, y, desktop)?;
+            assert!((0..=65_535).contains(&dx), "dx out of range: {dx}");
+            assert!((0..=65_535).contains(&dy), "dy out of range: {dy}");
+            assert_eq!(
+                windows_floor_inverse(dx, dy, desktop),
+                (x, y),
+                "floor inverse mismatch for ({x}, {y}) -> ({dx}, {dy})"
+            );
+            assert_eq!(
+                windows_round_inverse(dx, dy, desktop),
+                (x, y),
+                "round inverse mismatch for ({x}, {y}) -> ({dx}, {dy})"
+            );
+        }
+
+        // Out-of-bounds targets clamp cleanly inside [0, 65535].
+        let (min_dx, min_dy) = virtual_desktop_absolute(-99_999, -99_999, desktop)?;
+        assert_eq!(
+            windows_floor_inverse(min_dx, min_dy, desktop),
+            (-1920, -1440)
+        );
+        let (max_dx, max_dy) = virtual_desktop_absolute(99_999, 99_999, desktop)?;
+        assert_eq!(windows_floor_inverse(max_dx, max_dy, desktop), (3839, 2159));
+
+        // Invalid desktop sizes fail cleanly without division by zero.
+        assert!(
+            virtual_desktop_absolute(
+                0,
+                0,
+                VirtualDesktop {
+                    x: 0,
+                    y: 0,
+                    width: 0,
+                    height: 1080
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            virtual_desktop_absolute(
+                0,
+                0,
+                VirtualDesktop {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 0
+                }
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn windows_pointer_pipeline_aligns_single_non_primary_and_all_monitor_layouts() -> Result<()> {
+        use crate::{backend::capture::WindowsMonitorInfo, options::Monitors};
+
+        let monitors = vec![
+            WindowsMonitorInfo {
+                index: 1,
+                id: 101,
+                device_name: r"\\.\DISPLAY1".into(),
+                friendly_name: "Dell U2720Q".into(),
+                rect: (0, 0, 3840, 2160),
+                scale_percent: 150,
+                is_primary: true,
+            },
+            WindowsMonitorInfo {
+                index: 2,
+                id: 102,
+                device_name: r"\\.\DISPLAY2".into(),
+                friendly_name: "LG UltraGear".into(),
+                rect: (-1920, 540, 1920, 1080),
+                scale_percent: 100,
+                is_primary: false,
+            },
+        ];
+        let desktop = VirtualDesktop {
+            x: -1920,
+            y: 0,
+            width: 5760,
+            height: 2160,
+        };
+
+        // Single non-primary monitor at negative X offset.
+        let left_only =
+            Monitor::from_windows_monitors(&monitors, &Monitors::Select("DISPLAY2".into()))?;
+        let center_cursor = Cursor::center(left_only.screen);
+        let (sx, sy) = left_only.position(center_cursor);
+        assert_eq!((sx, sy), (-960, 1080));
+        let (dx, dy) = virtual_desktop_absolute(sx, sy, desktop)?;
+        assert_eq!(windows_floor_inverse(dx, dy, desktop), (-960, 1080));
+
+        // --monitors all spanning both monitors.
+        let all = Monitor::from_windows_monitors(&monitors, &Monitors::All)?;
+        let views = all.views();
+        assert_eq!(views.len(), 2);
+        for (view, expected_center) in [
+            (views[0].1, (1920, 1080)), // Primary
+            (views[1].1, (-960, 1080)), // Left
+        ] {
+            let cursor = Cursor {
+                x: (view.x + view.width / 2.0).round() as u32,
+                y: (view.y + view.height / 2.0).round() as u32,
+            };
+            let (sx, sy) = all.position(cursor);
+            assert!(
+                (sx - expected_center.0).abs() <= 4 && (sy - expected_center.1).abs() <= 4,
+                "expected {expected_center:?}, got ({sx}, {sy})"
+            );
+            let (dx, dy) = virtual_desktop_absolute(sx, sy, desktop)?;
+            assert_eq!(windows_floor_inverse(dx, dy, desktop), (sx, sy));
+        }
         Ok(())
     }
 }
