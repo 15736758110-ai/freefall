@@ -788,31 +788,25 @@ enum EisCommand {
 struct EisDeviceSlot {
     device: EiDevice,
     resumed: bool,
-    emulating: bool,
 }
 
 impl EisDeviceSlot {
+    // One EIS device may back several slots, so emulation state is tracked per device.
     fn ensure_emulating(
-        &mut self,
+        &self,
+        emulating: &mut Vec<EiDevice>,
         conn: &reis::event::Connection,
         sequence: &mut u32,
     ) -> Result<()> {
         ensure!(self.resumed, "EIS device is paused by compositor");
-        if !self.emulating {
+        if !emulating.contains(&self.device) {
+            emulating.push(self.device.clone());
             *sequence = sequence.wrapping_add(1);
             self.device
                 .device()
                 .start_emulating(conn.serial(), *sequence);
-            self.emulating = true;
         }
         Ok(())
-    }
-
-    fn stop_if_emulating(&mut self, conn: &reis::event::Connection) {
-        if self.emulating {
-            self.device.device().stop_emulating(conn.serial());
-            self.emulating = false;
-        }
     }
 }
 
@@ -826,6 +820,7 @@ struct EisActor {
     button: Option<EisDeviceSlot>,
     scroll: Option<EisDeviceSlot>,
     keyboard: Option<EisDeviceSlot>,
+    emulating: Vec<EiDevice>,
     keymap: Option<KeymapLookup>,
     held_buttons: BTreeSet<u32>,
     held_keys: BTreeSet<u32>,
@@ -845,7 +840,17 @@ impl EisActor {
 
     fn handle_event(&mut self, event: EiEvent) -> Result<bool> {
         match event {
-            EiEvent::Disconnected(_) => return Ok(false),
+            EiEvent::Disconnected(disconnected) => {
+                eprintln!(
+                    "[INPUT] EIS server disconnected ({:?}: {})",
+                    disconnected.reason,
+                    disconnected
+                        .explanation
+                        .as_deref()
+                        .unwrap_or("no explanation")
+                );
+                return Ok(false);
+            }
             EiEvent::SeatAdded(added) => {
                 added.seat.bind_capabilities(
                     BitFlags::from(DeviceCapability::PointerAbsolute)
@@ -861,21 +866,18 @@ impl EisActor {
                     self.pointer_abs = Some(EisDeviceSlot {
                         device: dev.clone(),
                         resumed: false,
-                        emulating: false,
                     });
                 }
                 if dev.interface::<ei::Button>().is_some() {
                     self.button = Some(EisDeviceSlot {
                         device: dev.clone(),
                         resumed: false,
-                        emulating: false,
                     });
                 }
                 if dev.interface::<ei::Scroll>().is_some() {
                     self.scroll = Some(EisDeviceSlot {
                         device: dev.clone(),
                         resumed: false,
-                        emulating: false,
                     });
                 }
                 if dev.interface::<ei::Keyboard>().is_some() {
@@ -888,7 +890,6 @@ impl EisActor {
                     self.keyboard = Some(EisDeviceSlot {
                         device: dev,
                         resumed: false,
-                        emulating: false,
                     });
                 }
             }
@@ -908,6 +909,7 @@ impl EisActor {
                 }
             }
             EiEvent::DevicePaused(paused) => {
+                self.emulating.retain(|d| d != &paused.device);
                 for slot in [
                     &mut self.pointer_abs,
                     &mut self.button,
@@ -919,11 +921,11 @@ impl EisActor {
                 {
                     if slot.device == paused.device {
                         slot.resumed = false;
-                        slot.emulating = false;
                     }
                 }
             }
             EiEvent::DeviceRemoved(removed) => {
+                self.emulating.retain(|d| d != &removed.device);
                 for slot in [
                     &mut self.pointer_abs,
                     &mut self.button,
@@ -946,7 +948,7 @@ impl EisActor {
             .keyboard
             .as_mut()
             .context("EIS keyboard device unavailable")?;
-        slot.ensure_emulating(&self.connection, &mut self.sequence)?;
+        slot.ensure_emulating(&mut self.emulating, &self.connection, &mut self.sequence)?;
         let kb = slot
             .device
             .interface::<ei::Keyboard>()
@@ -982,7 +984,11 @@ impl EisActor {
                         .pointer_abs
                         .as_mut()
                         .context("EIS absolute pointer device unavailable")?;
-                    slot.ensure_emulating(&self.connection, &mut self.sequence)?;
+                    slot.ensure_emulating(
+                        &mut self.emulating,
+                        &self.connection,
+                        &mut self.sequence,
+                    )?;
                     let regions: Vec<EiRegion> =
                         slot.device.regions().iter().map(EiRegion::from).collect();
                     let fallback = self.logical_rect.map(|(x, y, w, h)| EiRegion {
@@ -1017,7 +1023,11 @@ impl EisActor {
                         .button
                         .as_mut()
                         .context("EIS button device unavailable")?;
-                    slot.ensure_emulating(&self.connection, &mut self.sequence)?;
+                    slot.ensure_emulating(
+                        &mut self.emulating,
+                        &self.connection,
+                        &mut self.sequence,
+                    )?;
                     let btn = slot
                         .device
                         .interface::<ei::Button>()
@@ -1051,7 +1061,11 @@ impl EisActor {
                         .scroll
                         .as_mut()
                         .context("EIS scroll device unavailable")?;
-                    slot.ensure_emulating(&self.connection, &mut self.sequence)?;
+                    slot.ensure_emulating(
+                        &mut self.emulating,
+                        &self.connection,
+                        &mut self.sequence,
+                    )?;
                     let scroll = slot
                         .device
                         .interface::<ei::Scroll>()
@@ -1157,16 +1171,8 @@ impl EisActor {
     }
 
     fn shutdown(&mut self) {
-        for slot in [
-            &mut self.pointer_abs,
-            &mut self.button,
-            &mut self.scroll,
-            &mut self.keyboard,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            slot.stop_if_emulating(&self.connection);
+        for device in self.emulating.drain(..) {
+            device.device().stop_emulating(self.connection.serial());
         }
         let _ = self.connection.flush();
     }
@@ -1202,6 +1208,7 @@ async fn run_eis_actor(
             button: None,
             scroll: None,
             keyboard: None,
+            emulating: Vec::new(),
             keymap: None,
             held_buttons: BTreeSet::new(),
             held_keys: BTreeSet::new(),
