@@ -14,13 +14,13 @@ use x11rb::{
 #[test]
 fn private_x11_capture_input_and_layout_change() -> Result<()> {
     if env::var_os("FREEFALL_PRIVATE_X11").is_none() {
-        if !std::path::Path::new("/usr/bin/xvfb-run").exists() {
+        let Some(xvfb_run) = freefall::options::executable("xvfb-run") else {
             eprintln!("Skipping X11 check, install Xvfb to exercise input");
             return Ok(());
-        }
+        };
         let dir = tempfile::tempdir()?;
-        let status = Command::new("xvfb-run")
-            .args(["-a", "-s", "-screen 0 1280x720x24 -nolisten tcp"])
+        let mut cmd = Command::new(xvfb_run);
+        cmd.args(["-a", "-s", "-screen 0 1280x720x24 -nolisten tcp"])
             .arg(env::current_exe()?)
             .args([
                 "--exact",
@@ -28,12 +28,20 @@ fn private_x11_capture_input_and_layout_change() -> Result<()> {
                 "--nocapture",
             ])
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+            .env(
+                "PATH",
+                env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+            )
             .env("HOME", dir.path())
             .env("XDG_CONFIG_HOME", dir.path())
             .env("XDG_SESSION_TYPE", "x11")
-            .env("FREEFALL_PRIVATE_X11", "1")
-            .status()?;
+            .env("FREEFALL_PRIVATE_X11", "1");
+        for key in ["LD_LIBRARY_PATH", "FONTCONFIG_FILE"] {
+            if let Some(val) = env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+        let status = cmd.status()?;
         ensure!(status.success(), "Private X11 test failed: {status}");
         return Ok(());
     }

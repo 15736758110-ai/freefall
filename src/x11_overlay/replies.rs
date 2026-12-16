@@ -400,6 +400,13 @@ impl View {
         if repaint {
             self.overlay
                 .present(self.card.paint(pos, expanded)?.data_mut())?;
+            self.overlay
+                .conn
+                .configure_window(
+                    self.handle,
+                    &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                )?
+                .check()?;
         }
         self.pos = pos;
         self.expanded = expanded;

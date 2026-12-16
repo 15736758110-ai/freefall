@@ -67,6 +67,7 @@
               ./src
               ./examples
               ./tests/input.rs
+              ./tests/x11_private.rs
             ];
           };
           postPatch = prepareSctp;

@@ -5165,7 +5165,12 @@ impl BarApp {
                         .size(12.)
                         .color(p.muted),
                 );
-                *save_immediate |= x11::selector(ui, &self.state.outputs, &mut s.monitors);
+                *save_immediate |= x11::selector(
+                    ui,
+                    "x11_default_target",
+                    &self.state.outputs,
+                    &mut s.monitors,
+                );
             });
         } else if !is_windows_mode {
             ui.horizontal(|ui| {

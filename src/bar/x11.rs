@@ -3,7 +3,12 @@
 use super::*;
 use crate::backend::x11::{Layout as DisplayLayout, Output};
 
-pub(super) fn selector(ui: &mut egui::Ui, outputs: &[Output], target: &mut Monitors) -> bool {
+pub(super) fn selector(
+    ui: &mut egui::Ui,
+    id: &str,
+    outputs: &[Output],
+    target: &mut Monitors,
+) -> bool {
     let before = target.clone();
     let label = match target {
         Monitors::All => format!("All displays ({})", outputs.len()),
@@ -14,7 +19,7 @@ pub(super) fn selector(ui: &mut egui::Ui, outputs: &[Output], target: &mut Monit
             .map(Output::label)
             .unwrap_or_else(|| name.clone()),
     };
-    egui::ComboBox::from_id_salt("x11_target")
+    egui::ComboBox::from_id_salt(id)
         .width(256.)
         .height(180.)
         .truncate()
@@ -44,7 +49,12 @@ impl BarApp {
         ui.horizontal(|ui| {
             ui.label(RichText::new("Display").size(12.).color(p.muted));
             ui.add_enabled_ui(!running, |ui| {
-                if selector(ui, &self.state.outputs, &mut self.state.monitors) {
+                if selector(
+                    ui,
+                    "x11_session_target",
+                    &self.state.outputs,
+                    &mut self.state.monitors,
+                ) {
                     self.dispatch(BarAction::UpdatePrefs {
                         system_audio: self.state.system_audio,
                         overlay: self.state.overlay,
