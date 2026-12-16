@@ -73,6 +73,14 @@ On desktop overlays, `/overlay off` hides local ink without erasing it (skipping
 
 On the native Rust transport, stdout emits `[SKYDIVE TEXT]` for replies, `[SKYDIVE CLEAR]` when replies are erased or cleared or when a session resets, and a single `[DISCONNECTED]` line when the data channel or remote session closes.
 
+## Optional planner
+
+With `--planner`, Freefall describes the `[Planner]` prefix in the initial `session.context`. The original user request stays in `session.input`. Each subsequent suggestion uses the same `input.text.append` event and fresh IDs as typed input. Skydive chooses and executes individual actions under the existing user instructions and safety checks. The planner has no computer tools or separate input channel.
+
+After `session.created` and a typed goal, Freefall samples a JPEG from the existing frame stream once the peer transport has accepted it. One review at a time goes to `https://chatgpt.com/backend-api/codex/responses` with the signaling client's credentials, `store: false`, an image, and a compact task summary. This is an unofficial endpoint. The review replaces its working notes and returns `steer`, `wait` or `done`. Only a complete, valid `steer` with changed guidance can produce a message. A new user message, a safety check, a display change or disconnection invalidates pending guidance. Reviews stop on failure without ending the Skydive session.
+
+In a live two-button sandbox run, only the planner received the intended color order. Skydive acknowledged both instructions with `input.accepted` and clicked Green followed by Blue. The planner then returned `done`.
+
 ## Command delivery
 
 `computer.commands` carries `batch_seq` and `updates`. Only execute updates whose `op` is `ready`. A `begin` or `delta` can arrive in a separate batch. The controller tracks command IDs per connection to avoid repeating actions. Return one result for each completed command, preserving the IDs and order. Timestamps are integer microseconds since the client's monotonic start.

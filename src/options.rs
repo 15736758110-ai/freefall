@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     actions::Actions,
     config::{
-        ConfigFile, DEFAULT_FPS, DEFAULT_REASONING_EFFORT, default_config_dir,
+        ConfigFile, DEFAULT_FPS, DEFAULT_REASONING_EFFORT, PlannerConfig, default_config_dir,
         resolve_load_path_in, resolve_save_path_in,
     },
 };
@@ -287,11 +287,61 @@ pub struct Options {
     /// Append private session events to a JSONL file.
     #[arg(long, value_name = "FILE")]
     pub trace: Option<PathBuf>,
+    /// Let a second Codex model review screen snapshots and steer Skydive on typed tasks (metered).
+    #[arg(
+        long,
+        help_heading = "Advanced planning",
+        conflicts_with = "no_planner"
+    )]
+    planner: bool,
+    /// Disable the planner, overriding config.toml.
+    #[arg(long, help_heading = "Advanced planning")]
+    no_planner: bool,
+    /// Vision model for the planner (default: gpt-6.3-astra).
+    #[arg(long, help_heading = "Advanced planning", value_name = "MODEL")]
+    planner_model: Option<String>,
+    /// Minimum seconds between reviews (5..=3600, default: 15).
+    #[arg(long, help_heading = "Advanced planning", value_name = "SECONDS")]
+    planner_interval: Option<u64>,
+    /// Strategy notes for the planner, separate from Skydive's session context.
+    #[arg(long, help_heading = "Advanced planning", value_name = "TEXT")]
+    planner_instructions: Option<String>,
 }
 
 impl Options {
     fn native_audio_ok(&self) -> bool {
         self.transport() == Transport::Rust && self.audio_input.is_none()
+    }
+
+    pub fn planner_enabled(&self) -> bool {
+        let enabled = self.planner
+            || self
+                .loaded_config
+                .planner
+                .as_ref()
+                .is_some_and(|p| p.enabled);
+        // The built-in sandbox demo supplies its own implicit prompt.
+        let accepts_text = self.bar
+            || self.ui
+            || self.interactive
+            || self.print_context
+            || self.prompt.as_deref().is_some_and(|s| !s.trim().is_empty());
+        enabled && !self.no_planner && accepts_text
+    }
+
+    pub fn planner_config(&self) -> PlannerConfig {
+        let mut config = self.loaded_config.planner.clone().unwrap_or_default();
+        config.enabled = self.planner_enabled();
+        if let Some(model) = &self.planner_model {
+            config.model.clone_from(model);
+        }
+        if let Some(interval) = self.planner_interval {
+            config.interval_seconds = interval;
+        }
+        if let Some(instructions) = &self.planner_instructions {
+            config.instructions.clone_from(instructions);
+        }
+        config
     }
 
     pub(crate) fn has_local_actions(&self) -> bool {
@@ -503,6 +553,14 @@ impl Options {
             (self.fps.is_some(), "--fps"),
             (self.timeout.is_some(), "--timeout"),
             (self.context.is_some(), "--context"),
+            (self.planner, "--planner"),
+            (self.no_planner, "--no-planner"),
+            (self.planner_model.is_some(), "--planner-model"),
+            (self.planner_interval.is_some(), "--planner-interval"),
+            (
+                self.planner_instructions.is_some(),
+                "--planner-instructions",
+            ),
             (self.wake_word, "--wake-word"),
             (self.no_wake_word, "--no-wake-word"),
             (!self.wake_phrase.is_empty(), "--wake-phrase"),
@@ -568,6 +626,7 @@ impl Options {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.planner_config().validate()?;
         let fps = self.fps();
         ensure!(
             fps > 0.0 && fps <= 30.0 && Duration::try_from_secs_f64(1.0 / fps).is_ok(),
@@ -933,6 +992,9 @@ mod tests {
     fn invalid_modes_and_clocks_are_rejected() {
         for args in [
             &["--ui", "--transport", "rust"][..],
+            &["--planner-interval", "0"],
+            &["--planner-interval", "3601"],
+            &["--planner-model", "  "],
             &["--interactive", "--transport", "chrome"],
             &["--ui", "--audio-input", "song.wav"],
             &["--timeout", "NaN"],
@@ -1314,6 +1376,7 @@ argv = ["uname", "-sm"]
             "20",
             "--context",
             "ONESHOT DO NOT SAVE",
+            "--no-planner",
             "--no-wake-word",
             "--wake-phrase",
             "cli start",
@@ -1345,6 +1408,10 @@ argv = ["uname", "-sm"]
             fps: Some(24.0),
             timeout: Some(180.0),
             context: Some("permanent context".into()),
+            planner: Some(PlannerConfig {
+                enabled: true,
+                ..Default::default()
+            }),
             wake_word: None,
             actions: Actions::default(),
         };
@@ -1383,6 +1450,7 @@ argv = ["uname", "-sm"]
         assert!((opts.fps() - 5.0).abs() < 1e-6);
         assert_eq!(opts.timeout_secs(), Some(20.0));
         assert_eq!(opts.context(), Some("ONESHOT DO NOT SAVE"));
+        assert!(!opts.planner_enabled());
         assert!(!opts.wake_word_enabled());
         let wake = opts.wake_config();
         assert!(!wake.enabled);
@@ -1409,6 +1477,7 @@ argv = ["uname", "-sm"]
         assert!((plain.fps() - 24.0).abs() < 1e-6);
         assert_eq!(plain.timeout_secs(), Some(180.0));
         assert_eq!(plain.context(), Some("permanent context"));
+        assert!(plain.planner_enabled());
         assert!(plain.wake_word_enabled());
         assert_eq!(plain.wake_config().start_phrases, vec!["config start"]);
     }

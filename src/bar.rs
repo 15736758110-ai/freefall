@@ -25,8 +25,8 @@ use crate::{
     },
     brand,
     config::{
-        ConfigFile, REASONING_EFFORTS, WakeWordSetting, WakeWordTable, display_path, format_argv,
-        parse_argv, resolve_load_path,
+        ConfigFile, PlannerConfig, REASONING_EFFORTS, WakeWordSetting, WakeWordTable, display_path,
+        format_argv, parse_argv, resolve_load_path,
     },
     demo,
     ink::Tone,
@@ -151,6 +151,7 @@ pub enum SettingsTab {
     Audio,
     Wake,
     Actions,
+    Planner,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,6 +191,7 @@ pub struct SettingsEditor {
     pub wake_start_text: String,
     pub wake_stop_text: String,
     pub wake_model_dir: String,
+    pub planner: PlannerConfig,
     pub(crate) actions: Actions,
     pub editing_action: Option<String>,
     pub action_name: String,
@@ -250,6 +252,7 @@ impl SettingsEditor {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
             actions: cfg.actions.clone(),
+            planner: cfg.planner.clone().unwrap_or_default(),
             editing_action: None,
             action_name: String::new(),
             action_description: String::new(),
@@ -338,6 +341,11 @@ impl SettingsEditor {
             timeout,
             context,
             wake_word,
+            planner: merge_setting(
+                base.planner.clone(),
+                self.planner.clone(),
+                PlannerConfig::default(),
+            ),
             actions: self.actions.clone(),
         };
         cfg.validate()?;
@@ -1700,6 +1708,15 @@ impl BarApp {
         send_clicked: bool,
     ) -> egui::Response {
         let p = self.palette;
+        let hint = if !self.state.is_active() && self.state.base_opts.planner_enabled() {
+            if self.state.expanded {
+                "Ask Skydive with the planner… (uses additional Codex quota)"
+            } else {
+                "With planner…"
+            }
+        } else {
+            hint
+        };
         let input = ui.add_sized(
             Vec2::new(ui.available_width(), ButtonSpec::SEND.height),
             TextEdit::singleline(&mut self.state.prompt_draft)
@@ -2021,6 +2038,7 @@ impl BarApp {
                         (SettingsTab::Audio, "Audio"),
                         (SettingsTab::Wake, "Wake"),
                         (SettingsTab::Actions, actions_label.as_str()),
+                        (SettingsTab::Planner, "Planner"),
                     ];
                     for (tab, label) in tabs {
                         let active = self.state.settings.tab == tab;
@@ -2119,6 +2137,14 @@ impl BarApp {
                             }
                             SettingsTab::Actions => {
                                 self.settings_actions_tab(ui, &p, &mut save_immediate);
+                            }
+                            SettingsTab::Planner => {
+                                self.settings_planner_tab(
+                                    ui,
+                                    &p,
+                                    &mut save_immediate,
+                                    &mut mark_debounced,
+                                );
                             }
                         }
                     });
@@ -2350,6 +2376,65 @@ impl BarApp {
         if ctx_resp.lost_focus() && s.dirty_since.is_some() {
             *save_immediate = true;
         }
+    }
+
+    fn settings_planner_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        save_immediate: &mut bool,
+        mark_debounced: &mut bool,
+    ) {
+        let planner = &mut self.state.settings.planner;
+        ui.label(RichText::new("A second Codex model reviews shared frames and task progress to guide Skydive. Each review uses additional account quota.").size(12.5).color(p.text));
+        ui.horizontal(|ui| {
+            if toggle_chip(
+                ui,
+                p,
+                &mut planner.enabled,
+                "Enable for typed goals",
+                true,
+                false,
+            )
+            .clicked()
+            {
+                *save_immediate = true;
+            }
+            ui.label(
+                RichText::new("Changes apply on the next connection.")
+                    .size(12.0)
+                    .color(p.muted),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Model").size(12.0).color(p.muted));
+            *mark_debounced |= ui
+                .add(TextEdit::singleline(&mut planner.model).desired_width(175.0))
+                .changed();
+            ui.label(RichText::new("Review every").size(12.0).color(p.muted));
+            *mark_debounced |= ui
+                .add(
+                    egui::DragValue::new(&mut planner.interval_seconds)
+                        .range(5..=3600)
+                        .suffix(" s"),
+                )
+                .changed();
+        });
+        ui.label(
+            RichText::new("Strategy notes for the planner")
+                .size(12.0)
+                .color(p.muted),
+        );
+        *mark_debounced |= ui
+            .add(
+                TextEdit::multiline(&mut planner.instructions)
+                    .font(FontId::proportional(12.5))
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Priorities, milestones or lessons from earlier attempts…"),
+            )
+            .changed();
+        ui.label(RichText::new("During a session, type /planner pause or /planner resume. Open Log to see guidance.").size(12.0).color(p.muted));
     }
 
     fn settings_audio_tab(&mut self, ui: &mut egui::Ui, p: &Palette, save_immediate: &mut bool) {
@@ -3839,6 +3924,40 @@ mod tests {
             assert_eq!(ConfigFile::load_from_path(&path)?.typewriter, Some(saved));
             assert_eq!(state.settings.portal_input, PortalInputMode::Dbus);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn planner_edits_save_independently_of_one_time_overrides() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut opts = Options::parse_from([
+            "freefall",
+            "--bar",
+            "--no-planner",
+            "--planner-model",
+            "one-time",
+            "--planner-interval",
+            "30",
+            "--planner-instructions",
+            "one-time notes",
+        ]);
+        opts.load_session_config_in(Some(dir.path()))?;
+        let mut state = BarState::new(opts);
+        assert!(state.settings.to_config_file()?.planner.is_none());
+        state.settings.planner.enabled = true;
+        state.settings.planner.interval_seconds = 8;
+        state.settings.planner.instructions = "Watch the clock".into();
+        let saved = state.settings.save_now().expect("valid planner settings");
+        state.apply_saved_config(&saved);
+        let session = state.session_options(Some("Start".into())).planner_config();
+        assert!(!session.enabled);
+        assert_eq!(session.model, "one-time");
+        assert_eq!(session.interval_seconds, 30);
+        assert_eq!(session.instructions, "one-time notes");
+
+        let mut next = Options::parse_from(["freefall", "--bar"]);
+        next.load_session_config_in(Some(dir.path()))?;
+        assert_eq!(next.planner_config(), state.settings.planner);
         Ok(())
     }
 

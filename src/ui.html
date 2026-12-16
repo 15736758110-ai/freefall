@@ -69,6 +69,7 @@
 'use strict';
 const USE_MIC = @MIC@;
 const AUTO_CONNECT = @AUTO@;
+const PLANNER = @PLANNER@;
 const el = id => document.getElementById(id);
 const canvas = el('screen'), ctx = canvas.getContext('2d');
 const audio = el('remoteAudio');
@@ -378,10 +379,13 @@ function start() {
 
 function sendPrompt() {
   const text = el('promptInput').value.trim();
-  if (text && send(current, {type:'input.text.append', text, source:'typed', submission_id:crypto.randomUUID()})) {
-    uiLog('[USER SEND] ' + text);
-    el('promptInput').value = '';
-  }
+  if (!text) return;
+  if (PLANNER) {
+    if (!current?.ready || current.dc?.readyState !== 'open' || current.ws.readyState !== WebSocket.OPEN) return;
+    current.ws.send(JSON.stringify({kind:'submit_text', text}));
+  } else if (!send(current, {type:'input.text.append', text, source:'typed', submission_id:crypto.randomUUID()})) return;
+  uiLog('[USER SEND] ' + text);
+  el('promptInput').value = '';
 }
 
 async function overlay(action) {

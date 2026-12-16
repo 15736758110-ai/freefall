@@ -85,8 +85,22 @@ async function checkStop() {
     check(button.textContent === 'Cancel', 'Session started before session.created');
     channel.send(JSON.stringify({type:'session.created'}));
     await until(() => s.ready && !el('sendBtn').disabled, 'local session');
+    const messages = [];
+    channel.onmessage = event => messages.push(JSON.parse(event.data));
+    if (PLANNER) {
+      el('promptInput').value = '/planner pause';
+      el('sendBtn').click();
+      await until(() => el('log').textContent.includes('[PLANNER] Paused.'), 'local planner pause');
+    }
+    el('promptInput').value = 'Check the queue';
+    el('sendBtn').click();
+    await until(() => messages.length, 'typed input');
+    const [message] = messages;
+    check(message.type === 'input.text.append' && message.text === 'Check the queue'
+      && message.event_id && message.submission_id, 'Unexpected typed input');
     channel.send(JSON.stringify({type:'computer.safety.started'}));
     await until(() => el('notice').className === 'warn', 'safety warning');
+    check(messages.length === 1, 'Extra typed input');
     await disconnect(s);
     button.dispatchEvent(new MouseEvent('click', {detail:2}));
     check(!current, 'Double-clicking Stop started another session');

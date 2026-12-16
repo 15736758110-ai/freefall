@@ -239,6 +239,30 @@ chimes = true
 
 Reply text appears immediately by default. To reveal it progressively on Wayland layer-shell desktops, turn on **Settings → General → Typewriter animation** in the bar, set `typewriter = true`, or pass `--typewriter`. The toggle applies to the current overlay and future sessions. Turning it off finishes the current reply. Use `--no-typewriter` for instant replies. On X11, the GNOME Shell extension, Windows and the sandbox, replies always appear immediately. The setting leaves speech and local action results unchanged.
 
+### Advanced · strategy planner (`--planner`)
+
+The planner is **off by default** in the Rust client (including Android over ADB). Turn it on under **Settings → Planner** in the bar for the next connection, or add `--planner` for one run. Give Skydive a goal with `--prompt` or type it in the bar, `--interactive` terminal or `--ui` page.
+
+```sh
+freefall --mode linux --interactive --timeout 1800 --planner \
+  --prompt 'Play this practice match. Build a stable economy and reach the next age.' \
+  --planner-instructions 'Watch for idle workers, resource shortages and population limits.'
+```
+
+Skydive keeps acting at its usual pace. A second Codex model reviews one shared frame at the start of the task and then at most once every 15 seconds. It keeps a short working summary and sends a `[Planner]` message when priorities change. Look for `[PLANNER]` in the log. Type a correction at any time to cancel pending advice. Use `/planner pause` and `/planner resume` during the session. A request typed while paused goes only to Skydive and retires the previous goal. After completion, a block or a planner error, the next typed request starts a fresh goal.
+
+Each review uses **additional Codex quota** on the same account. The planner receives the sampled image (including anything visible in it), typed goal and updates, custom context, strategy notes, recent labels and replies, and command success/failure counts. It receives no audio or raw input events. Speech still goes to Skydive, so type any changes the planner should remember. Strategy notes go to the planner and can influence the guidance it sends.
+
+To save defaults in `config.toml`, use the following settings. Override them with `--planner-model`, `--planner-interval` (5–3600 seconds), `--planner-instructions` or `--no-planner`. Choose a vision model available to your Codex account.
+
+```toml
+[planner]
+enabled = true
+model = "gpt-6.3-astra"
+interval_seconds = 15
+instructions = "Keep track of milestones. Let Skydive handle individual actions."
+```
+
 ### Hands-free wake word (`--wake-word` and **Wake** toggle)
 
 Freefall includes an optional pure-Rust offline keyword spotter (streaming Zipformer KWS via `tract-onnx`, no external C++ runtime) so you can start and stop live voice sessions completely hands-free:
