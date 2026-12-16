@@ -99,15 +99,90 @@ impl Mode {
     }
 }
 
-/// Which Hyprland monitors a Linux session shares.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
-#[serde(rename_all = "lowercase")]
+/// Which monitor(s) a desktop session shares (Hyprland on Linux, or Windows).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Monitors {
-    /// The monitor focused when the session starts.
+    /// The monitor focused when the session starts (primary monitor on Windows).
     #[default]
     Focused,
-    /// Every active monitor, combined in its layout.
+    /// The primary monitor (Windows; falls back to focused on Linux).
+    Primary,
+    /// Every active monitor, combined in its physical layout.
     All,
+    /// A specific monitor selected by 1-based index, device/output name, or friendly name.
+    Select(String),
+}
+
+impl Monitors {
+    pub fn validate(&self) -> Result<()> {
+        if let Self::Select(selector) = self {
+            let trimmed = selector.trim();
+            ensure!(
+                !trimmed.is_empty()
+                    && trimmed.chars().count() <= 128
+                    && !trimmed.chars().any(char::is_control),
+                "Monitor selector must be non-empty single-line text up to 128 characters"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn is_primary_or_focused(&self) -> bool {
+        matches!(self, Self::Focused | Self::Primary)
+    }
+}
+
+impl std::fmt::Display for Monitors {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Focused => f.write_str("focused"),
+            Self::Primary => f.write_str("primary"),
+            Self::All => f.write_str("all"),
+            Self::Select(name) => f.write_str(name),
+        }
+    }
+}
+
+impl std::str::FromStr for Monitors {
+    type Err = anyhow::Error;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        ensure!(
+            !trimmed.is_empty()
+                && trimmed.chars().count() <= 128
+                && !trimmed.chars().any(char::is_control),
+            "Monitor selector must be non-empty single-line text up to 128 characters"
+        );
+        if trimmed.eq_ignore_ascii_case("focused") {
+            Ok(Self::Focused)
+        } else if trimmed.eq_ignore_ascii_case("primary") {
+            Ok(Self::Primary)
+        } else if trimmed.eq_ignore_ascii_case("all") {
+            Ok(Self::All)
+        } else {
+            Ok(Self::Select(trimmed.to_owned()))
+        }
+    }
+}
+
+impl Serialize for Monitors {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for Monitors {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        raw.parse().map_err(serde::de::Error::custom)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ValueEnum)]
@@ -236,8 +311,8 @@ pub struct Options {
     /// Portal input transport on GNOME and KDE Wayland (default: auto).
     #[arg(long, value_enum, value_name = "TRANSPORT")]
     portal_input: Option<PortalInputMode>,
-    /// Hyprland monitors to share (default: focused, or `monitors` in config.toml).
-    #[arg(long, value_enum, value_name = "WHICH")]
+    /// Monitors to share on Hyprland or Windows: `focused`, `primary`, `all`, or a monitor name/index.
+    #[arg(long, value_name = "WHICH")]
     monitors: Option<Monitors>,
     /// Read settings from TOML or JSON instead of $XDG_CONFIG_HOME/freefall/config.toml (fallback: session.json).
     #[arg(long, visible_alias = "config", value_name = "FILE")]
@@ -258,6 +333,8 @@ pub struct Options {
     session_overlay: Option<bool>,
     #[arg(skip)]
     session_hyprland_bindings: Option<bool>,
+    #[arg(skip)]
+    session_monitors: Option<Monitors>,
     /// Send an additional instruction on reaching the second sandbox button.
     #[arg(long, default_value = "")]
     pub steer_on_step2: String,
@@ -402,9 +479,15 @@ impl Options {
     }
 
     pub fn monitors(&self) -> Monitors {
-        self.monitors
-            .or(self.loaded_config.monitors)
+        self.session_monitors
+            .clone()
+            .or_else(|| self.monitors.clone())
+            .or_else(|| self.loaded_config.monitors.clone())
             .unwrap_or_default()
+    }
+
+    pub fn set_monitors(&mut self, monitors: Monitors) {
+        self.session_monitors = Some(monitors);
     }
 
     pub fn set_share_hyprland_bindings(&mut self, enabled: bool) {
@@ -615,6 +698,7 @@ impl Options {
                 || (self.mode == Mode::Linux && self.transport() == Transport::Rust),
             "--system-audio requires --mode linux and the native Rust transport"
         );
+        self.monitors().validate()?;
         self.wake_config().validate()?;
         if self.wake_word {
             ensure!(
@@ -1444,5 +1528,41 @@ argv = ["uname", "-sm"]
         assert_eq!(plain.context(), Some("permanent context"));
         assert!(plain.wake_word_enabled());
         assert_eq!(plain.wake_config().start_phrases, vec!["config start"]);
+    }
+
+    #[test]
+    fn monitors_parsing_round_trips_keywords_and_specific_selectors() -> Result<()> {
+        assert_eq!("focused".parse::<Monitors>()?, Monitors::Focused);
+        assert_eq!("PRIMARY".parse::<Monitors>()?, Monitors::Primary);
+        assert_eq!("All".parse::<Monitors>()?, Monitors::All);
+        assert_eq!("2".parse::<Monitors>()?, Monitors::Select("2".into()));
+        assert_eq!(
+            r" \\.\DISPLAY2 ".parse::<Monitors>()?,
+            Monitors::Select(r"\\.\DISPLAY2".into())
+        );
+        assert_eq!(
+            "Dell U2720Q".parse::<Monitors>()?,
+            Monitors::Select("Dell U2720Q".into())
+        );
+        assert!("".parse::<Monitors>().is_err());
+        assert!("   ".parse::<Monitors>().is_err());
+        assert!("bad\nline".parse::<Monitors>().is_err());
+
+        let mut opts =
+            Options::parse_from(["freefall", "--mode", "windows", "--monitors", "DISPLAY2"]);
+        assert_eq!(opts.monitors(), Monitors::Select("DISPLAY2".into()));
+        opts.set_monitors(Monitors::All);
+        assert_eq!(opts.monitors(), Monitors::All);
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        let cfg = ConfigFile {
+            monitors: Some(Monitors::Select("DISPLAY2".into())),
+            ..Default::default()
+        };
+        cfg.save_to_path(&path)?;
+        let loaded = ConfigFile::load_from_path(&path)?;
+        assert_eq!(loaded.monitors, Some(Monitors::Select("DISPLAY2".into())));
+        Ok(())
     }
 }

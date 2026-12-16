@@ -20,8 +20,8 @@ use tokio::time::sleep;
 use crate::{
     actions::Actions,
     ink::{Tone, is_drawing},
-    options::{Mode, Monitors, Options},
-    overlay::OutputTarget,
+    options::{Mode, Options},
+    overlay::{OutputTarget, WinOverlayTarget},
     protocol::Screen,
     renderer::Renderer,
     sandbox,
@@ -166,9 +166,9 @@ impl Backend {
             Mode::Linux => {
                 let compositor = current_compositor();
                 let monitors = opts.monitors();
-                if monitors == Monitors::All && compositor != Compositor::Hyprland {
+                if !monitors.is_primary_or_focused() && compositor != Compositor::Hyprland {
                     eprintln!(
-                        "[LINUX] --monitors all is only supported on Hyprland; sharing one monitor"
+                        "[LINUX] --monitors {monitors} is only supported on Hyprland; sharing one monitor"
                     );
                 }
                 #[cfg(target_os = "linux")]
@@ -178,11 +178,11 @@ impl Backend {
                         let monitor = Monitor::from_portal(compositor, &opened);
                         (monitor, opened.input)
                     } else {
-                        (Monitor::detect_with(compositor, monitors).await?, None)
+                        (Monitor::detect_with(compositor, &monitors).await?, None)
                     };
                 #[cfg(not(target_os = "linux"))]
                 let (monitor, portal_input) =
-                    (Monitor::detect_with(compositor, monitors).await?, None);
+                    (Monitor::detect_with(compositor, &monitors).await?, None);
                 let typewriter = opts.typewriter_enabled();
                 let renderer = if opts.overlay() {
                     open_linux_overlay(&monitor, opts.demo, typewriter).await?
@@ -195,12 +195,35 @@ impl Backend {
                 (screen, capture, renderer, input)
             }
             Mode::Windows => {
-                let monitor = Monitor::detect_windows().await?;
+                let monitors = opts.monitors();
+                let monitor = Monitor::detect_windows_with(&monitors).await?;
                 let renderer = if opts.overlay() {
-                    let dims = *monitor.dimensions.read().unwrap();
-                    match Renderer::windows(monitor.screen, monitor.offset, dims).await {
+                    let targets: Vec<WinOverlayTarget> = monitor
+                        .windows_overlay_targets()
+                        .into_iter()
+                        .map(|(device_name, rect, view)| WinOverlayTarget {
+                            device_name,
+                            rect,
+                            view,
+                        })
+                        .collect();
+                    let opened = if targets.len() >= 2 {
+                        Renderer::windows_outputs(monitor.screen, targets).await
+                    } else if let Some(target) = targets.into_iter().next() {
+                        Renderer::windows(monitor.screen, target).await
+                    } else {
+                        Err(anyhow::anyhow!("No Windows monitor available for overlay"))
+                    };
+                    match opened {
                         Ok(renderer) => {
-                            println!("[OVERLAY] Windows layered overlay ready");
+                            if monitor.outputs.len() >= 2 {
+                                println!(
+                                    "[OVERLAY] Windows layered overlays ready on {} monitors",
+                                    monitor.outputs.len()
+                                );
+                            } else {
+                                println!("[OVERLAY] Windows layered overlay ready");
+                            }
                             Some(renderer)
                         }
                         Err(e) => {

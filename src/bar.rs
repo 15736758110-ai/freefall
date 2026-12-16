@@ -21,7 +21,7 @@ use crate::{
     actions::{Action, Actions},
     backend::{
         Backend,
-        capture::{Compositor, current_compositor},
+        capture::{Compositor, WindowsMonitorInfo, current_compositor},
     },
     brand,
     config::{
@@ -126,6 +126,7 @@ pub enum BarAction {
         system_audio: bool,
         overlay: bool,
         hyprland_bindings: bool,
+        monitors: Monitors,
     },
     SendText(String),
     SetMic(bool),
@@ -137,7 +138,9 @@ pub enum BarAction {
         system_audio: bool,
         overlay: bool,
         hyprland_bindings: bool,
+        monitors: Monitors,
     },
+    RefreshMonitors,
     TestOverlay {
         overlay: bool,
     },
@@ -235,7 +238,7 @@ impl SettingsEditor {
             typewriter: cfg.typewriter,
             hyprland_bindings: cfg.hyprland_bindings.unwrap_or(true),
             portal_input: cfg.portal_input.unwrap_or_default(),
-            monitors: cfg.monitors.unwrap_or_default(),
+            monitors: cfg.monitors.clone().unwrap_or_default(),
             context: cfg.context.clone().unwrap_or_default(),
             mic: cfg.mic.unwrap_or(crate::config::DEFAULT_MIC),
             system_audio: cfg.system_audio.unwrap_or(false),
@@ -320,7 +323,11 @@ impl SettingsEditor {
             system_audio: merge_setting(base.system_audio, self.system_audio, false),
             overlay: merge_setting(base.overlay, self.overlay, true),
             typewriter: self.typewriter,
-            monitors: merge_setting(base.monitors, self.monitors, Monitors::default()),
+            monitors: merge_setting(
+                base.monitors.clone(),
+                self.monitors.clone(),
+                Monitors::default(),
+            ),
             hyprland_bindings: merge_setting(base.hyprland_bindings, self.hyprland_bindings, true),
             portal_input: merge_setting(
                 base.portal_input,
@@ -578,6 +585,19 @@ fn typewriter_supported_for(mode: Mode, compositor: Compositor) -> bool {
     cfg!(target_os = "linux") && mode == Mode::Linux && compositor.uses_wayland_layer_shell()
 }
 
+fn monitor_selection_matches(monitors: &Monitors, info: &WindowsMonitorInfo) -> bool {
+    matches!(
+        monitors,
+        Monitors::Select(sel)
+            if sel.trim().eq_ignore_ascii_case(&info.device_name)
+                || sel.trim().eq_ignore_ascii_case(info.short_device_name())
+                || sel.trim().eq_ignore_ascii_case(&info.display_label())
+                || (!info.friendly_name.trim().is_empty()
+                    && sel.trim().eq_ignore_ascii_case(info.friendly_name.trim()))
+                || sel.trim() == info.index.to_string()
+    )
+}
+
 #[derive(Clone, Debug)]
 enum BarEvent {
     Session(SessionEvent),
@@ -588,6 +608,8 @@ enum BarEvent {
     WakeError(String),
     /// Live microphone state of the active session; `None` when it has no microphone track.
     LiveMic(Option<bool>),
+    #[cfg(any(windows, test))]
+    WindowsMonitors(Vec<WindowsMonitorInfo>),
     #[cfg(target_os = "linux")]
     LayerShellSupport(bool),
 }
@@ -607,6 +629,8 @@ pub struct BarState {
     pub wake_ready: bool,
     pub overlay: bool,
     pub hyprland_bindings: bool,
+    pub monitors: Monitors,
+    pub windows_monitors: Vec<WindowsMonitorInfo>,
     pub status_line: String,
     pub status_tone: Tone,
     pub log_open: bool,
@@ -629,6 +653,7 @@ impl BarState {
         let wake_word = opts.wake_word_enabled();
         let overlay = opts.overlay() && opts.mode != Mode::Android;
         let hyprland_bindings = opts.share_hyprland_bindings();
+        let monitors = opts.monitors();
         let prompt_draft = opts.prompt().to_owned();
         let layer_shell_available = typewriter_supported_for(opts.mode, compositor);
         let settings = SettingsEditor::from_options(&opts);
@@ -650,6 +675,8 @@ impl BarState {
             wake_ready: false,
             overlay,
             hyprland_bindings,
+            monitors,
+            windows_monitors: Vec::new(),
             status_line,
             status_tone: Tone::Info,
             log_open: false,
@@ -671,6 +698,7 @@ impl BarState {
         let prev_system_audio = self.base_opts.system_audio();
         let prev_overlay = self.base_opts.overlay() && self.base_opts.mode != Mode::Android;
         let prev_hyprland_bindings = self.base_opts.share_hyprland_bindings();
+        let prev_monitors = self.base_opts.monitors();
         let prev_wake = self.base_opts.wake_config();
 
         self.base_opts.apply_config(cfg);
@@ -679,6 +707,7 @@ impl BarState {
         let new_system_audio = self.base_opts.system_audio();
         let new_overlay = self.base_opts.overlay() && self.base_opts.mode != Mode::Android;
         let new_hyprland_bindings = self.base_opts.share_hyprland_bindings();
+        let new_monitors = self.base_opts.monitors();
         let new_wake = self.base_opts.wake_config();
 
         if !self.is_active() {
@@ -693,6 +722,9 @@ impl BarState {
             }
             if new_hyprland_bindings != prev_hyprland_bindings {
                 self.hyprland_bindings = new_hyprland_bindings;
+            }
+            if new_monitors != prev_monitors {
+                self.monitors = new_monitors;
             }
         }
         match plan_wake_update(self.wake_word, &prev_wake, &new_wake) {
@@ -786,8 +818,87 @@ impl BarState {
         opts.set_system_audio(self.system_audio);
         opts.set_overlay(self.overlay);
         opts.set_share_hyprland_bindings(self.hyprland_bindings);
+        opts.set_monitors(self.monitors.clone());
         opts.set_prompt(prompt);
         opts
+    }
+
+    pub fn windows_monitor_matches(&self, info: &WindowsMonitorInfo) -> bool {
+        monitor_selection_matches(&self.monitors, info)
+    }
+
+    /// Cycle through Windows monitor targets: Primary -> each discovered display -> All.
+    pub fn cycle_windows_monitor(&mut self) -> BarAction {
+        let mut choices = vec![Monitors::Primary];
+        if self.windows_monitors.len() >= 2 {
+            for info in &self.windows_monitors {
+                choices.push(Monitors::Select(info.selector_value()));
+            }
+            choices.push(Monitors::All);
+        } else if self.windows_monitors.is_empty() {
+            choices.push(Monitors::All);
+        }
+        let current_idx = if self.monitors.is_primary_or_focused() {
+            Some(0)
+        } else if self.monitors == Monitors::All {
+            choices.iter().position(|c| *c == Monitors::All)
+        } else {
+            self.windows_monitors
+                .iter()
+                .position(|info| self.windows_monitor_matches(info))
+                .map(|i| i + 1)
+        };
+        let next = match current_idx {
+            Some(idx) => choices[(idx + 1) % choices.len()].clone(),
+            None => Monitors::Primary,
+        };
+        self.monitors = next;
+        BarAction::UpdatePrefs {
+            system_audio: self.system_audio,
+            overlay: self.overlay,
+            hyprland_bindings: self.hyprland_bindings,
+            monitors: self.monitors.clone(),
+        }
+    }
+
+    pub fn windows_monitor_chip_label(&self) -> String {
+        match &self.monitors {
+            Monitors::Focused | Monitors::Primary => "Monitor: Primary".to_owned(),
+            Monitors::All => {
+                if self.windows_monitors.len() >= 2 {
+                    format!("Monitors: All ({})", self.windows_monitors.len())
+                } else {
+                    "Monitors: All".to_owned()
+                }
+            }
+            Monitors::Select(sel) => {
+                if let Some(info) = self
+                    .windows_monitors
+                    .iter()
+                    .find(|info| self.windows_monitor_matches(info))
+                {
+                    format!("Monitor: #{} {}", info.index, info.short_device_name())
+                } else {
+                    format!("Monitor: {sel}")
+                }
+            }
+        }
+    }
+
+    pub fn windows_monitor_hint(&self) -> String {
+        if self.windows_monitors.is_empty() {
+            "Click to switch between Primary and All monitors for the next Connect (configure specific displays in Settings)".to_owned()
+        } else {
+            let list = self
+                .windows_monitors
+                .iter()
+                .map(WindowsMonitorInfo::summary)
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "Click to cycle Windows display target for the next Connect.\nAvailable displays:\n{list}"
+            )
+        }
     }
 
     /// Handle submitting the prompt input box.
@@ -846,6 +957,7 @@ impl BarState {
             system_audio: self.system_audio,
             overlay: self.overlay,
             hyprland_bindings: self.hyprland_bindings,
+            monitors: self.monitors.clone(),
         })
     }
 
@@ -961,6 +1073,10 @@ impl BarState {
                 self.push_log(LogKind::Status, text);
             }
             BarEvent::LiveMic(mic) => self.live_mic = mic,
+            #[cfg(any(windows, test))]
+            BarEvent::WindowsMonitors(monitors) => {
+                self.windows_monitors = monitors;
+            }
             BarEvent::WakeError(err) => {
                 self.wake_word = false;
                 self.wake_ready = false;
@@ -1041,6 +1157,7 @@ fn start_session(
     system_audio: bool,
     overlay: bool,
     hyprland_bindings: bool,
+    monitors: &Monitors,
     events: &mpsc::UnboundedSender<BarEvent>,
     repaint: &Arc<Mutex<Option<egui::Context>>>,
     state_notify: &mpsc::UnboundedSender<ConnectionState>,
@@ -1050,6 +1167,7 @@ fn start_session(
     session_opts.set_system_audio(system_audio);
     session_opts.set_overlay(overlay);
     session_opts.set_share_hyprland_bindings(hyprland_bindings);
+    session_opts.set_monitors(monitors.clone());
     session_opts.set_prompt(prompt);
 
     #[cfg(not(windows))]
@@ -1162,6 +1280,7 @@ fn spawn_driver(
         let mut pref_overlay = base_opts.overlay() && base_opts.mode != Mode::Android;
         let mut pref_system_audio = base_opts.system_audio();
         let mut pref_hyprland_bindings = base_opts.share_hyprland_bindings();
+        let mut pref_monitors = base_opts.monitors();
 
         if base_opts.wake_word_enabled() {
             wake = Some(WakeHandle::start(
@@ -1169,6 +1288,16 @@ fn spawn_driver(
                 WakePhase::Standby,
                 wake_tx.clone(),
             ));
+        }
+
+        #[cfg(windows)]
+        if base_opts.mode == Mode::Windows {
+            let (tx, wake_ui) = (events.clone(), repaint.clone());
+            tokio::spawn(async move {
+                if let Ok(list) = crate::backend::capture::Monitor::list_windows().await {
+                    emit(&tx, &wake_ui, BarEvent::WindowsMonitors(list));
+                }
+            });
         }
 
         #[cfg(target_os = "linux")]
@@ -1268,6 +1397,7 @@ fn spawn_driver(
                                     pref_system_audio,
                                     pref_overlay,
                                     pref_hyprland_bindings,
+                                    &pref_monitors,
                                     &events,
                                     &repaint,
                                     &state_tx,
@@ -1319,10 +1449,12 @@ fn spawn_driver(
                             system_audio,
                             overlay,
                             hyprland_bindings,
+                            monitors,
                         } => {
                             pref_system_audio = system_audio;
                             pref_overlay = overlay;
                             pref_hyprland_bindings = hyprland_bindings;
+                            pref_monitors = monitors.clone();
                             stop_active(&mut active).await;
                             drop_preview(&mut preview).await;
                             if let Some(w) = &wake {
@@ -1336,6 +1468,7 @@ fn spawn_driver(
                                 system_audio,
                                 overlay,
                                 hyprland_bindings,
+                                &monitors,
                                 &events,
                                 &repaint,
                                 &state_tx,
@@ -1409,6 +1542,7 @@ fn spawn_driver(
                                 base_opts.overlay() && base_opts.mode != Mode::Android;
                             let prev_system_audio = base_opts.system_audio();
                             let prev_hyprland_bindings = base_opts.share_hyprland_bindings();
+                            let prev_monitors = base_opts.monitors();
                             let prev_wake = wake_cfg.clone();
                             #[cfg(target_os = "linux")]
                             let old_typewriter = base_opts.typewriter_enabled();
@@ -1432,6 +1566,7 @@ fn spawn_driver(
                                 base_opts.overlay() && base_opts.mode != Mode::Android;
                             let new_system_audio = base_opts.system_audio();
                             let new_hyprland_bindings = base_opts.share_hyprland_bindings();
+                            let new_monitors = base_opts.monitors();
                             wake_cfg = base_opts.wake_config();
 
                             if active.is_none() {
@@ -1443,6 +1578,10 @@ fn spawn_driver(
                                 }
                                 if new_hyprland_bindings != prev_hyprland_bindings {
                                     pref_hyprland_bindings = new_hyprland_bindings;
+                                }
+                                if new_monitors != prev_monitors {
+                                    pref_monitors = new_monitors;
+                                    drop_preview(&mut preview).await;
                                 }
                             }
                             match plan_wake_update(wake.is_some(), &prev_wake, &wake_cfg) {
@@ -1478,10 +1617,31 @@ fn spawn_driver(
                             system_audio,
                             overlay,
                             hyprland_bindings,
+                            monitors,
                         } => {
                             pref_system_audio = system_audio;
                             pref_overlay = overlay;
                             pref_hyprland_bindings = hyprland_bindings;
+                            if pref_monitors != monitors {
+                                pref_monitors = monitors;
+                                drop_preview(&mut preview).await;
+                            }
+                        }
+                        BarAction::RefreshMonitors => {
+                            #[cfg(windows)]
+                            {
+                                let (tx, wake_ui) = (events.clone(), repaint.clone());
+                                tokio::spawn(async move {
+                                    match crate::backend::capture::Monitor::list_windows().await {
+                                        Ok(list) => emit(&tx, &wake_ui, BarEvent::WindowsMonitors(list)),
+                                        Err(e) => emit_session(
+                                            &tx,
+                                            &wake_ui,
+                                            SessionEvent::Log(format!("Monitor refresh failed: {e:#}")),
+                                        ),
+                                    }
+                                });
+                            }
                         }
                         BarAction::TestOverlay { overlay } => {
                             if !overlay {
@@ -1505,6 +1665,7 @@ fn spawn_driver(
                             if preview.is_none() {
                                 let mut preview_opts = base_opts.clone();
                                 preview_opts.set_overlay(overlay);
+                                preview_opts.set_monitors(pref_monitors.clone());
                                 match demo::open_preview_renderer(&preview_opts).await {
                                     Ok((renderer, screen, true)) => {
                                         emit_session(&events, &repaint, SessionEvent::Log("Desktop overlay ready".into()));
@@ -1906,11 +2067,28 @@ impl BarApp {
                 );
                 prefs_changed |= shortcuts_btn.clicked();
             }
+            if self.state.base_opts.mode == Mode::Windows {
+                let label = self.state.windows_monitor_chip_label();
+                let hint = self.state.windows_monitor_hint();
+                let tint = if self.state.monitors.is_primary_or_focused() {
+                    p.off_tint()
+                } else {
+                    p.accent_tint()
+                };
+                if button(ui, &label, tint, Lead::None, !session_running, ButtonSpec::CHIP)
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    let action = self.state.cycle_windows_monitor();
+                    self.dispatch(action);
+                }
+            }
             if prefs_changed {
                 self.dispatch(BarAction::UpdatePrefs {
                     system_audio: self.state.system_audio,
                     overlay: self.state.overlay,
                     hyprland_bindings: self.state.hyprland_bindings,
+                    monitors: self.state.monitors.clone(),
                 });
             }
 
@@ -2054,6 +2232,7 @@ impl BarApp {
         let mut save_immediate = false;
         let mut mark_debounced = false;
         let mut trigger_reload = false;
+        let mut trigger_refresh_monitors = false;
 
         Frame::new()
             .fill(p.log_bg)
@@ -2154,6 +2333,7 @@ impl BarApp {
                                     &p,
                                     &mut save_immediate,
                                     &mut mark_debounced,
+                                    &mut trigger_refresh_monitors,
                                 );
                             }
                             SettingsTab::Audio => {
@@ -2174,6 +2354,9 @@ impl BarApp {
                     });
             });
 
+        if trigger_refresh_monitors {
+            self.dispatch(BarAction::RefreshMonitors);
+        }
         if trigger_reload {
             let reload_path = self.state.base_opts.resolve_reload_path();
             if let Some(cfg) = self.state.settings.reload_from_path(reload_path) {
@@ -2193,8 +2376,11 @@ impl BarApp {
         p: &Palette,
         save_immediate: &mut bool,
         mark_debounced: &mut bool,
+        trigger_refresh_monitors: &mut bool,
     ) {
         let typewriter_supported = self.state.typewriter_supported();
+        let is_windows_mode = self.state.base_opts.mode == Mode::Windows;
+        let windows_monitors = self.state.windows_monitors.clone();
         let s = &mut self.state.settings;
 
         // Theme + Reasoning effort
@@ -2353,35 +2539,132 @@ impl BarApp {
         });
 
         #[cfg(target_os = "linux")]
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Hyprland monitors").size(12.0).color(p.muted));
-            for (mode, label, hint) in [
-                (
-                    Monitors::Focused,
-                    "focused",
-                    "Share the monitor focused when the session starts",
-                ),
-                (
-                    Monitors::All,
-                    "all",
-                    "Share every active monitor as one image in its layout",
-                ),
-            ] {
-                let tint = if s.monitors == mode {
+        if !is_windows_mode {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Hyprland monitors").size(12.0).color(p.muted));
+                for (mode, label, hint) in [
+                    (
+                        Monitors::Focused,
+                        "focused",
+                        "Share the monitor focused when the session starts",
+                    ),
+                    (
+                        Monitors::All,
+                        "all",
+                        "Share every active monitor as one image in its layout",
+                    ),
+                ] {
+                    let tint = if s.monitors == mode {
+                        p.accent_tint()
+                    } else {
+                        p.off_tint()
+                    };
+                    if button(ui, label, tint, Lead::None, true, ButtonSpec::CHIP)
+                        .on_hover_text(hint)
+                        .clicked()
+                        && s.monitors != mode
+                    {
+                        s.monitors = mode;
+                        *save_immediate = true;
+                    }
+                }
+            });
+        }
+
+        if cfg!(windows) || is_windows_mode {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Windows monitors").size(12.0).color(p.muted));
+                let primary_active = s.monitors.is_primary_or_focused();
+                let primary_tint = if primary_active {
                     p.accent_tint()
                 } else {
                     p.off_tint()
                 };
-                if button(ui, label, tint, Lead::None, true, ButtonSpec::CHIP)
-                    .on_hover_text(hint)
-                    .clicked()
-                    && s.monitors != mode
+                if button(
+                    ui,
+                    "primary",
+                    primary_tint,
+                    Lead::None,
+                    true,
+                    ButtonSpec::CHIP,
+                )
+                .on_hover_text("Share the primary Windows monitor")
+                .clicked()
+                    && !primary_active
                 {
-                    s.monitors = mode;
+                    s.monitors = Monitors::Primary;
                     *save_immediate = true;
                 }
-            }
-        });
+
+                let all_active = s.monitors == Monitors::All;
+                let all_tint = if all_active {
+                    p.accent_tint()
+                } else {
+                    p.off_tint()
+                };
+                if button(ui, "all", all_tint, Lead::None, true, ButtonSpec::CHIP)
+                    .on_hover_text(
+                        "Share every active Windows monitor as one image in its physical layout",
+                    )
+                    .clicked()
+                    && !all_active
+                {
+                    s.monitors = Monitors::All;
+                    *save_immediate = true;
+                }
+
+                let mut matched_selected = false;
+                for info in &windows_monitors {
+                    let sel = Monitors::Select(info.selector_value());
+                    let active = monitor_selection_matches(&s.monitors, info);
+                    matched_selected |= active;
+                    let tint = if active {
+                        p.accent_tint()
+                    } else {
+                        p.off_tint()
+                    };
+                    let chip_label = format!("#{} {}", info.index, info.short_device_name());
+                    if button(ui, &chip_label, tint, Lead::None, true, ButtonSpec::CHIP)
+                        .on_hover_text(info.summary())
+                        .clicked()
+                        && !active
+                    {
+                        s.monitors = sel;
+                        *save_immediate = true;
+                    }
+                }
+
+                if let Monitors::Select(custom) = &s.monitors
+                    && !matched_selected
+                {
+                    let _ = button(
+                        ui,
+                        custom,
+                        p.accent_tint(),
+                        Lead::None,
+                        true,
+                        ButtonSpec::CHIP,
+                    )
+                    .on_hover_text("Configured monitor selector (not currently connected)");
+                }
+
+                if button(
+                    ui,
+                    "Refresh",
+                    p.ghost_tint(),
+                    Lead::None,
+                    true,
+                    ButtonSpec::GHOST,
+                )
+                .on_hover_text("Re-enumerate connected Windows displays")
+                .clicked()
+                {
+                    *trigger_refresh_monitors = true;
+                }
+            });
+        } else {
+            let _ = (&windows_monitors, &trigger_refresh_monitors);
+        }
 
         // Session context
         ui.label(RichText::new("Session context").size(12.0).color(p.muted));
@@ -3579,6 +3862,7 @@ mod tests {
                 system_audio: false,
                 overlay: true,
                 hyprland_bindings: true,
+                monitors: Monitors::Focused,
             })
         );
         assert!(state.prompt_draft.is_empty());
@@ -3755,6 +4039,7 @@ mod tests {
                 system_audio: false,
                 overlay: true,
                 hyprland_bindings: true,
+                monitors: Monitors::Focused,
             })
         );
         assert_eq!(with_auto.connection, ConnectionState::Connecting);
@@ -4443,6 +4728,70 @@ mod tests {
         state.apply_saved_config(&saved);
         assert!(state.overlay);
         assert!(state.session_options(None).overlay());
+        Ok(())
+    }
+
+    #[test]
+    fn windows_bar_cycles_monitors_and_syncs_settings() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut opts = Options::parse_from(["freefall", "--mode", "windows", "--bar"]);
+        opts.load_session_config_in(Some(dir.path()))?;
+        let mut state = BarState::new(opts);
+        assert_eq!(state.windows_monitor_chip_label(), "Monitor: Primary");
+
+        state.apply_bar_event(BarEvent::WindowsMonitors(vec![
+            WindowsMonitorInfo {
+                index: 1,
+                id: 1,
+                device_name: r"\\.\DISPLAY1".into(),
+                friendly_name: "Dell U2720Q".into(),
+                rect: (0, 0, 3840, 2160),
+                scale_percent: 150,
+                is_primary: true,
+            },
+            WindowsMonitorInfo {
+                index: 2,
+                id: 2,
+                device_name: r"\\.\DISPLAY2".into(),
+                friendly_name: "LG UltraGear".into(),
+                rect: (-1920, 540, 1920, 1080),
+                scale_percent: 100,
+                is_primary: false,
+            },
+        ]));
+
+        // Cycle: Primary -> DISPLAY1 -> DISPLAY2 -> All -> Primary.
+        let _ = state.cycle_windows_monitor();
+        assert_eq!(state.monitors, Monitors::Select("DISPLAY1".into()));
+        assert_eq!(state.windows_monitor_chip_label(), "Monitor: #1 DISPLAY1");
+
+        let _ = state.cycle_windows_monitor();
+        assert_eq!(state.monitors, Monitors::Select("DISPLAY2".into()));
+        assert_eq!(state.windows_monitor_chip_label(), "Monitor: #2 DISPLAY2");
+        assert_eq!(
+            state.session_options(None).monitors(),
+            Monitors::Select("DISPLAY2".into())
+        );
+
+        let _ = state.cycle_windows_monitor();
+        assert_eq!(state.monitors, Monitors::All);
+        assert_eq!(state.windows_monitor_chip_label(), "Monitors: All (2)");
+
+        let _ = state.cycle_windows_monitor();
+        assert_eq!(state.monitors, Monitors::Primary);
+
+        // Saving monitors in Settings persists to config.toml and updates idle BarState.
+        state.settings.monitors = Monitors::Select("DISPLAY2".into());
+        let saved = state.settings.save_now().expect("save monitors");
+        state.apply_saved_config(&saved);
+        assert_eq!(state.monitors, Monitors::Select("DISPLAY2".into()));
+        assert_eq!(
+            state.connect_action().map(|a| match a {
+                BarAction::Connect { monitors, .. } => monitors,
+                other => panic!("unexpected action: {other:?}"),
+            }),
+            Some(Monitors::Select("DISPLAY2".into()))
+        );
         Ok(())
     }
 }

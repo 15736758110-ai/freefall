@@ -14,6 +14,78 @@ pub enum OutputTarget {
     },
 }
 
+#[cfg(any(windows, test))]
+pub(crate) const MAX_OVERLAY_PIXELS: u64 = 64 * 1024 * 1024;
+
+#[cfg(any(windows, test))]
+type OverlayMonitorRect = (String, (i32, i32, u32, u32), bool);
+
+/// Target physical monitor rectangle and optional video crop for a Windows overlay window.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WinOverlayTarget {
+    pub device_name: Option<String>,
+    pub rect: (i32, i32, u32, u32),
+    pub view: Option<crate::ink::View>,
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn validate_overlay_rect(rect: (i32, i32, u32, u32)) -> bool {
+    let (_, _, width, height) = rect;
+    width > 0
+        && height > 0
+        && i32::try_from(width).is_ok()
+        && i32::try_from(height).is_ok()
+        && u64::from(width) * u64::from(height) <= MAX_OVERLAY_PIXELS
+}
+
+/// Choose the updated physical rect for a Windows overlay after `WM_DISPLAYCHANGE`.
+///
+/// Matches by `device_name` first. In single-monitor mode (`allow_primary_fallback = true`),
+/// falls back to the monitor containing the previous center, then primary, then first valid.
+/// In multi-monitor mode (`allow_primary_fallback = false`), a missing named display returns
+/// `None` so its window hides cleanly instead of colliding with another monitor's overlay.
+#[cfg(any(windows, test))]
+pub(crate) fn reconcile_windows_overlay_rect(
+    device_name: Option<&str>,
+    current_rect: (i32, i32, u32, u32),
+    allow_primary_fallback: bool,
+    available: &[OverlayMonitorRect],
+) -> Option<(i32, i32, u32, u32)> {
+    let valid: Vec<_> = available
+        .iter()
+        .filter(|(_, rect, _)| validate_overlay_rect(*rect))
+        .collect();
+    if let Some(name) = device_name
+        && let Some((_, rect, _)) = valid
+            .iter()
+            .find(|(cand, _, _)| cand.eq_ignore_ascii_case(name))
+    {
+        return Some(*rect);
+    }
+    if device_name.is_none() || allow_primary_fallback {
+        let (x, y, w, h) = current_rect;
+        let cx = i64::from(x) + i64::from(w / 2);
+        let cy = i64::from(y) + i64::from(h / 2);
+        if let Some((_, rect, _)) = valid.iter().find(|(_, (mx, my, mw, mh), _)| {
+            cx >= i64::from(*mx)
+                && cy >= i64::from(*my)
+                && cx < i64::from(*mx) + i64::from(*mw)
+                && cy < i64::from(*my) + i64::from(*mh)
+        }) {
+            return Some(*rect);
+        }
+    }
+    if allow_primary_fallback {
+        valid
+            .iter()
+            .find(|(_, _, primary)| *primary)
+            .or_else(|| valid.first())
+            .map(|(_, rect, _)| *rect)
+    } else {
+        None
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub use linux::{Overlay, WaylandOutputs, layer_shell_version};
 
@@ -964,21 +1036,24 @@ mod windows_overlay {
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-            HTTRANSPARENT, HWND_TOPMOST, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-            SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
-            TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_CLOSE, WM_DESTROY,
+            HTTRANSPARENT, HWND_TOPMOST, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
+            PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_HIDEWINDOW,
+            SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
+            UpdateLayeredWindow, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
             WM_NCHITTEST, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
             WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
         },
     };
 
+    use super::{WinOverlayTarget, reconcile_windows_overlay_rect, validate_overlay_rect};
     use crate::{
-        ink::{Ink, pixmap_to_bgra_in_place},
+        ink::{Ink, View, pixmap_to_bgra_in_place},
         protocol::Screen,
         renderer::Request,
     };
 
     const WM_FREEFALL_REQUEST: u32 = WM_APP + 1;
+    const WM_FREEFALL_DISPLAY_CHANGE: u32 = WM_APP + 2;
 
     fn wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -992,6 +1067,12 @@ mod windows_overlay {
     ) -> LRESULT {
         match msg {
             WM_NCHITTEST => HTTRANSPARENT as LRESULT,
+            WM_DISPLAYCHANGE | WM_DPICHANGED => {
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_FREEFALL_DISPLAY_CHANGE, 0, 0);
+                }
+                0
+            }
             WM_CLOSE => {
                 unsafe {
                     DestroyWindow(hwnd);
@@ -1010,17 +1091,20 @@ mod windows_overlay {
 
     pub struct WinOverlay {
         hwnd: HWND,
+        device_name: Option<String>,
         offset: (i32, i32),
         dimensions: (u32, u32),
+        view: Option<View>,
         ink: Ink,
         visible: bool,
+        display_available: bool,
     }
 
     impl WinOverlay {
-        pub fn open(screen: Screen, offset: (i32, i32), dimensions: (u32, u32)) -> Result<Self> {
-            let (width, height) = dimensions;
+        pub fn open(screen: Screen, target: WinOverlayTarget) -> Result<Self> {
+            let (x, y, width, height) = target.rect;
             ensure!(
-                width > 0 && height > 0 && u64::from(width) * u64::from(height) <= 64 * 1024 * 1024,
+                validate_overlay_rect(target.rect),
                 "Invalid Windows overlay dimensions"
             );
             let class_name = wide_null("FreefallOverlayWindow");
@@ -1050,8 +1134,8 @@ mod windows_overlay {
                     class_name.as_ptr(),
                     title.as_ptr(),
                     WS_POPUP,
-                    offset.0,
-                    offset.1,
+                    x,
+                    y,
                     width as i32,
                     height as i32,
                     ptr::null_mut(),
@@ -1069,8 +1153,8 @@ mod windows_overlay {
                 SetWindowPos(
                     hwnd,
                     HWND_TOPMOST,
-                    offset.0,
-                    offset.1,
+                    x,
+                    y,
                     width as i32,
                     height as i32,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -1079,17 +1163,80 @@ mod windows_overlay {
             };
             let mut overlay = Self {
                 hwnd,
-                offset,
-                dimensions,
+                device_name: target.device_name,
+                offset: (x, y),
+                dimensions: (width, height),
+                view: target.view,
                 ink: Ink::new(screen.width, screen.height),
                 visible: true,
+                display_available: true,
             };
             overlay.redraw()?;
             Ok(overlay)
         }
 
+        fn handle_display_change(&mut self) {
+            let available: Vec<_> = match crate::backend::capture::Monitor::list_windows_sync() {
+                Ok(list) => list
+                    .into_iter()
+                    .map(|m| (m.device_name, m.rect, m.is_primary))
+                    .collect(),
+                Err(e) => {
+                    eprintln!("[OVERLAY] Display change probe failed: {e:#}");
+                    Vec::new()
+                }
+            };
+            let current_rect = (
+                self.offset.0,
+                self.offset.1,
+                self.dimensions.0,
+                self.dimensions.1,
+            );
+            let allow_primary_fallback = self.view.is_none();
+            match reconcile_windows_overlay_rect(
+                self.device_name.as_deref(),
+                current_rect,
+                allow_primary_fallback,
+                &available,
+            ) {
+                Some((x, y, width, height)) => {
+                    self.offset = (x, y);
+                    self.dimensions = (width, height);
+                    self.display_available = true;
+                    let flags = SWP_NOACTIVATE
+                        | if self.visible {
+                            SWP_SHOWWINDOW
+                        } else {
+                            SWP_HIDEWINDOW
+                        };
+                    unsafe {
+                        SetWindowPos(
+                            self.hwnd,
+                            HWND_TOPMOST,
+                            x,
+                            y,
+                            width as i32,
+                            height as i32,
+                            flags,
+                        );
+                    }
+                    if self.visible
+                        && let Err(e) = self.redraw()
+                    {
+                        eprintln!("[OVERLAY] Redraw after display change failed: {e:#}");
+                    }
+                }
+                None => {
+                    self.display_available = false;
+                    unsafe {
+                        ShowWindow(self.hwnd, SW_HIDE);
+                    }
+                }
+            }
+        }
+
         fn redraw_ink(&mut self) -> Result<()> {
-            if self.visible {
+            if self.visible && self.display_available {
                 self.redraw()?;
             }
             Ok(())
@@ -1097,6 +1244,13 @@ mod windows_overlay {
 
         fn set_visible(&mut self, visible: bool) -> Result<()> {
             if self.visible == visible {
+                return Ok(());
+            }
+            self.visible = visible;
+            if !self.display_available {
+                unsafe {
+                    ShowWindow(self.hwnd, SW_HIDE);
+                }
                 return Ok(());
             }
             if visible {
@@ -1109,17 +1263,25 @@ mod windows_overlay {
                     ShowWindow(self.hwnd, SW_HIDE);
                 }
             }
-            self.visible = visible;
             Ok(())
         }
 
         fn redraw(&mut self) -> Result<()> {
+            let rect = (
+                self.offset.0,
+                self.offset.1,
+                self.dimensions.0,
+                self.dimensions.1,
+            );
+            if !self.display_available || !validate_overlay_rect(rect) {
+                return Ok(());
+            }
             let (width, height) = self.dimensions;
             let (w, h) = (width as i32, height as i32);
             let mut pixmap =
                 Pixmap::new(width, height).context("Failed to allocate overlay buffer")?;
             if !self.ink.is_empty() {
-                self.ink.paint(&mut pixmap, w, h)?;
+                self.ink.paint_view(&mut pixmap, w, h, self.view)?;
                 pixmap_to_bgra_in_place(&mut pixmap);
             }
             let bgra = pixmap.data();
@@ -1216,6 +1378,19 @@ mod windows_overlay {
                     if status <= 0 {
                         break;
                     }
+                    if msg.message == WM_FREEFALL_DISPLAY_CHANGE {
+                        let mut extra: MSG = zeroed();
+                        while PeekMessageW(
+                            &mut extra,
+                            self.hwnd,
+                            WM_FREEFALL_DISPLAY_CHANGE,
+                            WM_FREEFALL_DISPLAY_CHANGE,
+                            PM_REMOVE,
+                        ) != 0
+                        {}
+                        self.handle_display_change();
+                        continue;
+                    }
                     if msg.message == WM_FREEFALL_REQUEST {
                         while let Ok(request) = rx.try_recv() {
                             match request {
@@ -1237,10 +1412,15 @@ mod windows_overlay {
                                     self.ink.reset();
                                     let was_visible = self.visible;
                                     self.visible = true;
-                                    let result = self.redraw();
-                                    if result.is_ok() && !was_visible {
-                                        ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                                    }
+                                    let result = if self.display_available {
+                                        let r = self.redraw();
+                                        if r.is_ok() && !was_visible {
+                                            ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                                        }
+                                        r
+                                    } else {
+                                        Ok(())
+                                    };
                                     let _ = reply.send(result);
                                 }
                                 Request::Frame(reply) => {
@@ -1257,5 +1437,89 @@ mod windows_overlay {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod windows_overlay_tests {
+    use super::*;
+
+    #[test]
+    fn overlay_rect_validation_rejects_empty_and_oversized_rects() {
+        assert!(validate_overlay_rect((0, 0, 1920, 1080)));
+        assert!(validate_overlay_rect((-1920, -1080, 3840, 2160)));
+        assert!(!validate_overlay_rect((0, 0, 0, 1080)));
+        assert!(!validate_overlay_rect((0, 0, 1920, 0)));
+        assert!(!validate_overlay_rect((0, 0, 16_384, 16_384)));
+        assert!(!validate_overlay_rect((0, 0, u32::MAX, 1)));
+    }
+
+    #[test]
+    fn display_change_reconciliation_tracks_device_resize_move_disconnect_and_reconnect() {
+        let monitors = vec![
+            (r"\\.\DISPLAY1".to_owned(), (0, 0, 2560, 1440), true),
+            (r"\\.\DISPLAY2".to_owned(), (-1920, 180, 1920, 1080), false),
+        ];
+
+        // Exact device match tracks moved + resized monitor.
+        let moved = vec![
+            (r"\\.\DISPLAY1".to_owned(), (0, 0, 2560, 1440), true),
+            (r"\\.\DISPLAY2".to_owned(), (-2560, 0, 2560, 1440), false),
+        ];
+        assert_eq!(
+            reconcile_windows_overlay_rect(
+                Some(r"\\.\DISPLAY2"),
+                (-1920, 180, 1920, 1080),
+                true,
+                &moved,
+            ),
+            Some((-2560, 0, 2560, 1440))
+        );
+
+        // Single-monitor mode falls back to primary if the selected display disconnects.
+        let primary_only = vec![(r"\\.\DISPLAY1".to_owned(), (0, 0, 2560, 1440), true)];
+        assert_eq!(
+            reconcile_windows_overlay_rect(
+                Some(r"\\.\DISPLAY2"),
+                (-1920, 180, 1920, 1080),
+                true,
+                &primary_only,
+            ),
+            Some((0, 0, 2560, 1440))
+        );
+
+        // Multi-monitor mode hides the disconnected monitor instead of colliding with primary.
+        assert_eq!(
+            reconcile_windows_overlay_rect(
+                Some(r"\\.\DISPLAY2"),
+                (-1920, 180, 1920, 1080),
+                false,
+                &primary_only,
+            ),
+            None
+        );
+
+        // Reconnect restores the multi-monitor overlay cleanly.
+        assert_eq!(
+            reconcile_windows_overlay_rect(
+                Some(r"\\.\DISPLAY2"),
+                (-1920, 180, 1920, 1080),
+                false,
+                &monitors,
+            ),
+            Some((-1920, 180, 1920, 1080))
+        );
+
+        // Transient invalid 0x0 monitor dimensions during sleep/RDP switch return None safely.
+        let transient_zero = vec![(r"\\.\DISPLAY1".to_owned(), (0, 0, 0, 0), true)];
+        assert_eq!(
+            reconcile_windows_overlay_rect(
+                Some(r"\\.\DISPLAY1"),
+                (0, 0, 2560, 1440),
+                true,
+                &transient_zero,
+            ),
+            None
+        );
     }
 }
