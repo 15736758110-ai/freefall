@@ -109,44 +109,87 @@ impl BarApp {
         let p = self.palette;
         let layout =
             crate::backend::x11::Layout::resolve(&self.state.outputs, &self.state.monitors);
-        Frame::new().fill(p.log_bg).stroke(Stroke::new(1.,p.border)).corner_radius(10)
-            .inner_margin(Margin::symmetric(12,9)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 18.;
-                ui.checkbox(&mut prefs.visible, "Floating replies").on_hover_text("When hidden, replies are still available in Log");
-                ui.add_enabled_ui(prefs.visible, |ui| {
-                    ui.checkbox(&mut prefs.auto_hide, "Auto-hide").on_hover_text("Fold to the logo after reading. Hover to reveal.");
-                });
-
-            });
-            ui.add_enabled_ui(prefs.visible, |ui| {
+        Frame::new()
+            .fill(p.log_bg)
+            .stroke(Stroke::new(1., p.border))
+            .corner_radius(10)
+            .inner_margin(Margin::symmetric(12, 9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Show on").size(12.).color(p.muted));
-                    let available = layout.as_ref().ok().map(|l| l.regions.as_slice()).unwrap_or_default();
-                    let selected = prefs.output.as_deref().filter(|name| available.iter().any(|o| o.name == *name));
-                    let label = if available.len() == 1 { &available[0].name } else {selected.unwrap_or("Follow pointer")};
-                    egui::ComboBox::from_id_salt("reply_output").width(150.).height(98.).truncate().selected_text(label).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut prefs.output,None,"Follow pointer");
-                        for output in available {
-                            ui.selectable_value(&mut prefs.output,Some(output.name.clone()),&output.name);
-                        }
-                    }).response.on_hover_text("Follow the pointer when a reply arrives, or pin replies to a shared display");
-                    ui.label(RichText::new("Position").size(12.).color(p.muted));
-                    egui::ComboBox::from_id_salt("reply_position").width(88.).selected_text(match prefs.placement {
-                        Placement::Top => "Top", Placement::Bottom => "Bottom", Placement::Custom(_,_) => "Custom"
-                    }).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut prefs.placement,Placement::Top,"Top");
-                        ui.selectable_value(&mut prefs.placement,Placement::Bottom,"Bottom");
-                    });
-                    ui.label(RichText::new("Text").size(12.).color(p.muted));
-                    egui::ComboBox::from_id_salt("reply_font").width(78.).selected_text(format!("{} px",prefs.size)).show_ui(ui, |ui| {
-                        for n in [14,17,20,23] {ui.selectable_value(&mut prefs.size,n,format!("{n} px"));}
+                    ui.spacing_mut().item_spacing.x = 18.;
+                    ui.checkbox(&mut prefs.visible, "Floating replies")
+                        .on_hover_text("When hidden, replies are still available in Log");
+                    ui.add_enabled_ui(prefs.visible, |ui| {
+                        ui.checkbox(&mut prefs.auto_hide, "Auto-hide")
+                            .on_hover_text("Fold to the logo after reading. Hover to reveal.");
                     });
                 });
+                ui.add_enabled_ui(prefs.visible, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Show on").size(12.).color(p.muted));
+                        let available = layout
+                            .as_ref()
+                            .ok()
+                            .map(|l| l.regions.as_slice())
+                            .unwrap_or_default();
+                        let selected = prefs.output.as_deref()
+                            .filter(|name| available.iter().any(|o| o.name == *name));
+                        let label = if available.len() == 1 {
+                            &available[0].name
+                        } else {
+                            selected.unwrap_or("Follow pointer")
+                        };
+                        egui::ComboBox::from_id_salt("reply_output")
+                            .width(150.)
+                            .height(98.)
+                            .truncate()
+                            .selected_text(label)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut prefs.output, None, "Follow pointer");
+                                for output in available {
+                                    ui.selectable_value(
+                                        &mut prefs.output,
+                                        Some(output.name.clone()),
+                                        &output.name,
+                                    );
+                                }
+                            })
+                            .response
+                            .on_hover_text(
+                                "Follow the pointer when a reply arrives, or pin replies to a shared display",
+                            );
+                        ui.label(RichText::new("Position").size(12.).color(p.muted));
+                        egui::ComboBox::from_id_salt("reply_position")
+                            .width(88.)
+                            .selected_text(match prefs.placement {
+                                Placement::Top => "Top",
+                                Placement::Bottom => "Bottom",
+                                Placement::Custom(_, _) => "Custom",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut prefs.placement, Placement::Top, "Top");
+                                ui.selectable_value(&mut prefs.placement, Placement::Bottom, "Bottom");
+                            });
+                        ui.label(RichText::new("Text").size(12.).color(p.muted));
+                        egui::ComboBox::from_id_salt("reply_font")
+                            .width(78.)
+                            .selected_text(format!("{} px", prefs.size))
+                            .show_ui(ui, |ui| {
+                                for n in [14, 17, 20, 23] {
+                                    ui.selectable_value(&mut prefs.size, n, format!("{n} px"));
+                                }
+                            });
+                    });
+                });
+                ui.label(
+                    RichText::new(
+                        "Drag the logo to pin it. Click to fold or reopen. Hover to reveal the last reply.",
+                    )
+                    .size(12.)
+                    .color(p.muted),
+                );
             });
-            ui.label(RichText::new("Drag the logo to pin it. Click to fold or reopen. Hover to reveal the last reply.").size(12.).color(p.muted));
-        });
         if prefs != original {
             settings.send_replace(prefs.clone());
             if let Err(e) = prefs.save() {
