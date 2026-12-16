@@ -1882,6 +1882,7 @@ impl BarApp {
                 ScrollArea::vertical()
                     .id_salt("settings_scroll")
                     .max_height(SETTINGS_HEIGHT)
+                    .min_scrolled_height(SETTINGS_HEIGHT)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 7.0);
