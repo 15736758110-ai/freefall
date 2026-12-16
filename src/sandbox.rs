@@ -257,7 +257,8 @@ mod tests {
     #[test]
     fn label_renders_in_jpeg_without_typing() -> Result<()> {
         let mut sandbox = Sandbox::new(false);
-        sandbox.execute(&json!({"type":"computer.ink","tool":"text1","text":"Hello World","color":"cyan","points":["160,250"],"size":28}))?;
+        // The JPEG coverage check needs a 28 px label in the 720p frame.
+        sandbox.execute(&json!({"type":"computer.ink","tool":"text1","text":"Hello World","color":"cyan","points":["160,250"],"size":42}))?;
         assert!(sandbox.typed.is_empty());
         let mut frame = image::load_from_memory(&sandbox.frame()?)?;
         let label = frame.crop(160, 250, 220, 33).to_rgb8();

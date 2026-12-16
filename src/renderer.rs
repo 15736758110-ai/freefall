@@ -33,6 +33,10 @@ pub(crate) enum Request {
 pub struct Renderer(mpsc::Sender<Request>);
 
 impl Renderer {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+
     pub(crate) fn channel() -> (Self, mpsc::Receiver<Request>) {
         let (send, requests) = mpsc::channel(8);
         (Self(send), requests)

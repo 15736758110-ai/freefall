@@ -13,6 +13,7 @@ async fn main() -> Result<()> {
         env::var("WLR_BACKENDS").as_deref() == Ok("headless")
             && env::var_os("SWAYSOCK").is_some()
             && env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none()
+            && env::var_os("NIRI_SOCKET").is_none()
             && env::var_os("WAYLAND_SOCKET").is_none()
             && env::var("HOME")? == env::var("XDG_RUNTIME_DIR")?
             && env::var("YDOTOOL_SOCKET")? == format!("{}/blocked", env::var("HOME")?),
@@ -64,6 +65,6 @@ async fn main() -> Result<()> {
         };
         println!("{result}");
     }
-    backend.reset().await;
+    backend.reset().await?;
     Ok(())
 }

@@ -2,19 +2,22 @@
 use std::{
     collections::HashMap,
     f64::consts::{FRAC_PI_2, PI},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
 use cosmic_text::{
-    Attrs, Buffer, Color as TextColor, Family, FontSystem, Metrics, Shaping, SwashCache, Weight,
-    Wrap,
+    Attrs, Buffer, Color as TextColor, Family, FontSystem, LayoutGlyph, Metrics, Shaping,
+    SwashCache, Weight, Wrap,
 };
 use serde_json::Value;
 use tiny_skia::{
     BlendMode, Color as SkiaColor, FillRule, FilterQuality, LineCap, LineJoin, Paint, Path,
     PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, Transform,
 };
+
+mod card;
+use card::{Card, intersects};
 
 type Point = (f64, f64);
 
@@ -104,6 +107,16 @@ impl Color {
             .unwrap_or(SkiaColor::TRANSPARENT)
     }
 
+    fn label_background(self) -> Self {
+        let luma =
+            0.2126 * self.0.powf(2.2) + 0.7152 * self.1.powf(2.2) + 0.0722 * self.2.powf(2.2);
+        if luma < 0.18 {
+            Self(0.97, 0.98, 1.0, 0.95)
+        } else {
+            Self(0.0, 0.0, 0.0, 1.0)
+        }
+    }
+
     fn to_text_color(self) -> TextColor {
         let byte = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         TextColor::rgba(byte(self.0), byte(self.1), byte(self.2), byte(self.3))
@@ -117,13 +130,11 @@ impl Color {
     }
 }
 
-pub(crate) fn pixmap_to_bgra(pixmap: &Pixmap) -> Vec<u8> {
-    let src = pixmap.data();
-    let mut dst = Vec::with_capacity(src.len());
-    for &[r, g, b, a] in src.as_chunks::<4>().0 {
-        dst.extend_from_slice(&[b, g, r, a]);
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) fn pixmap_to_bgra_in_place(pixmap: &mut Pixmap) {
+    for px in pixmap.data_mut().as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
     }
-    dst
 }
 
 fn blend_pixel(pixmap: &mut Pixmap, x: i32, y: i32, r: u8, g: u8, b: u8, a: u8) {
@@ -151,17 +162,20 @@ pub(crate) struct TextBlock {
     buffer: Buffer,
     pub(crate) width: i32,
     pub(crate) height: i32,
-    pub(crate) line_count: usize,
 }
 
 impl TextBlock {
     pub(crate) fn new(text: &str, size: f64, max_width: i32) -> Result<Self> {
+        Self::styled(text, size, max_width, Weight::BOLD, 1.25)
+    }
+
+    fn styled(text: &str, size: f64, max_width: i32, weight: Weight, spacing: f64) -> Result<Self> {
         ensure!(
             !text.contains('\0') && text.len() <= 64 * 1024,
             "Invalid display text"
         );
         let font_size = (size as f32).max(1.0);
-        let line_height = (font_size * 1.25).ceil().max(font_size + 1.0);
+        let line_height = ((size * spacing).ceil() as f32).max(font_size + 1.0);
         let mut engine = text_engine().lock().unwrap();
         let mut buffer = Buffer::new(
             &mut engine.font_system,
@@ -170,23 +184,20 @@ impl TextBlock {
         let mut borrowed = buffer.borrow_with(&mut engine.font_system);
         borrowed.set_wrap(Wrap::WordOrGlyph);
         borrowed.set_size(Some(max_width.max(1) as f32), None);
-        let attrs = Attrs::new().family(Family::SansSerif).weight(Weight::BOLD);
+        let attrs = Attrs::new().family(Family::SansSerif).weight(weight);
         borrowed.set_text(text, &attrs, Shaping::Advanced, None);
         borrowed.shape_until_scroll(false);
 
         let mut max_w = 0.0f32;
         let mut total_h = 0.0f32;
-        let mut line_count = 0usize;
         for run in buffer.layout_runs() {
             max_w = max_w.max(run.line_w);
             total_h = total_h.max(run.line_top + run.line_height);
-            line_count += 1;
         }
         Ok(Self {
             buffer,
             width: max_w.ceil().max(1.0) as i32,
             height: total_h.ceil().max(1.0) as i32,
-            line_count: line_count.max(1),
         })
     }
 
@@ -213,6 +224,126 @@ impl TextBlock {
             },
         );
     }
+}
+
+struct ShapedLine {
+    glyphs: Vec<LayoutGlyph>,
+    baseline: f32,
+}
+
+struct ShapedText {
+    lines: Vec<ShapedLine>,
+    width: f32,
+    line_height: f32,
+}
+
+fn shape_lines(
+    text: &str,
+    size: f64,
+    max_width: i32,
+    weight: Weight,
+    spacing: f64,
+) -> Result<ShapedText> {
+    let block = TextBlock::styled(text, size, max_width, weight, spacing)?;
+    let font_size = (size as f32).max(1.0);
+    let line_height = ((size * spacing).ceil() as f32).max(font_size + 1.0);
+    let mut lines = Vec::new();
+    let mut max_w = 0.0_f32;
+    for run in block.buffer.layout_runs() {
+        let mut glyphs = run.glyphs.to_vec();
+        // Right-aligned (e.g. RTL) runs are positioned relative to the wrap limit.
+        let left = glyphs
+            .iter()
+            .map(|g| g.x)
+            .reduce(f32::min)
+            .unwrap_or_default();
+        for glyph in &mut glyphs {
+            glyph.x -= left;
+        }
+        let line_w = if glyphs.is_empty() {
+            run.line_w
+        } else {
+            glyphs.iter().map(|g| g.x + g.w).fold(0.0_f32, f32::max)
+        };
+        max_w = max_w.max(line_w.ceil());
+        lines.push(ShapedLine {
+            glyphs,
+            baseline: run.line_y - run.line_top,
+        });
+    }
+    ensure!(!lines.is_empty(), "Empty ink text");
+    Ok(ShapedText {
+        lines,
+        width: max_w.max(1.0),
+        line_height,
+    })
+}
+
+struct TextLayout<'a> {
+    lines: &'a [ShapedLine],
+    pad_x: f32,
+    pad_y: f32,
+    line_height: f32,
+    box_w: f32,
+    box_h: f32,
+    color: Color,
+}
+
+fn rasterize_shaped_lines(
+    pixmap: &mut Pixmap,
+    layout: &TextLayout<'_>,
+    scale: f32,
+    origin: (i32, i32),
+    subpixel: (f32, f32),
+) {
+    let mut engine = text_engine().lock().unwrap();
+    let TextEngine {
+        font_system,
+        swash_cache,
+    } = &mut *engine;
+    let text_color = layout.color.to_text_color();
+    let (ox, oy) = origin;
+    let (dx, dy) = subpixel;
+    for (index, line) in layout.lines.iter().enumerate() {
+        let y = layout.pad_y + index as f32 * layout.line_height + line.baseline;
+        for glyph in &line.glyphs {
+            let physical = glyph.physical((layout.pad_x * scale + dx, y * scale + dy), scale);
+            swash_cache.with_pixels(font_system, physical.cache_key, text_color, |x, y, c| {
+                let (r, g, b, a) = c.as_rgba_tuple();
+                blend_pixel(pixmap, ox + x + physical.x, oy + y + physical.y, r, g, b, a);
+            });
+        }
+    }
+}
+
+fn draw_shaped_lines(
+    pixmap: &mut Pixmap,
+    placed: Transform,
+    layout: &TextLayout<'_>,
+) -> Result<()> {
+    // Swash takes one uniform scale; blend directly when sx == sy to avoid an intermediate buffer.
+    if (placed.sx - placed.sy).abs() <= 1e-4 {
+        let scale = placed.sx;
+        let ox = placed.tx.floor();
+        let oy = placed.ty.floor();
+        rasterize_shaped_lines(
+            pixmap,
+            layout,
+            scale,
+            (ox as i32, oy as i32),
+            (placed.tx - ox, placed.ty - oy),
+        );
+    } else {
+        let scale = placed.sx.min(placed.sy).max(1e-3);
+        let w = (layout.box_w * scale).ceil().max(1.0) as u32;
+        let h = (layout.box_h * scale).ceil().max(1.0) as u32;
+        let mut layer = Pixmap::new(w, h).context("Failed to allocate text layer")?;
+        rasterize_shaped_lines(&mut layer, layout, scale, (0, 0), (0.0, 0.0));
+        let stretch = Transform::from_translate(placed.tx, placed.ty)
+            .pre_scale(placed.sx / scale, placed.sy / scale);
+        draw_raster(pixmap, &layer, stretch);
+    }
+    Ok(())
 }
 
 fn coordinate(value: &Value, last: Option<f64>) -> Result<f64> {
@@ -318,36 +449,7 @@ fn arc_path(cx: f64, cy: f64, r: f64, start: f64, end: f64) -> Option<Path> {
     pb.finish()
 }
 
-fn erase_replies(surface: &mut Pixmap, path: &[Point], width: f32, paint: &Paint<'_>) -> bool {
-    // Clear only reduces alpha. Restrict both reads to rows touched by the eraser
-    // (including 1 px for anti-aliased stroke edges).
-    let radius = f64::from(width) / 2.0 + 1.0;
-    let top = path.iter().map(|p| p.1).fold(f64::INFINITY, f64::min) - radius;
-    let bottom = path.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max) + radius;
-    let row =
-        |y: f64| (y.max(0.0) as usize).min(surface.height() as usize) * surface.width() as usize;
-    let area = row(top.floor())..row(bottom.ceil());
-    let alpha = |image: &Pixmap| {
-        image.pixels()[area.clone()]
-            .iter()
-            .map(|p| u64::from(p.alpha()))
-            .sum::<u64>()
-    };
-    let before = alpha(surface);
-    if before == 0 {
-        return false;
-    }
-    stroke_path(surface, path, width, paint, Transform::identity());
-    before != alpha(surface)
-}
-
-fn stroke_path(
-    pixmap: &mut Pixmap,
-    path: &[Point],
-    width: f32,
-    paint: &Paint<'_>,
-    transform: Transform,
-) {
+fn polyline(path: &[Point]) -> Result<Path> {
     let mut pb = PathBuilder::new();
     let (x0, y0) = path[0];
     pb.move_to(x0 as f32, y0 as f32);
@@ -359,15 +461,242 @@ fn stroke_path(
             pb.line_to(x as f32, y as f32);
         }
     }
-    if let Some(built) = pb.finish() {
-        let stroke = Stroke {
-            width,
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Default::default()
-        };
-        pixmap.stroke_path(&built, paint, &stroke, transform, None);
+    pb.finish().context("Invalid ink path")
+}
+
+fn round_stroke(width: f32) -> Stroke {
+    Stroke {
+        width,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Default::default()
     }
+}
+
+fn empty(surface: &Pixmap) -> bool {
+    surface.pixels().iter().all(|p| p.alpha() == 0)
+}
+
+const MAX_VECTOR_ITEMS: usize = 32;
+const MAX_ITEM_ERASERS: usize = 24;
+const MAX_SCRATCH_PIXELS: u64 = 4_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EraseOutcome {
+    Missed,
+    Partial,
+    Cleared,
+}
+
+#[derive(Clone)]
+struct Eraser {
+    path: Arc<Path>,
+    width: f32,
+}
+
+impl Eraser {
+    fn apply(&self, surface: &mut Pixmap, transform: Transform, anti_alias: bool) {
+        let paint = Paint {
+            blend_mode: BlendMode::Clear,
+            anti_alias,
+            ..Paint::default()
+        };
+        surface.stroke_path(
+            &self.path,
+            &paint,
+            &round_stroke(self.width),
+            transform,
+            None,
+        );
+    }
+
+    fn erase_region(&self, surface: &mut Pixmap, offset: Transform, anti_alias: bool) -> bool {
+        // Clear can only reduce alpha. Compare the affected rows without copying the surface.
+        let radius = self.width / 2.0 + 1.0;
+        let canvas =
+            Rect::from_xywh(0.0, 0.0, surface.width() as f32, surface.height() as f32).unwrap();
+        let Some(area) = self
+            .path
+            .bounds()
+            .outset(radius, radius)
+            .and_then(|bounds| bounds.transform(offset))
+            .and_then(|bounds| bounds.intersect(&canvas))
+            .and_then(|bounds| bounds.round_out())
+        else {
+            return false;
+        };
+        let alpha = |image: &Pixmap| {
+            let stride = image.width() as usize;
+            image.pixels()[area.top() as usize * stride..area.bottom() as usize * stride]
+                .chunks_exact(stride)
+                .flat_map(|row| &row[area.left() as usize..area.right() as usize])
+                .map(|p| u64::from(p.alpha()))
+                .sum::<u64>()
+        };
+        let before = alpha(surface);
+        self.apply(surface, offset, anti_alias);
+        before != alpha(surface)
+    }
+}
+
+struct PenStroke {
+    path: Path,
+    bounds: Rect,
+    width: f32,
+    color: Color,
+    erasers: Vec<Eraser>,
+}
+
+impl PenStroke {
+    fn new(path: Path, width: f32, color: Color) -> Self {
+        let raw = path.bounds();
+        let pad = width / 2.0 + 1.0;
+        let left = (raw.left() - pad).floor();
+        let top = (raw.top() - pad).floor();
+        let right = (raw.right() + pad).ceil().max(left + 1.0);
+        let bottom = (raw.bottom() + pad).ceil().max(top + 1.0);
+        let bounds = Rect::from_ltrb(left, top, right, bottom).expect("non-empty stroke bounds");
+        Self {
+            path,
+            bounds,
+            width,
+            color,
+            erasers: Vec::new(),
+        }
+    }
+
+    fn paint(
+        &self,
+        pixmap: &mut Pixmap,
+        transform: Transform,
+        canvas_w: i32,
+        canvas_h: i32,
+    ) -> Result<()> {
+        let paint = self.color.paint();
+        let stroke = round_stroke(self.width);
+        if self.erasers.is_empty() {
+            pixmap.stroke_path(&self.path, &paint, &stroke, transform, None);
+            return Ok(());
+        }
+        let canvas =
+            Rect::from_xywh(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32).unwrap();
+        let Some(out_bounds) = self
+            .bounds
+            .transform(transform)
+            .and_then(|r| r.intersect(&canvas))
+            .and_then(|r| r.round_out())
+        else {
+            return Ok(());
+        };
+        if u64::from(out_bounds.width()) * u64::from(out_bounds.height()) <= MAX_SCRATCH_PIXELS {
+            let mut scratch = Pixmap::new(out_bounds.width(), out_bounds.height())
+                .context("Failed to allocate stroke buffer")?;
+            let local =
+                transform.post_translate(-out_bounds.left() as f32, -out_bounds.top() as f32);
+            scratch.stroke_path(&self.path, &paint, &stroke, local, None);
+            for eraser in &self.erasers {
+                eraser.apply(&mut scratch, local, true);
+            }
+            pixmap.draw_pixmap(
+                out_bounds.left(),
+                out_bounds.top(),
+                scratch.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+        } else {
+            let vid_canvas = Rect::from_xywh(0.0, 0.0, canvas_w as f32, canvas_h as f32).unwrap();
+            let Some(vid_bounds) = self
+                .bounds
+                .intersect(&vid_canvas)
+                .and_then(|r| r.round_out())
+            else {
+                return Ok(());
+            };
+            let mut scratch = Pixmap::new(vid_bounds.width(), vid_bounds.height())
+                .context("Failed to allocate stroke buffer")?;
+            let local =
+                Transform::from_translate(-vid_bounds.left() as f32, -vid_bounds.top() as f32);
+            scratch.stroke_path(&self.path, &paint, &stroke, local, None);
+            for eraser in &self.erasers {
+                eraser.apply(&mut scratch, local, true);
+            }
+            draw_raster(
+                pixmap,
+                &scratch,
+                transform.pre_translate(vid_bounds.left() as f32, vid_bounds.top() as f32),
+            );
+        }
+        Ok(())
+    }
+
+    fn erase(
+        &mut self,
+        points: &[Point],
+        eraser: &Eraser,
+        canvas_w: i32,
+        canvas_h: i32,
+    ) -> Result<EraseOutcome> {
+        let radius = eraser.width / 2.0 + 1.0;
+        let target = self
+            .bounds
+            .outset(radius, radius)
+            .context("Invalid eraser bounds")?;
+        if !intersects(points, target) {
+            return Ok(EraseOutcome::Missed);
+        }
+        let vid_canvas = Rect::from_xywh(0.0, 0.0, canvas_w as f32, canvas_h as f32).unwrap();
+        let Some(rect) = self
+            .bounds
+            .intersect(&vid_canvas)
+            .and_then(|r| r.round_out())
+        else {
+            return Ok(EraseOutcome::Missed);
+        };
+        let Some(mut check) = Pixmap::new(rect.width(), rect.height()) else {
+            return Ok(EraseOutcome::Missed);
+        };
+        let offset = Transform::from_translate(-rect.left() as f32, -rect.top() as f32);
+        check.stroke_path(
+            &self.path,
+            &self.color.paint(),
+            &round_stroke(self.width),
+            offset,
+            None,
+        );
+        for existing in &self.erasers {
+            existing.apply(&mut check, offset, true);
+        }
+        if !eraser.erase_region(&mut check, offset, true) {
+            return Ok(EraseOutcome::Missed);
+        }
+        self.erasers.push(eraser.clone());
+        if empty(&check) {
+            Ok(EraseOutcome::Cleared)
+        } else {
+            Ok(EraseOutcome::Partial)
+        }
+    }
+}
+
+fn draw_raster(canvas: &mut Pixmap, layer: &Pixmap, transform: Transform) {
+    let quality = if transform.is_identity() {
+        FilterQuality::Nearest
+    } else {
+        FilterQuality::Bilinear
+    };
+    canvas.draw_pixmap(
+        0,
+        0,
+        layer.as_ref(),
+        &PixmapPaint {
+            quality,
+            ..Default::default()
+        },
+        transform,
+        None,
+    );
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -377,11 +706,41 @@ pub enum Tone {
     Error,
 }
 
+enum InkItem {
+    Pen(PenStroke),
+    Card(Card),
+}
+
+impl InkItem {
+    fn paint(
+        &self,
+        canvas: &mut Pixmap,
+        transform: Transform,
+        canvas_w: i32,
+        canvas_h: i32,
+    ) -> Result<()> {
+        match self {
+            Self::Pen(stroke) => stroke.paint(canvas, transform, canvas_w, canvas_h),
+            Self::Card(card) => card.paint(canvas, transform),
+        }
+    }
+
+    fn eraser_count(&self) -> usize {
+        match self {
+            Self::Pen(stroke) => stroke.erasers.len(),
+            Self::Card(card) => card.eraser_count(),
+        }
+    }
+}
+
 pub struct Ink {
     width: i32,
     height: i32,
-    surface: Option<Pixmap>,
-    replies: Option<Pixmap>,
+    base_raster: Option<Pixmap>,
+    // Only compacted cards need separate coverage to distinguish reply erasures from pen erasures.
+    base_replies: Option<Pixmap>,
+    items: Vec<InkItem>,
+    can_stack: bool,
     positions: HashMap<String, Point>,
     shapes: Vec<Value>,
     status: Option<(String, Tone)>,
@@ -431,8 +790,10 @@ impl Ink {
         Self {
             width: width as i32,
             height: height as i32,
-            surface: None,
-            replies: None,
+            base_raster: None,
+            base_replies: None,
+            items: vec![],
+            can_stack: false,
             positions: HashMap::new(),
             shapes: vec![],
             status: None,
@@ -440,7 +801,10 @@ impl Ink {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.surface.is_none() && self.shapes.is_empty() && self.status.is_none()
+        self.base_raster.is_none()
+            && self.items.is_empty()
+            && self.shapes.is_empty()
+            && self.status.is_none()
     }
 
     pub fn reset(&mut self) {
@@ -458,8 +822,9 @@ impl Ink {
         let short = kind.rsplit('.').next().unwrap_or_default();
         match short {
             "clear" => {
-                self.surface = None;
-                self.replies = None;
+                self.base_raster = None;
+                self.base_replies = None;
+                self.items.clear();
                 self.positions.clear();
                 self.shapes.clear();
             }
@@ -482,10 +847,12 @@ impl Ink {
                 self.shapes.push(cmd.clone());
             }
         }
+        self.can_stack = false;
         Ok(short == "clear")
     }
 
     fn draw_ink(&mut self, cmd: &Value, tool: &str) -> Result<bool> {
+        let mut cleared = false;
         ensure!(
             matches!(
                 tool,
@@ -501,69 +868,122 @@ impl Ink {
             "Invalid ink size"
         );
         let path = points(&cmd["points"], self.positions.get(tool).copied())?;
-        let text = if tool == "text1" {
-            let text = cmd["text"].as_str().context("Missing ink text")?;
-            ensure!(!text.trim().is_empty(), "Empty ink text");
-            Some(text)
-        } else {
-            None
-        };
         let color = Color::parse(cmd["color"].as_str().unwrap_or("primary"));
-        if self.surface.is_none() {
-            self.surface = Some(
-                Pixmap::new(self.width as u32, self.height as u32)
-                    .context("Failed to allocate ink surface")?,
-            );
-        }
-        let surface = self.surface.as_mut().unwrap();
-        let mut cleared = false;
-        if let Some(text) = text {
-            if self.replies.is_none() {
-                self.replies = Some(
-                    Pixmap::new(surface.width(), surface.height())
-                        .context("Failed to allocate reply coverage")?,
-                );
-            }
-            draw_label(
-                surface,
-                self.replies.as_mut(),
-                Transform::identity(),
-                self.width,
-                self.height,
-                path[0],
-                text,
-                size,
-                color,
-            )?;
-        } else {
-            let mut paint = color.paint();
-            if tool == "eraser" {
-                paint.blend_mode = BlendMode::Clear;
-                if let Some(replies) = &mut self.replies {
-                    cleared = erase_replies(replies, &path, size as f32, &paint);
+        if tool == "text1" {
+            let text = cmd["text"].as_str().context("Missing ink text")?;
+            self.add_card(path[0], size, color, text)?;
+        } else if tool == "eraser" {
+            let eraser = Eraser {
+                path: Arc::new(polyline(&path)?),
+                width: size as f32,
+            };
+            if let Some(replies) = &mut self.base_replies {
+                cleared = eraser.erase_region(replies, Transform::identity(), false);
+                if cleared && empty(replies) {
+                    self.base_replies = None;
                 }
             }
-            stroke_path(surface, &path, size as f32, &paint, Transform::identity());
+            if let Some(raster) = &mut self.base_raster {
+                eraser.apply(raster, Transform::identity(), true);
+                if empty(raster) {
+                    self.base_raster = None;
+                }
+            }
+            let mut keep = Vec::with_capacity(self.items.len());
+            for mut item in self.items.drain(..) {
+                let outcome = match &mut item {
+                    InkItem::Pen(stroke) => {
+                        stroke.erase(&path, &eraser, self.width, self.height)?
+                    }
+                    InkItem::Card(card) => {
+                        let outcome = card.erase(&path, &eraser)?;
+                        cleared |= outcome != EraseOutcome::Missed;
+                        outcome
+                    }
+                };
+                if outcome != EraseOutcome::Cleared {
+                    keep.push(item);
+                }
+            }
+            self.items = keep;
+        } else {
+            let stroke = PenStroke::new(polyline(&path)?, size as f32, color);
+            self.items.push(InkItem::Pen(stroke));
         }
+        self.can_stack = tool == "text1";
+        self.compact_if_needed()?;
         self.positions
             .insert(tool.to_owned(), *path.last().unwrap());
         Ok(cleared)
     }
 
+    fn surface(&self) -> Result<Pixmap> {
+        Pixmap::new(self.width as u32, self.height as u32).context("Failed to allocate ink surface")
+    }
+
+    fn compact_if_needed(&mut self) -> Result<()> {
+        let mut compact_end = if self.items.len() > MAX_VECTOR_ITEMS {
+            self.items.len() - MAX_VECTOR_ITEMS / 2
+        } else {
+            0
+        };
+        if let Some(last_heavy) = self
+            .items
+            .iter()
+            .rposition(|item| item.eraser_count() > MAX_ITEM_ERASERS)
+        {
+            compact_end = compact_end.max(last_heavy + 1);
+        }
+        if self.can_stack && compact_end >= self.items.len() && !self.items.is_empty() {
+            compact_end = self.items.len() - 1;
+        }
+        if compact_end == 0 {
+            return Ok(());
+        }
+        let mut raster = match self.base_raster.take() {
+            Some(existing) => existing,
+            None => self.surface()?,
+        };
+        if self.base_replies.is_none()
+            && self.items[..compact_end]
+                .iter()
+                .any(|item| matches!(item, InkItem::Card(_)))
+        {
+            self.base_replies = Some(self.surface()?);
+        }
+        for item in self.items.drain(..compact_end) {
+            if let (InkItem::Card(card), Some(coverage)) = (&item, &mut self.base_replies) {
+                let bounds = card.bounds();
+                let mask = card.coverage()?;
+                coverage.draw_pixmap(
+                    bounds.left() as i32,
+                    bounds.top() as i32,
+                    mask.as_ref(),
+                    &PixmapPaint::default(),
+                    Transform::identity(),
+                    None,
+                );
+            }
+            item.paint(&mut raster, Transform::identity(), self.width, self.height)?;
+        }
+        if !empty(&raster) {
+            self.base_raster = Some(raster);
+        }
+        Ok(())
+    }
+
     pub fn paint(&self, pixmap: &mut Pixmap, width: i32, height: i32) -> Result<()> {
-        let sx = f32::from(width as u16) / self.width as f32;
-        let sy = f32::from(height as u16) / self.height as f32;
+        let sx = width.max(1) as f32 / self.width.max(1) as f32;
+        let sy = height.max(1) as f32 / self.height.max(1) as f32;
         let scale = Transform::from_scale(sx, sy);
         for cmd in &self.shapes {
             self.draw_shape(pixmap, scale, cmd)?;
         }
-        if let Some(ink) = &self.surface {
-            let paint = PixmapPaint {
-                opacity: 1.0,
-                blend_mode: BlendMode::SourceOver,
-                quality: FilterQuality::Bilinear,
-            };
-            pixmap.draw_pixmap(0, 0, ink.as_ref(), &paint, scale, None);
+        if let Some(raster) = &self.base_raster {
+            draw_raster(pixmap, raster, scale);
+        }
+        for item in &self.items {
+            item.paint(pixmap, scale, self.width, self.height)?;
         }
         if let Some((text, tone)) = &self.status {
             let mut block = TextBlock::new(text, 20.0, width - 64)?;
@@ -633,12 +1053,7 @@ impl Ink {
             .iter()
             .find_map(|k| cmd[*k].as_str());
         let stroke_paint = color.paint();
-        let stroke = Stroke {
-            width: line,
-            line_cap: LineCap::Round,
-            line_join: LineJoin::Round,
-            ..Default::default()
-        };
+        let stroke = round_stroke(line);
         match short {
             "box" | "rect" | "fill" | "platter" => {
                 let (x, y, w, h) = rectangle(cmd)?;
@@ -661,19 +1076,21 @@ impl Ink {
                         pixmap.fill_path(&path, &fill_paint, FillRule::Winding, transform, None);
                     }
                     pixmap.stroke_path(&path, &stroke_paint, &stroke, transform, None);
-                }
-                if let Some(text) = label {
-                    draw_label(
-                        pixmap,
-                        None,
-                        transform,
-                        self.width,
-                        self.height,
-                        (x, y - 38.0),
-                        text,
-                        20.0,
-                        color,
-                    )?;
+                    if let Some(text) = label {
+                        draw_label(
+                            pixmap,
+                            transform,
+                            self.width,
+                            self.height,
+                            LabelAnchor::Box {
+                                rect,
+                                half_stroke: line / 2.0,
+                            },
+                            text,
+                            20.0,
+                            color,
+                        )?;
+                    }
                 }
             }
             "circle" | "arc" => {
@@ -704,27 +1121,21 @@ impl Ink {
                         Ok((coordinate(&cmd[x], None)?, coordinate(&cmd[y], None)?))
                     }
                 };
-                stroke_path(
-                    pixmap,
-                    &[endpoint("from", "x1", "y1")?, endpoint("to", "x2", "y2")?],
-                    line,
-                    &stroke_paint,
-                    transform,
-                );
+                let path = polyline(&[endpoint("from", "x1", "y1")?, endpoint("to", "x2", "y2")?])?;
+                pixmap.stroke_path(&path, &stroke_paint, &stroke, transform, None);
             }
             "polyline" | "angle" => {
                 let path = points(cmd.get("points").unwrap_or(&cmd["ink"]["points"]), None)?;
-                stroke_path(pixmap, &path, line, &stroke_paint, transform);
+                pixmap.stroke_path(&polyline(&path)?, &stroke_paint, &stroke, transform, None);
             }
             "label" | "text" | "text1" => {
                 let anchor = cmd.get("at").or_else(|| cmd.get("origin")).unwrap_or(cmd);
                 draw_label(
                     pixmap,
-                    None,
                     transform,
                     self.width,
                     self.height,
-                    point(anchor, None)?,
+                    LabelAnchor::At(point(anchor, None)?),
                     label.context("Missing label")?,
                     cmd["size"].as_f64().unwrap_or(22.0).max(1.0),
                     color,
@@ -736,73 +1147,256 @@ impl Ink {
     }
 }
 
+fn shadow_depth(size: f32) -> f32 {
+    (size * 0.15).round().max(1.0)
+}
+
+fn draw_background(
+    pixmap: &mut Pixmap,
+    transform: Transform,
+    width: f32,
+    height: f32,
+    radius: f32,
+    shadow: f32,
+    fill: Color,
+) {
+    if let Some(bg) = rounded_rect_path(0.0, 0.0, width, height, radius) {
+        for (offset, opacity) in [(1.0, 0.03), (0.75, 0.04), (0.5, 0.05), (0.25, 0.06)] {
+            pixmap.fill_path(
+                &bg,
+                &Color(0.0, 0.0, 0.0, opacity).paint(),
+                FillRule::Winding,
+                transform.pre_translate(0.0, shadow * offset),
+                None,
+            );
+        }
+        pixmap.fill_path(&bg, &fill.paint(), FillRule::Winding, transform, None);
+    }
+}
+
+enum LabelAnchor {
+    At(Point),
+    Box { rect: Rect, half_stroke: f32 },
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_label(
     pixmap: &mut Pixmap,
-    replies: Option<&mut Pixmap>,
     transform: Transform,
     canvas_w: i32,
     canvas_h: i32,
-    (px, py): Point,
+    anchor: LabelAnchor,
     text: &str,
     size: f64,
     color: Color,
 ) -> Result<()> {
-    ensure!(!text.trim().is_empty(), "Empty ink text");
-    let (w, h) = (f64::from(canvas_w), f64::from(canvas_h));
-    let size = size.min(h / 2.0).min(w / 2.0);
-    let pad = (size * 0.23).round().max(3.0);
-    let mut block = TextBlock::new(text, size, canvas_w - 2 * pad as i32)?;
-    let (width, height) = (
-        f64::from(block.width) + 2.0 * pad,
-        f64::from(block.height.max(1)),
-    );
-    // Keep a single label below an adjacent box. Move multiline answers up to fit.
-    let room = if block.line_count == 1 {
-        h.min((h - py).max(20.0))
-    } else {
-        h
-    };
-    let scale = 1.0f64.min(room / height).min(w / width);
-    let x = (px.round() - pad * scale).min(w - width * scale).max(0.0);
-    let y = py.round().min(h - height * scale).max(0.0);
+    LabelLayout::new(canvas_w, canvas_h, anchor, text, size)?.paint(pixmap, transform, color)
+}
 
-    let bw = width.ceil().max(1.0) as u32;
-    let bh = height.ceil().max(1.0) as u32;
-    let Some(mut chip) = Pixmap::new(bw, bh) else {
-        return Ok(());
-    };
-    if let Some(bg) = rounded_rect_path(
-        0.0,
-        0.0,
-        width as f32,
-        height as f32,
-        pad.min(height / 2.0) as f32,
-    ) {
-        let luma =
-            0.2126 * color.0.powf(2.2) + 0.7152 * color.1.powf(2.2) + 0.0722 * color.2.powf(2.2);
-        let fill = if luma < 0.18 {
-            Color(0.97, 0.98, 1.0, 0.95).paint()
-        } else {
-            Color(0.035, 0.055, 0.085, 0.97).paint()
+struct LabelLayout {
+    x: f64,
+    y: f64,
+    scale: f64,
+    width: f64,
+    height: f64,
+    shadow: f64,
+    size: f64,
+    pad_x: f64,
+    pad_y: f64,
+    shaped: ShapedText,
+}
+
+impl LabelLayout {
+    fn new(
+        canvas_w: i32,
+        canvas_h: i32,
+        anchor: LabelAnchor,
+        text: &str,
+        size: f64,
+    ) -> Result<Self> {
+        ensure!(!text.trim().is_empty(), "Empty ink text");
+        let (w, h) = (f64::from(canvas_w), f64::from(canvas_h));
+        let size = size.min(h / 2.0).min(w / 2.0).max(1.0);
+        let pad_x = (size * 0.76).round().max(12.0);
+        let pad_y = (size * 0.43).round().max(8.0);
+        let shaped = shape_lines(
+            text,
+            size,
+            (canvas_w - 2 * pad_x as i32).max(1),
+            Weight::MEDIUM,
+            1.36,
+        )?;
+        let text_height = f64::from(shaped.line_height) * shaped.lines.len() as f64;
+        let width = f64::from(shaped.width) + 2.0 * pad_x;
+        let height = text_height + 2.0 * pad_y;
+        let shadow = f64::from(shadow_depth(size as f32));
+        let chip_height = height + shadow;
+        const MIN_ROOM: f64 = 20.0;
+        let fit = |room_w: f64, room_h: f64| 1.0f64.min(room_h / chip_height).min(room_w / width);
+        let place_at_text = |px: f64, py: f64, room: f64| {
+            let scale = fit(w, room);
+            let x = (px.round() - pad_x * scale).min(w - width * scale).max(0.0);
+            let y = py.round().min(h - chip_height * scale).max(0.0);
+            (x, y, scale)
         };
-        chip.fill_path(&bg, &fill, FillRule::Winding, Transform::identity(), None);
-    }
-    block.draw(&mut chip, pad.round() as i32, 0, color);
+        let (x, y, scale) = match anchor {
+            LabelAnchor::At((x, y)) => {
+                // Keep a single label below an adjacent box. Move multiline answers up to fit.
+                let room = if shaped.lines.len() == 1 {
+                    h.min((h - y).max(MIN_ROOM))
+                } else {
+                    h
+                };
+                place_at_text(x, y, room)
+            }
+            LabelAnchor::Box { rect, half_stroke } => {
+                const GAP: f64 = 1.0;
+                let x = f64::from(rect.left());
+                let above = f64::from(rect.top() - half_stroke).floor();
+                let below = h - f64::from(rect.bottom() + half_stroke).ceil();
+                let place_above = || place_at_text(x, above - chip_height - GAP, h);
+                if above.max(below) < MIN_ROOM {
+                    let interior = |start: f32, end: f32, limit: f64| {
+                        let start = f64::from(start + half_stroke).ceil().max(0.0);
+                        let end = f64::from(end - half_stroke).floor().min(limit);
+                        if end - start > 2.0 * GAP {
+                            (start + GAP, end - GAP)
+                        } else {
+                            (start, end)
+                        }
+                    };
+                    let (left, right) = interior(rect.left(), rect.right(), w);
+                    let (top, bottom) = interior(rect.top(), rect.bottom(), h);
+                    if right > left && bottom > top {
+                        (left, top, fit(right - left, bottom - top))
+                    } else {
+                        place_above()
+                    }
+                } else if above >= chip_height + GAP {
+                    place_above()
+                } else if below > above {
+                    place_at_text(x, h - below + GAP, h.min(below - GAP))
+                } else {
+                    place_at_text(x, 0.0, above - GAP)
+                }
+            }
+        };
 
-    let paint = PixmapPaint {
-        opacity: 1.0,
-        blend_mode: BlendMode::SourceOver,
-        quality: FilterQuality::Bilinear,
-    };
-    let placed = transform
-        .pre_translate(x as f32, y as f32)
-        .pre_scale(scale as f32, scale as f32);
-    pixmap.draw_pixmap(0, 0, chip.as_ref(), &paint, placed, None);
-    if let Some(replies) = replies {
-        replies.draw_pixmap(0, 0, chip.as_ref(), &paint, placed, None);
+        Ok(Self {
+            x,
+            y,
+            scale,
+            width,
+            height,
+            shadow,
+            size,
+            pad_x,
+            pad_y,
+            shaped,
+        })
     }
-    Ok(())
+
+    fn paint(self, pixmap: &mut Pixmap, transform: Transform, color: Color) -> Result<()> {
+        let Self {
+            x,
+            y,
+            scale,
+            width,
+            height,
+            shadow,
+            size,
+            pad_x,
+            pad_y,
+            shaped,
+        } = self;
+        let placed = transform
+            .pre_translate(x as f32, y as f32)
+            .pre_scale(scale as f32, scale as f32);
+        draw_background(
+            pixmap,
+            placed,
+            width as f32,
+            height as f32,
+            size as f32 * 1.04,
+            shadow as f32,
+            color.label_background(),
+        );
+        draw_shaped_lines(
+            pixmap,
+            placed,
+            &TextLayout {
+                lines: &shaped.lines,
+                pad_x: pad_x as f32,
+                pad_y: pad_y as f32,
+                line_height: shaped.line_height,
+                box_w: width as f32,
+                box_h: height as f32,
+                color,
+            },
+        )?;
+        Ok(())
+    }
+}
+
+pub(crate) struct LabelChip {
+    x: u32,
+    y: u32,
+    pixmap: Pixmap,
+}
+
+impl LabelChip {
+    pub(crate) fn blend_rgb(&self, target: &mut image::RgbImage) {
+        let width = self.pixmap.width() as usize;
+        for (dy, row) in self.pixmap.pixels().chunks_exact(width).enumerate() {
+            let y = self.y + dy as u32;
+            if y >= target.height() {
+                break;
+            }
+            for (dx, src) in row.iter().enumerate() {
+                let x = self.x + dx as u32;
+                if x >= target.width() {
+                    break;
+                }
+                if src.alpha() == 0 {
+                    continue;
+                }
+                let dst = target.get_pixel_mut(x, y);
+                let inv = 255 - u16::from(src.alpha());
+                for (channel, value) in dst.0.iter_mut().zip([src.red(), src.green(), src.blue()]) {
+                    *channel =
+                        value.saturating_add(((u16::from(*channel) * inv + 127) / 255) as u8);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn render_label_chip(
+    canvas_w: u32,
+    canvas_h: u32,
+    anchor: Point,
+    text: &str,
+    size: f64,
+    color: &str,
+) -> Result<LabelChip> {
+    let layout = LabelLayout::new(
+        i32::try_from(canvas_w).context("Label canvas too wide")?,
+        i32::try_from(canvas_h).context("Label canvas too tall")?,
+        LabelAnchor::At(anchor),
+        text,
+        size,
+    )?;
+    let x = layout.x.floor() as u32;
+    let y = layout.y.floor() as u32;
+    let width = (layout.x.fract() + layout.width * layout.scale).ceil() as u32;
+    let height = (layout.y.fract() + (layout.height + layout.shadow) * layout.scale).ceil() as u32;
+    let mut pixmap = Pixmap::new(width, height).context("Failed to allocate action label")?;
+    layout.paint(
+        &mut pixmap,
+        Transform::from_translate(-(x as f32), -(y as f32)),
+        Color::parse(color),
+    )?;
+    Ok(LabelChip { x, y, pixmap })
 }
 
 fn rectangle(cmd: &Value) -> Result<(f64, f64, f64, f64)> {
@@ -843,6 +1437,13 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn card_count(ink: &Ink) -> usize {
+        ink.items
+            .iter()
+            .filter(|item| matches!(item, InkItem::Card(_)))
+            .count()
+    }
+
     fn outline() -> Value {
         json!({"type":"computer.ink","tool":"pen","color":"cyan","size":6,
             "points":["156,288","464,288","464,436","156,436","156,288"]})
@@ -881,7 +1482,7 @@ mod tests {
             let mut cmd = outline();
             cmd["points"] = invalid;
             assert!(ink.apply(&cmd).is_err());
-            assert!(ink.surface.is_none());
+            assert!(ink.items.is_empty() && ink.base_raster.is_none());
         }
         ink.apply(&outline())?;
         let mut cmd = json!({"type":"computer.ink","tool":"pen2","points":["+5,+2"]});
@@ -889,6 +1490,91 @@ mod tests {
         cmd["tool"] = json!("pen");
         ink.apply(&cmd)?;
         assert_eq!(ink.positions["pen"], (161.0, 290.0));
+        Ok(())
+    }
+
+    #[test]
+    fn attached_label_leaves_the_top_stroke_intact() -> Result<()> {
+        for (width, height, y, box_height, above) in [
+            (360, 240, 120, 80, true),
+            (360, 240, 40, 80, false),
+            (1280, 720, 40, 650, true),
+            (1280, 720, 30, 650, false),
+            (360, 240, 22, 200, true),
+        ] {
+            let mut ink = Ink::new(width, height);
+            let mut shape =
+                json!({"type":"box","drawing_id":"box","origin":[54,y],"size":[200,box_height]});
+            ink.apply(&shape)?;
+            let plain = pixels(&ink)?;
+            shape["label"] = json!("Skydive");
+            ink.apply(&shape)?;
+            let labeled = pixels(&ink)?;
+            assert_ne!(labeled, plain);
+            let protected = if above {
+                (y - 3) * width as usize..plain.len()
+            } else {
+                0..(y + box_height + 3) * width as usize
+            };
+            assert!(
+                labeled[protected.clone()] == plain[protected],
+                "y={y}, height={box_height}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn attached_label_stays_inside_a_nearly_full_height_box() -> Result<()> {
+        for (width, height) in [(1100, 688), (48, 688), (200, 32)] {
+            let mut ink = Ink::new(1280, height as u32 + 32);
+            let mut shape =
+                json!({"type":"box","drawing_id":"box","origin":[54,16],"size":[width,height]});
+            ink.apply(&shape)?;
+            let plain = pixels(&ink)?;
+            shape["label"] = json!("Skydive");
+            ink.apply(&shape)?;
+            let labeled = pixels(&ink)?;
+            let mut visible = false;
+            for (i, (before, after)) in plain.iter().zip(&labeled).enumerate() {
+                if before != after {
+                    let (x, y) = (i % 1280, i / 1280);
+                    assert!(
+                        (56..54 + width - 2).contains(&x) && (18..16 + height - 2).contains(&y),
+                        "{width}×{height} label outside the box interior at ({x}, {y})"
+                    );
+                    visible |= x < 128 && y < 64 && after & 0xff > 150;
+                }
+            }
+            assert!(visible, "{width}×{height} missing label text at top left");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn attached_label_handles_extreme_and_offscreen_boxes() -> Result<()> {
+        for (cw, ch, shape) in [
+            (
+                200,
+                120,
+                json!({"type":"box","origin":[-50,-50],"size":[40,40],"label":"Offscreen"}),
+            ),
+            (
+                200,
+                120,
+                json!({"type":"box","origin":[10,10],"size":[180,100],"stroke_width":512,"label":"Thick"}),
+            ),
+            (
+                24,
+                24,
+                json!({"type":"box","origin":[2,2],"size":[20,20],"label":"Tiny"}),
+            ),
+        ] {
+            let mut ink = Ink::new(cw, ch);
+            ink.apply(&shape)?;
+            let frame = pixels(&ink)?;
+            assert!(frame.iter().any(|&p| p != 0));
+        }
         Ok(())
     }
 
@@ -908,7 +1594,470 @@ mod tests {
         assert!(pixels(&ink)?.iter().all(|&p| p == 0));
         ink.apply(&outline())?;
         ink.apply(&json!({"type":"annotations.clear"}))?;
-        assert!(ink.surface.is_none() && ink.positions.is_empty());
+        assert!(ink.items.is_empty() && ink.base_raster.is_none() && ink.positions.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn label_has_rounded_contrast_background_and_fading_shadow() -> Result<()> {
+        for color in ["white", "black"] {
+            let mut ink = Ink::new(360, 140);
+            ink.apply(&json!({"type":"annotations.label","size":28,"x":45,"y":12,"text":"Skydive","color":color}))?;
+            let frame = pixels(&ink)?;
+            let pixel = |x: usize, y: usize| frame[y * 360 + x];
+            assert_eq!(pixel(24, 12), 0);
+            let fill = pixel(65, 16);
+            if color == "white" {
+                assert_eq!(fill, 0xff000000);
+            } else {
+                assert!(fill & 255 > 230);
+            }
+            // 39 px line plus 12 px above and below, then a 4 px shadow.
+            assert!(pixel(65, 74) >> 24 > 230);
+            assert!(pixel(65, 75) > pixel(65, 78));
+            assert_ne!(pixel(65, 78), 0);
+            assert_eq!(pixel(65, 79), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pen_above_a_reply_is_visible_and_separates_the_next_reply() -> Result<()> {
+        let mut ink = Ink::new(480, 240);
+        let reply = |y| json!({"type":"text1","points":[[96,y]],"text":"hello"});
+        ink.apply(&reply(40))?;
+        ink.apply(&json!({"type":"pen","points":[[110,60],[110,105]],"color":"red","size":10}))?;
+        let red = |frame: &[u32], y: usize| (frame[y * 480 + 110] >> 16) & 255;
+        assert!(red(&pixels(&ink)?, 60) > 200);
+        ink.apply(&reply(82))?;
+        let frame = pixels(&ink)?;
+        assert!(red(&frame, 60) > 200);
+        assert!(red(&frame, 100) < 100);
+        assert!(ink.base_raster.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn pen_and_reply_history_bounds_memory_and_preserves_z_order() -> Result<()> {
+        let mut ink = Ink::new(1280, 720);
+        let pen = json!({"type":"pen","points":[[110,30],[110,160]],"color":"red","size":10});
+        let mut frame = Pixmap::new(1280, 720).unwrap();
+        for i in 0..80 {
+            ink.apply(&pen)?;
+            let y = if i % 2 == 0 { 40 } else { 100 };
+            ink.apply(&json!({"type":"text1","points":[[96,y]],"text":"hello"}))?;
+            assert!(
+                ink.items.len() <= MAX_VECTOR_ITEMS,
+                "pair {i}: {} items",
+                ink.items.len()
+            );
+            frame.fill(SkiaColor::TRANSPARENT);
+            ink.paint(&mut frame, 1280, 720)?;
+            assert!(frame.pixel(110, y + 20).unwrap().red() < 100);
+            if i > 0 {
+                assert!(frame.pixel(110, 160 - y).unwrap().red() > 200);
+            }
+        }
+        assert!(ink.base_raster.is_some());
+        for (x, y) in [(110, 32), (130, 60)] {
+            ink.apply(&json!({"type":"eraser","points":[[x,y]]}))?;
+            assert_eq!(pixels(&ink)?[y * 1280 + x], 0);
+        }
+        let wipe = json!({"type":"eraser","size":500,"points":[[160,100]]});
+        ink.apply(&wipe)?;
+        assert!(ink.items.is_empty() && ink.base_raster.is_none());
+        ink.apply(&wipe)?;
+        assert!(ink.items.is_empty() && ink.base_raster.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_partial_erasures_bound_retained_state() -> Result<()> {
+        let mut ink = Ink::new(480, 240);
+        let reply = json!({"type":"text1","points":[[96,40]],"text":"first line\nsecond line"});
+        let erase = json!({"type":"eraser","points":[[110,60]],"size":20});
+        let mut frame = ink.surface()?;
+        for i in 0..80 {
+            ink.apply(&reply)?;
+            ink.apply(&erase)?;
+            assert!(
+                ink.items.len() <= MAX_VECTOR_ITEMS,
+                "pair {i}: {} items",
+                ink.items.len()
+            );
+        }
+        frame.fill(SkiaColor::TRANSPARENT);
+        ink.paint(&mut frame, 480, 240)?;
+        assert_eq!(frame.pixel(110, 60).unwrap().alpha(), 0);
+        assert_eq!(frame.pixel(130, 100).unwrap().alpha(), 255);
+        ink.apply(&json!({"type":"eraser","points":[[110,60]],"size":4}))?;
+        let before = pixels(&ink)?;
+        ink.apply(&json!({"type":"eraser","points":[[130,100]],"size":4}))?;
+        assert_ne!(before, pixels(&ink)?);
+        assert_eq!(pixels(&ink)?[100 * 480 + 130], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn erasing_one_card_preserves_the_other_and_ignores_misses() -> Result<()> {
+        let mut ink = Ink::new(480, 240);
+        for x in [60, 310] {
+            ink.apply(&json!({"type":"text1","points":[[x,40]],"text":"hello"}))?;
+        }
+        assert_eq!(card_count(&ink), 2);
+        let before = pixels(&ink)?;
+        // Eraser outside both cards and in the gap between them leaves cards untouched.
+        ink.apply(&json!({"type":"eraser","points":[[20,15],[450,15],[450,220]]}))?;
+        assert_eq!(pixels(&ink)?, before);
+        ink.apply(&json!({"type":"eraser","points":[[220,70]]}))?;
+        assert_eq!(pixels(&ink)?, before);
+        assert!(ink.items.iter().all(|item| item.eraser_count() == 0));
+
+        // Partial erasure on left card leaves right card pixel-identical.
+        ink.apply(&json!({"type":"eraser","size":20,"points":[[80,20],[80,68]]}))?;
+        let partial = pixels(&ink)?;
+        // Erasing inside an already-erased hole is a no-op and does not append redundant erasers.
+        ink.apply(&json!({"type":"eraser","size":4,"points":[[80,54]]}))?;
+        assert_eq!(partial, pixels(&ink)?);
+        assert_eq!(ink.items[0].eraser_count(), 1);
+        assert_eq!(ink.items[1].eraser_count(), 0);
+        assert_eq!(partial[66 * 480 + 80], 0);
+        for y in 0..240 {
+            let right = y * 480 + 240..(y + 1) * 480;
+            assert_eq!(&partial[right.clone()], &before[right]);
+        }
+
+        // Full wipe removes the left card cleanly while retaining the right card.
+        let wipe = json!({"type":"eraser","size":200,"points":[[100,70]]});
+        ink.apply(&wipe)?;
+        assert_eq!(card_count(&ink), 1);
+        let wiped = pixels(&ink)?;
+        ink.apply(&wipe)?;
+        assert_eq!(wiped, pixels(&ink)?);
+        Ok(())
+    }
+
+    #[test]
+    fn only_consecutive_stacked_replies_share_a_card() -> Result<()> {
+        let reply = |x, y| json!({"type":"text1","points":[[x,y]],"text":"hello"});
+        for (middle, last, expected) in [
+            (reply(96, 40), None, 2),
+            (reply(380, 60), Some(reply(96, 80)), 3),
+            (reply(96, 80), Some(reply(96, 80)), 2),
+            (
+                json!({"type":"annotations.label","text":"note","x":280,"y":50}),
+                Some(reply(96, 80)),
+                2,
+            ),
+        ] {
+            let mut ink = Ink::new(480, 240);
+            ink.apply(&reply(96, 40))?;
+            ink.apply(&middle)?;
+            if let Some(last) = last {
+                ink.apply(&last)?;
+            }
+            assert_eq!(card_count(&ink), expected, "{middle}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dark_replies_use_light_backgrounds_and_dark_text() -> Result<()> {
+        for color in ["black", "#000000"] {
+            let mut ink = Ink::new(360, 140);
+            ink.apply(&json!({"type":"text1","size":28,"points":[[45,12]],"text":"Skydive","color":color}))?;
+            let frame = pixels(&ink)?;
+            assert!(frame[16 * 360 + 65] & 255 > 230, "{color}");
+            assert!(
+                frame
+                    .chunks(360)
+                    .skip(30)
+                    .take(25)
+                    .any(|row| row[50..110].iter().any(|p| p & 255 < 80 && p >> 24 > 230))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wider_reply_at_the_same_anchor_covers_old_glyphs() -> Result<()> {
+        let reply =
+            |text| json!({"type":"text1","size":28,"color":"cyan","points":[[96,40]],"text":text});
+        let mut ink = Ink::new(480, 240);
+        ink.apply(&reply("OLD"))?;
+        ink.apply(&reply("NEW VALUE"))?;
+        let mut single = Ink::new(480, 240);
+        single.apply(&reply("NEW VALUE"))?;
+        for (old, new) in pixels(&ink)?.iter().zip(pixels(&single)?) {
+            if new >> 24 == 255 {
+                assert_eq!(*old, new);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn separate_card_backgrounds_never_cover_glyphs_on_transparent_or_opaque_canvas() -> Result<()>
+    {
+        let mut ink = Ink::new(960, 320);
+        ink.apply(&json!({"type":"computer.ink","tool":"text1","size":28,"color":"cyan","points":[[96,40]],"text":"другу ряд"}))?;
+        let before = pixels(&ink)?;
+        ink.apply(&json!({"type":"computer.ink","tool":"text1","size":28,"color":"orange","points":[[96,66]],"text":"другу ряд"}))?;
+        assert_eq!(card_count(&ink), 2);
+        let after = pixels(&ink)?;
+        for (a, b) in before.iter().zip(&after) {
+            if a & 255 > 100 {
+                assert_eq!(*a, *b);
+            }
+        }
+        // On an opaque Sandbox canvas, grazing card 2 must not restore Sandbox background pixels
+        // over card 2's own rounded background.
+        let sandbox_bg = Color(0.094, 0.11, 0.149, 1.0).to_skia();
+        let mut opaque = Pixmap::new(960, 320).unwrap();
+        opaque.fill(sandbox_bg);
+        ink.paint(&mut opaque, 960, 320)?;
+        // Card 2's interior background below card 1's text (row 80) must be black, not blue.
+        let p = opaque.pixel(110, 80).unwrap();
+        assert_eq!((p.red(), p.green(), p.blue(), p.alpha()), (0, 0, 0, 255));
+        // Card 1's cyan glyphs must still be intact on the opaque canvas too.
+        let mut opaque_before = Pixmap::new(960, 320).unwrap();
+        opaque_before.fill(sandbox_bg);
+        let mut first_only = Ink::new(960, 320);
+        first_only.apply(&json!({"type":"computer.ink","tool":"text1","size":28,"color":"cyan","points":[[96,40]],"text":"другу ряд"}))?;
+        first_only.paint(&mut opaque_before, 960, 320)?;
+        for (a, b) in opaque_before.pixels().iter().zip(opaque.pixels()) {
+            if a.blue() > 150 && a.green() > 150 && a.red() < 80 {
+                assert_eq!(a, b);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_reply_at_1080p_uses_native_glyphs_even_after_pen_and_partial_erase() -> Result<()> {
+        let coverage = |image: &Pixmap, y_range: std::ops::Range<usize>| {
+            image.pixels().as_chunks::<1920>().0[y_range]
+                .iter()
+                .flat_map(|row| row.iter())
+                .map(|p| p.blue())
+                .filter(|&b| b > 0)
+                .collect::<Vec<_>>()
+        };
+        for (size, font_px) in [(None, 26.0), (Some(28), 28.0)] {
+            let mut ink = Ink::new(1280, 720);
+            let mut reply = json!({"type":"text1","points":[[96,40]],"text":"H"});
+            if let Some(size) = size {
+                reply["size"] = json!(size);
+            }
+            ink.apply(&reply)?;
+            let mut frame = Pixmap::new(1920, 1080).unwrap();
+            ink.paint(&mut frame, 1920, 1080)?;
+            let height = frame
+                .pixels()
+                .as_chunks::<1920>()
+                .0
+                .iter()
+                .filter(|row| row.iter().any(|p| p.alpha() == 255))
+                .count();
+            assert!((58..=66).contains(&height), "pill height {height}");
+
+            let mut reference = Pixmap::new(64, 64).unwrap();
+            TextBlock::styled("H", font_px, 64, Weight::MEDIUM, 1.36)?.draw(
+                &mut reference,
+                0,
+                0,
+                Color::parse("primary"),
+            );
+            let expected: Vec<_> = reference
+                .pixels()
+                .iter()
+                .map(|p| p.blue())
+                .filter(|&b| b > 0)
+                .collect();
+            assert!(!expected.is_empty() && coverage(&frame, 0..1080) == expected);
+
+            // Adding a pen stroke, a second card, and partially erasing the bottom-right corner
+            // of the first card must keep the first card's glyph native-scale crisp at 1080p!
+            ink.apply(
+                &json!({"type":"pen","color":"red","size":6,"points":[[500,500],[600,500]]}),
+            )?;
+            ink.apply(
+                &json!({"type":"text1","color":"orange","points":[[500,300]],"text":"second"}),
+            )?;
+            ink.apply(&json!({"type":"eraser","size":8,"points":[[96,82]]}))?;
+            assert!(ink.base_raster.is_none());
+            let mut after = Pixmap::new(1920, 1080).unwrap();
+            ink.paint(&mut after, 1920, 1080)?;
+            assert_eq!(coverage(&after, 0..200), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn attached_and_standalone_labels_render_crisp_at_hidpi() -> Result<()> {
+        let mut ink = Ink::new(1280, 720);
+        ink.apply(&json!({"type":"annotations.label","size":20,"x":96,"y":40,"text":"H","color":"primary"}))?;
+        let mut frame = Pixmap::new(1920, 1080).unwrap();
+        ink.paint(&mut frame, 1920, 1080)?;
+        let got: Vec<_> = frame
+            .pixels()
+            .iter()
+            .map(|p| p.blue())
+            .filter(|&b| b > 0)
+            .collect();
+        let mut reference = Pixmap::new(64, 64).unwrap();
+        TextBlock::styled("H", 30.0, 64, Weight::MEDIUM, 1.36)?.draw(
+            &mut reference,
+            0,
+            0,
+            Color::parse("primary"),
+        );
+        let expected: Vec<_> = reference
+            .pixels()
+            .iter()
+            .map(|p| p.blue())
+            .filter(|&b| b > 0)
+            .collect();
+        assert!(!expected.is_empty() && got == expected);
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_card_wraps_long_text_and_widens_huge_replies() -> Result<()> {
+        // Moderately long reply wraps inside the 42% desktop column.
+        let mut ink = Ink::new(1280, 720);
+        ink.apply(&json!({"type":"computer.ink","tool":"text1","points":[[32,32]],"text":"a very long message ".repeat(24)}))?;
+        let mut image = Pixmap::new(1920, 1080).unwrap();
+        ink.paint(&mut image, 1920, 1080)?;
+        let width = image
+            .pixels()
+            .as_chunks::<1920>()
+            .0
+            .iter()
+            .filter_map(|row| row.iter().rposition(|p| p.blue() > 0))
+            .max()
+            .unwrap()
+            + 1
+            - 48;
+        assert!((720..=807).contains(&width), "text width {width}");
+        assert!(image.pixels()[300 * 1920..].iter().any(|p| p.blue() > 0));
+
+        // Huge reply exceeding canvas height at 42% width widens across available canvas width
+        // instead of crushing into an illegible narrow strip.
+        let mut huge = Ink::new(1280, 720);
+        huge.apply(&json!({"type":"computer.ink","tool":"text1","points":[[32,32]],"text":"a very long message ".repeat(140)}))?;
+        let mut huge_img = Pixmap::new(1920, 1080).unwrap();
+        huge.paint(&mut huge_img, 1920, 1080)?;
+        let huge_width = huge_img
+            .pixels()
+            .as_chunks::<1920>()
+            .0
+            .iter()
+            .filter_map(|row| row.iter().rposition(|p| p.blue() > 0))
+            .max()
+            .unwrap()
+            + 1;
+        assert!(
+            huge_width > 1200,
+            "expected huge reply to widen beyond 42% column, got {huge_width}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unicode_rtl_cjk_emoji_and_combining_marks_fit_compact_cards() -> Result<()> {
+        for (label, text) in [
+            ("arabic", "مرحبا"),
+            ("hebrew", "שלום"),
+            ("cjk", "日本語テスト"),
+            ("combining", "e\u{0301} a\u{0302}\u{0308}"),
+            ("emoji", "OK 🚀"),
+        ] {
+            let mut ink = Ink::new(1280, 720);
+            ink.apply(&json!({"type":"text1","points":[[96,40]],"text":text}))?;
+            let [InkItem::Card(card)] = ink.items.as_slice() else {
+                panic!("expected card for {label}");
+            };
+            // A short word must stay compact, never stretched to the 42% wrap limit (~537 px).
+            let bounds = card.bounds();
+            assert!(
+                bounds.width() < 260.0,
+                "{label} card unexpectedly wide: {}",
+                bounds.width()
+            );
+            let mut frame = Pixmap::new(1920, 1080).unwrap();
+            ink.paint(&mut frame, 1920, 1080)?;
+            assert!(
+                frame.pixels().iter().any(|p| p.alpha() == 255),
+                "{label} rendered empty"
+            );
+        }
+        // Zero-width space is non-whitespace and must not panic during shaping or painting.
+        let mut zwsp = Ink::new(640, 480);
+        zwsp.apply(&json!({"type":"text1","points":[[96,40]],"text":"\u{200b}"}))?;
+        let _ = pixels(&zwsp)?;
+        Ok(())
+    }
+
+    #[test]
+    fn stacked_replies_match_one_card_down_to_the_descenders() -> Result<()> {
+        let reply = |y, text: &str| json!({"type":"computer.ink","tool":"text1","color":"cyan","size":28,"points":[[96,y]],"text":text});
+        let compare = |lines: &[(i32, &str)]| -> Result<Ink> {
+            let mut stacked = Ink::new(960, 320);
+            for &(y, text) in lines {
+                stacked.apply(&reply(y, text))?;
+            }
+            assert_eq!(card_count(&stacked), 1, "{lines:?}");
+            let mut multiline = Ink::new(960, 320);
+            let text = lines
+                .iter()
+                .map(|(_, text)| *text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            multiline.apply(&reply(40, &text))?;
+            assert!(pixels(&stacked)? == pixels(&multiline)?, "{lines:?}");
+            Ok(stacked)
+        };
+        compare(&[
+            (40, "first"),
+            (66, "second"),
+            (92, "third"),
+            (118, "fourth"),
+        ])?;
+        let wrapped = "A desktop reply long enough to wrap onto another line of text.";
+        assert_eq!(
+            shape_lines(
+                wrapped,
+                28.0 * 2.0 / 3.0,
+                (960.0 * 0.42) as i32,
+                Weight::MEDIUM,
+                1.36
+            )?
+            .lines
+            .len(),
+            2
+        );
+        compare(&[(40, wrapped), (78, "next")])?;
+        let line = "другу ряд";
+        let mut stacked = compare(&[(40, line), (78, line), (120, line)])?;
+        let frame = pixels(&stacked)?;
+        for row in 0..26 {
+            let start = (49 + row) * 960;
+            for offset in [26, 52] {
+                let other = start + offset * 960;
+                assert!(
+                    frame[start..start + 960]
+                        .iter()
+                        .zip(&frame[other..other + 960])
+                        .all(|(a, b)| a & 255 == b & 255)
+                );
+            }
+        }
+        stacked
+            .apply(&json!({"type":"computer.ink","tool":"eraser","size":16,"points":[[120,80]]}))?;
+        let erased = pixels(&stacked)?;
+        assert_eq!(erased[80 * 960 + 120], 0);
+        assert!(erased[90 * 960..] == frame[90 * 960..]);
         Ok(())
     }
 
@@ -927,6 +2076,16 @@ mod tests {
             rows.len() > 45 && rows.last().unwrap() - rows[0] > 60 && *rows.last().unwrap() < 204
         );
         Ok(())
+    }
+
+    #[test]
+    fn pixmap_to_bgra_in_place_swaps_red_and_blue() {
+        let mut pixmap = Pixmap::new(2, 1).unwrap();
+        pixmap
+            .data_mut()
+            .copy_from_slice(&[10, 20, 30, 255, 40, 50, 60, 128]);
+        pixmap_to_bgra_in_place(&mut pixmap);
+        assert_eq!(pixmap.data(), &[30, 20, 10, 255, 60, 50, 40, 128]);
     }
 
     #[test]
@@ -955,6 +2114,39 @@ mod tests {
         assert!(ink.shapes.is_empty());
         Ok(())
     }
+    #[test]
+    fn partial_reply_erase_survives_compaction_and_scaled_redraw() -> Result<()> {
+        for compact in [false, true] {
+            let mut ink = Ink::new(480, 240);
+            ink.apply(
+                &json!({"type":"text1","points":[[96,40]],"text":"first line\nsecond line"}),
+            )?;
+            ink.apply(
+                &json!({"type":"pen","size":20,"color":"#ff0000ff","points":[[25,60],[150,60]]}),
+            )?;
+            if compact {
+                for _ in 0..MAX_VECTOR_ITEMS {
+                    ink.apply(&json!({"type":"pen","points":[[320,30],[360,30]]}))?;
+                }
+                assert!(ink.base_replies.is_some());
+            }
+            let erase = |x, size| json!({"type":"eraser","points":[[x,60]],"size":size});
+            assert!(!ink.apply(&erase(40, 12))?);
+            assert!(ink.apply(&erase(110, 20))?);
+            assert!(!ink.apply(&erase(110, 20))?);
+            assert!(!ink.apply(&erase(110, 6))?);
+            for (w, h) in [(480, 240), (720, 360), (960, 480)] {
+                let mut frame = Pixmap::new(w, h).unwrap();
+                ink.paint(&mut frame, w as i32, h as i32)?;
+                let at = |x, y| frame.pixel(x * w / 480, y * h / 240).unwrap();
+                assert_eq!(at(110, 60).alpha(), 0);
+                assert_eq!(at(140, 60).red(), 255);
+                assert_ne!(at(110, 100).alpha(), 0);
+            }
+            assert!(ink.apply(&erase(140, 10))?);
+        }
+        Ok(())
+    }
 
     #[test]
     fn reply_erasure_ignores_pen_strokes_misses_and_repeated_passes() -> Result<()> {
@@ -974,7 +2166,6 @@ mod tests {
         let mut ink = Ink::new(640, 480);
         assert!(ink.is_empty());
 
-        // Invalid empty text1 must not allocate surfaces or reply coverage.
         assert!(
             ink.apply(
                 &json!({"type":"computer.ink","tool":"text1","points":[[64,32]],"text":"   "})
@@ -982,12 +2173,11 @@ mod tests {
             .is_err()
         );
         assert!(ink.is_empty());
-        assert!(ink.surface.is_none() && ink.replies.is_none());
 
         // Erasing a pen stroke must not report a reply clear.
         assert!(!ink.apply(&outline())?);
         assert!(!ink.is_empty());
-        assert!(ink.replies.is_none());
+        assert!(ink.base_replies.is_none());
         assert!(!ink.apply(&json!({
             "type": "computer.ink",
             "tool": "eraser",
@@ -1038,7 +2228,7 @@ mod tests {
         }))?);
         assert!(ink.apply(&json!({"type":"annotations.clear"}))?);
         assert!(ink.is_empty());
-        assert!(ink.replies.is_none());
+        assert!(ink.base_replies.is_none());
 
         ink.set_status("Working".into(), Tone::Info);
         assert!(!ink.is_empty());

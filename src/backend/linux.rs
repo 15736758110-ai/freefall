@@ -10,13 +10,14 @@ use enigo::{Axis, Coordinate, Direction, Enigo, Key as EnigoKey, Keyboard, Mouse
 use serde_json::{Value, json};
 use tokio::{
     process::Child,
+    sync::watch,
     time::{Instant, sleep, timeout},
 };
 
 #[cfg(target_os = "linux")]
 use super::portal::PortalInput;
 use super::{
-    capture::{Compositor, Monitor},
+    capture::{Capture, Compositor, DisplayTarget, Monitor, Source},
     keys,
 };
 
@@ -51,11 +52,13 @@ use crate::{
     cursor::Cursor,
     options::{executable, ydotool_socket},
     process::{Worker, command, output, run},
+    renderer::Renderer,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum InputBackend {
     Sway,
+    Niri,
     Hyprland,
     Portal,
     X11Enigo,
@@ -71,6 +74,7 @@ pub(crate) fn select_input_backend(
 ) -> InputBackend {
     match compositor {
         Compositor::Sway => InputBackend::Sway,
+        Compositor::Niri => InputBackend::Niri,
         Compositor::Hyprland => InputBackend::Hyprland,
         Compositor::X11 => InputBackend::X11Enigo,
         Compositor::GnomeWayland | Compositor::KdeWayland => {
@@ -146,11 +150,55 @@ async fn dbus_call_bool(_: &str, _: &str, _: &str, _: &str, _: bool) -> Result<(
     bail!("D-Bus calls are only supported on Linux")
 }
 
+const UNCONFIRMED: &str = "Wayland input release was not confirmed";
+
+#[derive(PartialEq)]
+enum HyprlandInput {
+    Undecided,
+    Virtual,
+    Ydotool,
+}
+
+enum WaylandDevices {
+    Idle,
+    Running {
+        worker: Box<Worker>,
+        // Cancellation can leave a partial request or an unread acknowledgement.
+        dirty: bool,
+        may_hold_input: bool,
+    },
+    Unconfirmed,
+}
+
+async fn stop_confirmed(worker: &mut Worker) -> Result<()> {
+    drop(worker.writer.take());
+    let status = match timeout(Duration::from_secs(1), worker.child.wait()).await {
+        Ok(status) => status.context("Waiting for Wayland worker")?,
+        Err(_) => {
+            worker
+                .child
+                .kill()
+                .await
+                .context("Stopping stalled Wayland worker")?;
+            bail!("Wayland worker timed out during shutdown");
+        }
+    };
+    // Exit 2 reports a command failure after a successful release round trip.
+    ensure!(
+        matches!(status.code(), Some(0 | 2)),
+        "Wayland worker exited with {status}"
+    );
+    Ok(())
+}
+
 pub struct Linux {
-    monitor: Monitor,
+    monitor: Arc<Monitor>,
+    capture: watch::Sender<Option<DisplayTarget>>,
+    epoch: u64,
+    focus_uncertain: bool,
     cursor: Cursor,
-    devices: Option<Worker>,
-    hyprland_fallback: bool,
+    devices: WaylandDevices,
+    hyprland_input: HyprlandInput,
     portal: Option<PortalInput>,
     enigo: Option<Arc<Mutex<Enigo>>>,
     launcher: Option<Child>,
@@ -158,23 +206,27 @@ pub struct Linux {
     legacy_dispatch: bool,
     buttons: BTreeSet<String>,
     held_keys: BTreeSet<u32>,
-    pub modifiers: Vec<String>,
+    pub(super) modifiers: Vec<String>,
     pending_keys: Vec<u32>,
     pending_enigo_keys: Vec<EnigoKey>,
 }
 
 impl Linux {
-    #[cfg(any(test, not(target_os = "linux")))]
-    pub fn new(monitor: Monitor) -> Self {
-        Self::with_portal(monitor, None)
-    }
-
-    pub fn with_portal(monitor: Monitor, portal: Option<PortalInput>) -> Self {
-        Self {
+    pub fn new(monitor: Monitor, portal: Option<PortalInput>) -> (Self, Capture) {
+        let monitor = Arc::new(monitor);
+        let epoch = u64::from(monitor.compositor == Compositor::Niri);
+        let (send, receive) = watch::channel(Some(DisplayTarget {
+            epoch,
+            monitor: monitor.clone(),
+        }));
+        let linux = Self {
+            capture: send,
+            epoch,
+            focus_uncertain: false,
             cursor: Cursor::center(monitor.screen),
             monitor,
-            devices: None,
-            hyprland_fallback: false,
+            devices: WaylandDevices::Idle,
+            hyprland_input: HyprlandInput::Undecided,
             portal,
             enigo: None,
             launcher: None,
@@ -185,11 +237,32 @@ impl Linux {
             modifiers: vec![],
             pending_keys: vec![],
             pending_enigo_keys: vec![],
-        }
+        };
+        (linux, Capture::new(Source::Linux(receive)))
     }
 
-    fn sway(&self) -> bool {
-        self.monitor.compositor == Compositor::Sway
+    fn requires_virtual_input(&self) -> bool {
+        matches!(self.monitor.compositor, Compositor::Sway | Compositor::Niri)
+    }
+
+    pub(super) fn check_input(&self) -> Result<()> {
+        ensure!(
+            !matches!(self.devices, WaylandDevices::Unconfirmed),
+            UNCONFIRMED
+        );
+        Ok(())
+    }
+
+    fn has_holds(&self) -> bool {
+        !self.buttons.is_empty() || !self.held_keys.is_empty() || !self.modifiers.is_empty()
+    }
+
+    fn dirty(&self) -> bool {
+        matches!(self.devices, WaylandDevices::Running { dirty: true, .. })
+    }
+
+    fn niri(&self) -> bool {
+        self.monitor.compositor == Compositor::Niri
     }
     fn hyprland(&self) -> bool {
         self.monitor.compositor == Compositor::Hyprland
@@ -226,7 +299,7 @@ impl Linux {
     fn generic_wayland_unavailable_error() -> anyhow::Error {
         anyhow!(
             "Wayland input on this compositor requires ydotool with a running ydotoold daemon \
-             (start ydotoold or set YDOTOOL_SOCKET), or run under X11 (enigo), Sway, or Hyprland"
+             (start ydotoold or set YDOTOOL_SOCKET), or run under X11 (enigo), Sway, Niri, or Hyprland"
         )
     }
 
@@ -263,29 +336,221 @@ impl Linux {
         .context("X11 input timed out")??
     }
 
-    async fn devices(&mut self) -> Result<&mut Worker> {
-        if self.devices.is_none() {
-            let mut worker = Worker::start("freefall-wayland")?;
-            worker.expect("ready").await?;
-            self.devices = Some(worker);
+    // Keep the intended output across cancelled repairs, even while capture is suspended.
+    fn pin(&mut self, next: Monitor) {
+        self.monitor = Arc::new(next);
+        self.focus_uncertain = false;
+    }
+
+    fn publish(&mut self) -> Result<()> {
+        self.epoch = self
+            .epoch
+            .checked_add(1)
+            .context("Display epoch exhausted")?;
+        self.capture.send_replace(Some(DisplayTarget {
+            epoch: self.epoch,
+            monitor: self.monitor.clone(),
+        }));
+        Ok(())
+    }
+
+    pub(super) async fn prepare_action(&mut self) -> Result<()> {
+        self.check_input()?;
+        if self.niri() {
+            ensure!(self.capture.borrow().is_some(), "Niri display unavailable");
+            if self.has_holds() || self.dirty() {
+                // EOF round-trips all releases before focus can warp the pointer.
+                self.stop_devices().await?;
+            }
+            self.focus_uncertain = true;
         }
-        Ok(self.devices.as_mut().unwrap())
+        Ok(())
+    }
+
+    pub(super) async fn restore_display(&mut self, renderer: &mut Option<Renderer>) -> Result<()> {
+        if !self.requires_virtual_input() && !self.buttons.is_empty() {
+            self.release_buttons().await?;
+            self.hyprland_input = HyprlandInput::Undecided;
+        }
+        if !self.niri() {
+            return Ok(());
+        }
+        self.stop_devices().await?;
+        if !self.focus_uncertain {
+            let data = run("niri", &["msg", "-j", "outputs"]).await?;
+            let outputs = serde_json::from_str(&data)?;
+            if let Some(output) = self.monitor.pinned_output(&outputs)? {
+                if let Some(next) = self.monitor.niri_replacement(output) {
+                    self.pin(next);
+                } else if self.capture.borrow().is_some()
+                    && !renderer.as_ref().is_some_and(Renderer::is_closed)
+                {
+                    return Ok(());
+                }
+            } else {
+                self.focus_uncertain = true;
+            }
+        }
+        self.capture.send_replace(None);
+        if self.focus_uncertain {
+            let mut next = Monitor::detect(Compositor::Niri).await?;
+            next.screen = self.monitor.screen;
+            self.pin(next);
+        }
+        let next = &self.monitor;
+        if let Some(overlay) = renderer {
+            if overlay.is_closed() {
+                *overlay = Renderer::wayland(
+                    next.screen,
+                    next.output.clone().map(crate::overlay::OutputTarget::Name),
+                )
+                .await?;
+            } else {
+                overlay
+                    .retarget(next.output.as_deref().context("Missing Niri output name")?)
+                    .await?;
+            }
+        }
+        self.publish()
+    }
+
+    pub(super) async fn sync_niri_monitor(&mut self, renderer: &Renderer) -> Result<()> {
+        self.check_input()?;
+        if !self.niri() {
+            return Ok(());
+        }
+        ensure!(self.capture.borrow().is_some(), "Niri display unavailable");
+        let next = Monitor::focused_output()
+            .await
+            .and_then(|target| self.monitor.niri_change(&target));
+        let Some(next) = next.transpose() else {
+            self.focus_uncertain = false;
+            return Ok(());
+        };
+
+        self.capture.send_replace(None);
+        let pinned = next.map(|monitor| self.pin(monitor));
+        self.stop_devices().await?;
+        pinned?;
+        renderer
+            .retarget(
+                self.monitor
+                    .output
+                    .as_deref()
+                    .context("Missing Niri output name")?,
+            )
+            .await?;
+        self.publish()
+    }
+
+    async fn stop_devices(&mut self) -> Result<()> {
+        self.check_input()?;
+        let held = self.has_holds();
+        let scoped = self.requires_virtual_input();
+        let WaylandDevices::Running {
+            worker,
+            dirty,
+            may_hold_input,
+        } = &mut self.devices
+        else {
+            return Ok(());
+        };
+        *dirty = true;
+        let result = stop_confirmed(worker).await;
+        if result.is_err() && scoped && (*may_hold_input || held) {
+            self.devices = WaylandDevices::Unconfirmed;
+            if self.niri() {
+                self.capture.send_replace(None);
+            }
+            return result.context(UNCONFIRMED);
+        }
+        self.devices = WaylandDevices::Idle;
+        // A helper used only for Super shortcuts cannot release ydotool holds.
+        if self.hyprland_input != HyprlandInput::Ydotool {
+            self.buttons.clear();
+            self.held_keys.clear();
+            self.modifiers.clear();
+        }
+        result
+    }
+
+    async fn start_devices(&mut self) -> Result<()> {
+        self.check_input()?;
+        if matches!(self.devices, WaylandDevices::Idle) {
+            let args = if self.niri() {
+                Some([
+                    "--output",
+                    self.monitor
+                        .output
+                        .as_deref()
+                        .context("Missing Niri output name")?,
+                ])
+            } else {
+                None
+            };
+            let worker = Worker::start_graceful("freefall-wayland", args.into_iter().flatten())?;
+            self.devices = WaylandDevices::Running {
+                worker: Box::new(worker),
+                dirty: true,
+                may_hold_input: false,
+            };
+            let WaylandDevices::Running { worker, dirty, .. } = &mut self.devices else {
+                unreachable!()
+            };
+            if let Err(error) = worker.expect("ready").await {
+                self.stop_devices().await?;
+                return Err(error);
+            }
+            *dirty = false;
+            if self.hyprland() && self.hyprland_input == HyprlandInput::Undecided {
+                self.hyprland_input = HyprlandInput::Virtual;
+            }
+        }
+        Ok(())
+    }
+
+    async fn send_device_input(&mut self, payload: Value) -> Result<()> {
+        self.start_devices().await?;
+        let WaylandDevices::Running {
+            worker,
+            dirty,
+            may_hold_input,
+        } = &mut self.devices
+        else {
+            unreachable!()
+        };
+        *dirty = true;
+        *may_hold_input = match payload["op"].as_str() {
+            Some("move" | "scroll") => false,
+            Some("button" | "key") => payload["down"] == true,
+            Some("modifiers") => payload["mods"] != 0,
+            _ => true,
+        };
+        if let Err(error) = worker.input(payload).await {
+            self.stop_devices().await?;
+            return Err(error);
+        }
+        *dirty = false;
+        *may_hold_input = false;
+        Ok(())
     }
 
     // Negotiate before sending input. Once a button might be down, switching
     // devices or replaying an unacknowledged event can leave it stuck.
     async fn use_virtual_input(&mut self) -> bool {
         if !self.hyprland() {
-            return self.sway();
+            return self.requires_virtual_input();
         }
-        if self.hyprland_fallback {
-            return false;
+        match self.hyprland_input {
+            HyprlandInput::Virtual => return true,
+            HyprlandInput::Ydotool => return false,
+            HyprlandInput::Undecided => {}
         }
-        if let Err(err) = self.devices().await {
+        if let Err(err) = self.start_devices().await {
             eprintln!(
                 "[INPUT] Hyprland virtual devices unavailable: {err:#}. Falling back to ydotool."
             );
-            self.hyprland_fallback = true;
+            self.hyprland_input = HyprlandInput::Ydotool;
             return false;
         }
         true
@@ -303,7 +568,11 @@ impl Linux {
     }
 
     async fn ydotool(&self, args: &[&str]) -> Result<()> {
-        ensure!(!self.sway(), "Global input is disabled for Sway");
+        ensure!(
+            !self.requires_virtual_input(),
+            "Global input is disabled for {:?}",
+            self.monitor.compositor
+        );
         ensure!(
             self.monitor.compositor != Compositor::None,
             "No display server detected (set WAYLAND_DISPLAY or DISPLAY)"
@@ -316,7 +585,7 @@ impl Linux {
             cmd.env("YDOTOOL_SOCKET", socket);
         }
         let result = output(cmd.args(args), Duration::from_secs(3)).await;
-        if self.hyprland_fallback {
+        if self.hyprland_input == HyprlandInput::Ydotool {
             result.context("Hyprland input needs a working freefall-wayland helper or ydotool with a running ydotoold")?;
         } else {
             result?;
@@ -327,12 +596,13 @@ impl Linux {
     async fn move_to(&mut self, cursor: Cursor) -> Result<()> {
         let Cursor { x, y } = cursor;
         let (sx, sy) = self.monitor.position(cursor);
-        if self.sway() {
+        if self.requires_virtual_input() {
             let screen = self.monitor.screen;
-            self.devices()
-                .await?
-                .input(json!({"op":"move","x":x,"y":y,"width":screen.width,"height":screen.height}))
-                .await?;
+            self.send_device_input(json!({
+                "op":"move", "x":x, "y":y, "width":screen.width, "height":screen.height,
+                "transform":self.monitor.transform,
+            }))
+            .await?;
         } else if self.hyprland() {
             // A seat without a mouse needs the virtual pointer before the
             // first cursor warp can give a window pointer focus.
@@ -366,18 +636,27 @@ impl Linux {
         Ok(())
     }
 
+    async fn ensure_output_cursor(&mut self) -> Result<()> {
+        if self.niri() {
+            self.move_to(self.cursor).await?;
+        }
+        Ok(())
+    }
+
     async fn button(&mut self, button: &str, down: bool) -> Result<()> {
         let code = keys::button(button)?;
         let virtual_input = self.use_virtual_input().await;
-        // Register before awaiting the process. Disconnect can interrupt either edge.
-        if down {
+        // Track host presses before awaiting them. The worker releases unacknowledged
+        // virtual presses on EOF.
+        if down && !virtual_input {
             self.buttons.insert(button.to_owned());
         }
         if virtual_input {
-            self.devices()
-                .await?
-                .input(json!({"op":"button","code":code,"down":down}))
+            self.send_device_input(json!({"op":"button","code":code,"down":down}))
                 .await?;
+            if down {
+                self.buttons.insert(button.to_owned());
+            }
         } else if let Some(portal) = &mut self.portal {
             portal.button(code, down).await?;
         } else if self.x11() {
@@ -578,15 +857,15 @@ impl Linux {
             // assigns temporary keycodes which can trigger a different binding.
             let ctrl_alt_fn = matches!(code, 59..=68 | 87 | 88) && mask & (4 | 8) == (4 | 8);
             let shortcut = !mods.is_empty() || key.len() > 1 || key == " ";
-            if self.sway()
+            if self.requires_virtual_input()
                 || super_chord
                 || self.hyprland() && (code == keys::KEY_LEFTMETA || ctrl_alt_fn)
                 || shortcut && self.use_virtual_input().await
             {
                 return self
-                    .devices()
-                    .await?
-                    .input(json!({"op":"press","code":code,"mods":mask|u32::from(shifted)}))
+                    .send_device_input(
+                        json!({"op":"press","code":code,"mods":mask|u32::from(shifted)}),
+                    )
                     .await;
             }
             let can_ydotool = if self.generic_wayland() {
@@ -664,7 +943,7 @@ impl Linux {
             }
             return Err(Self::generic_wayland_unavailable_error());
         }
-        if self.sway() || executable("wtype").is_some() {
+        if self.requires_virtual_input() || executable("wtype").is_some() {
             run("wtype", &["-s", "45", "--", text]).await?;
         } else {
             self.ydotool(&["type", "--key-delay", "1", "--", text])
@@ -835,6 +1114,15 @@ impl Linux {
                     )
                     .await
                 }
+                key @ ("space_left" | "space_right") if self.niri() => {
+                    let action = if key == "space_left" {
+                        "focus-workspace-up"
+                    } else {
+                        "focus-workspace-down"
+                    };
+                    run("niri", &["msg", "action", action]).await?;
+                    Ok(())
+                }
                 key @ ("space_left" | "space_right") if self.gnome() => {
                     let arrow = if key == "space_left" { "left" } else { "right" };
                     self.press(arrow, &["super".into(), "alt".into()]).await
@@ -866,6 +1154,8 @@ impl Linux {
         if let Some(start) = cmd.get("from") {
             self.move_to(self.cursor.target(start, self.monitor.screen)?)
                 .await?;
+        } else {
+            self.ensure_output_cursor().await?;
         }
         let target = cmd.get("to").unwrap_or(cmd);
         if target.get("x").is_none() && target.get("y").is_none() {
@@ -891,20 +1181,19 @@ impl Linux {
             return Ok(());
         }
         let virtual_input = self.use_virtual_input().await;
-        if down {
-            // Track even an unacknowledged press so cancellation can release it.
+        if down && !virtual_input {
             self.held_keys.insert(code);
-        } else if (virtual_input && self.devices.is_none()) || (self.x11() && self.enigo.is_none())
-        {
+        } else if !down && self.x11() && self.enigo.is_none() {
             // Device startup failed before the press could be sent.
             self.held_keys.remove(&code);
             return Ok(());
         }
         if virtual_input {
-            self.devices()
-                .await?
-                .input(json!({"op":"key","code":code,"down":down}))
+            self.send_device_input(json!({"op":"key","code":code,"down":down}))
                 .await?;
+            if down {
+                self.held_keys.insert(code);
+            }
         } else if let Some(portal) = &mut self.portal {
             portal.key_code(code, down).await?;
         } else if self.x11() {
@@ -930,48 +1219,62 @@ impl Linux {
     }
 
     async fn hold(&mut self, key: &str, down: bool) -> Result<()> {
-        let had_modifiers = !self.modifiers.is_empty();
-        if !down && key.is_empty() {
-            self.release_held_inputs().await;
+        let mut err = None;
+        let next = if !down && key.is_empty() {
+            err = self.release_held_inputs().await.err();
             if let Some(portal) = &mut self.portal
                 && let Err(e) = portal.release_all().await
             {
-                eprintln!("[INPUT] Releasing portal input: {e:#}");
+                err.get_or_insert(e);
             }
-            self.modifiers.clear();
+            Vec::new()
         } else {
             let Ok((_, code, _)) = keys::modifier(key) else {
                 let (code, _) =
                     keys::key(key).with_context(|| format!("Unsupported held key: {key}"))?;
                 return self.key_edge(code, down).await;
             };
-            self.modifiers
-                .retain(|m| !keys::modifier(m).is_ok_and(|(_, held, _)| held == code));
+            let mut next = self.modifiers.clone();
+            next.retain(|m| !keys::modifier(m).is_ok_and(|(_, held, _)| held == code));
             if down {
-                self.modifiers.push(key.to_owned());
+                next.push(key.to_owned());
+            }
+            next
+        };
+        if self.requires_virtual_input()
+            || (!self.modifiers.is_empty() || !next.is_empty()) && self.use_virtual_input().await
+        {
+            let mods = keys::mask(&next)?;
+            if let Err(e) = self
+                .send_device_input(json!({"op":"modifiers","mods":mods}))
+                .await
+            {
+                return Err(err.unwrap_or(e));
             }
         }
-        if (had_modifiers || !self.modifiers.is_empty()) && self.use_virtual_input().await {
-            let mods = keys::mask(&self.modifiers)?;
-            self.devices()
-                .await?
-                .input(json!({"op":"modifiers","mods":mods}))
-                .await?;
-        }
-        Ok(())
+        self.modifiers = next;
+        err.map_or(Ok(()), Err)
     }
 
     async fn inspect(&self) -> String {
         let (w, h) = *self.monitor.dimensions.read().unwrap();
         let screen = self.monitor.screen;
         let mut description = format!("display={w}x{h}; stream={}x{}", screen.width, screen.height);
-        if self.hyprland()
-            && let Ok(data) = run("hyprctl", &["activewindow", "-j"]).await
+        let (window, class) = match self.monitor.compositor {
+            Compositor::Hyprland => (run("hyprctl", &["activewindow", "-j"]).await, "class"),
+            Compositor::Niri => (
+                run("niri", &["msg", "-j", "focused-window"]).await,
+                "app_id",
+            ),
+            _ => return description,
+        };
+        if let Ok(data) = window
             && let Ok(win) = serde_json::from_str::<Value>(&data)
+            && win.is_object()
         {
             description.push_str(&format!(
                 "; active_class={}; active_title={}",
-                win["class"], win["title"]
+                win[class], win["title"]
             ));
         }
         description
@@ -996,6 +1299,8 @@ impl Linux {
                 if cmd.get("x").is_some() || cmd.get("y").is_some() {
                     self.move_to(self.cursor.target(cmd, self.monitor.screen)?)
                         .await?;
+                } else {
+                    self.ensure_output_cursor().await?;
                 }
                 self.start_pointer_modifiers().await?;
                 for _ in 0..count {
@@ -1006,12 +1311,11 @@ impl Linux {
             }
             "computer.drag" => self.drag(cmd, button).await?,
             "computer.scroll" => {
+                self.ensure_output_cursor().await?;
                 let (dx, dy) = keys::scroll(cmd);
                 if self.use_virtual_input().await {
                     // A negative vertical service delta scrolls down, opposite to Wayland.
-                    self.devices()
-                        .await?
-                        .input(json!({"op":"scroll","dx":-dx,"dy":-dy}))
+                    self.send_device_input(json!({"op":"scroll","dx":-dx,"dy":-dy}))
                         .await?;
                 } else if self.portal.is_some() {
                     self.start_pointer_modifiers().await?;
@@ -1050,6 +1354,9 @@ impl Linux {
                 let down = kind == "computer.hold";
                 let field = |name: &str| cmd[name].as_str().filter(|s| !s.is_empty());
                 if let Some(button) = field("button") {
+                    if down {
+                        self.ensure_output_cursor().await?;
+                    }
                     self.button(&button.to_ascii_lowercase(), down).await?;
                 } else {
                     let key = field("key").or_else(|| field("character")).unwrap_or("");
@@ -1075,54 +1382,310 @@ impl Linux {
     }
 
     pub async fn execute(&mut self, kind: &str, cmd: &Value) -> Result<()> {
+        self.check_input()?;
+        ensure!(self.capture.borrow().is_some(), "Niri display unavailable");
+        // Recover before constructing any payload from the previous modifier state.
+        if self.dirty() {
+            self.stop_devices().await?;
+        }
         let result = self.action(kind, cmd).await;
         if result.is_err() {
-            self.release_held_inputs().await;
-            if let Err(e) = self.release_pending_keys().await {
-                eprintln!("[INPUT] Releasing keys: {e:#}");
-            }
+            self.release_held_inputs()
+                .await
+                .and(self.release_pending_keys().await)?;
         }
         result
     }
 
-    async fn release_held_inputs(&mut self) {
+    async fn release_held_inputs(&mut self) -> Result<()> {
+        if self.dirty() && self.hyprland_input != HyprlandInput::Ydotool {
+            return self.stop_devices().await;
+        }
+        self.check_input()?;
+        let mut result = Ok(());
         for code in self.held_keys.clone() {
             if let Err(e) = self.key_edge(code, false).await {
-                eprintln!("[INPUT] Releasing key {code}: {e:#}");
                 self.held_keys.remove(&code);
+                result = result.and(Err(e));
             }
         }
-        for button in self.buttons.clone() {
-            if let Err(e) = self.button(&button, false).await {
-                eprintln!("[INPUT] Releasing {button}: {e:#}");
-            }
-        }
+        result.and(self.release_buttons().await)
     }
 
-    pub async fn reset(&mut self) {
-        self.release_held_inputs().await;
-        self.buttons.clear();
-        if let Err(e) = self.release_pending_keys().await {
-            eprintln!("[INPUT] Releasing keys: {e:#}");
+    async fn release_buttons(&mut self) -> Result<()> {
+        let mut result = Ok(());
+        for button in self.buttons.clone() {
+            if !self.buttons.contains(&button) {
+                break;
+            }
+            result = result.and(self.button(&button, false).await);
         }
-        if let Some(portal) = &mut self.portal
-            && let Err(e) = portal.release_all().await
-        {
-            eprintln!("[INPUT] Releasing portal input: {e:#}");
+        result
+    }
+
+    pub async fn reset(&mut self) -> Result<()> {
+        // Cancellation can happen after the process changed focus but before the IPC query.
+        if self.focus_uncertain {
+            self.capture.send_replace(None);
         }
-        self.modifiers.clear();
+        let held = self.release_held_inputs().await;
+        let keys = self.release_pending_keys().await;
+        let portal = if let Some(portal) = &mut self.portal {
+            portal.release_all().await
+        } else {
+            Ok(())
+        };
+        let stopped = self.stop_devices().await;
+        if self.check_input().is_ok() {
+            self.modifiers.clear();
+        }
+        if self.buttons.is_empty() {
+            self.hyprland_input = HyprlandInput::Undecided;
+        }
         self.dms = false;
         if let Some(enigo) = self.enigo.take() {
             let _ = tokio::task::spawn_blocking(move || drop(enigo)).await;
         }
-        self.hyprland_fallback = false;
-        if let Some(mut worker) = self.devices.take() {
-            drop(worker.writer.take());
-            let _ = timeout(Duration::from_secs(1), worker.child.wait()).await;
-        }
         if let Some(mut launcher) = self.launcher.take() {
             let _ = launcher.kill().await;
         }
+        stopped.and(held).and(keys).and(portal)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod display_tests {
+    use super::*;
+    use crate::{backend::Backend, input_fixture::*, renderer::Request};
+    use std::fs;
+
+    const DP3: &str =
+        r#"{"name":"DP-3","logical":{"x":0,"y":0,"width":1080,"height":1920,"transform":"90"}}"#;
+
+    fn expect_switch(desktop: &mut Backend) -> tokio::task::JoinHandle<()> {
+        let (renderer, mut requests) = Renderer::channel();
+        desktop.renderer = Some(renderer);
+        tokio::spawn(async move {
+            let Some(Request::Retarget(output, reply)) = requests.recv().await else {
+                panic!()
+            };
+            assert_eq!(output, "DP-3");
+            reply.send(Ok(())).unwrap();
+            let Some(Request::Reset(reply)) = requests.recv().await else {
+                panic!()
+            };
+            reply.send(Ok(())).unwrap();
+        })
+    }
+
+    #[test]
+    fn niri_switch_moves_capture_clones_and_restarts_input_after_eof() -> Result<()> {
+        isolated_on(
+            "backend::linux::display_tests::niri_switch_moves_capture_clones_and_restarts_input_after_eof",
+            "NIRI_SOCKET",
+            async {
+                wayland_worker()?;
+                let opts = niri_action_options()?;
+                let mut desktop = Backend::open(&opts).await?;
+                let overlay = expect_switch(&mut desktop);
+                let capture = desktop.capture.clone();
+                let hold = json!({"type":"computer.hold","key":"ctrl"});
+                desktop.execute(&hold).await?;
+                fs::write("focus", DP3)?;
+                image::RgbImage::from_pixel(1280, 720, image::Rgb([220, 20, 20]))
+                    .save("screen.jpg")?;
+                assert_eq!(capture.jpeg().await?, fs::read("screen.jpg")?);
+                fs::write("require-eof", "")?;
+                desktop
+                    .execute(&json!({"type":"computer.text","text":"@ff next"}))
+                    .await?;
+                assert!(!capture.has_banner());
+                assert!(desktop.modifiers().is_empty());
+                assert_eq!(fs::read_to_string("stopped")?, "eof\n");
+                assert_eq!(fs::read_to_string("output")?, "--output DP-2\n");
+                image::RgbImage::from_pixel(405, 720, image::Rgb([20, 20, 220]))
+                    .save("portrait.jpg")?;
+                let frame = image::load_from_memory(&capture.jpeg().await?)?.into_rgb8();
+                assert_eq!(frame.dimensions(), (1280, 720));
+                assert!(frame.get_pixel(640, 360)[2] > 200);
+                desktop.execute(&json!({"type":"computer.click"})).await?;
+                desktop.reset().await?;
+                overlay.await?;
+                assert_eq!(
+                    fs::read_to_string("output")?,
+                    "--output DP-2\n--output DP-3\n"
+                );
+                assert_eq!(
+                    wayland_packets()?,
+                    [
+                        json!({"op":"modifiers","mods":4}),
+                        json!({"op":"move","x":640,"y":360,"width":1280,"height":720,"transform":"90"}),
+                        json!({"op":"button","code":272,"down":true}),
+                        json!({"op":"button","code":272,"down":false}),
+                    ]
+                );
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn niri_switch_stops_a_running_worker_without_holds() -> Result<()> {
+        isolated_on(
+            "backend::linux::display_tests::niri_switch_stops_a_running_worker_without_holds",
+            "NIRI_SOCKET",
+            async {
+                wayland_worker()?;
+                let opts = niri_action_options()?;
+                let motion = json!({"type":"computer.move","x":41,"y":67});
+                let action = json!({"type":"computer.text","text":"@ff next"});
+                let mut desktop = Backend::open(&opts).await?;
+                let overlay = expect_switch(&mut desktop);
+                desktop.execute(&motion).await?;
+                fs::write("focus", DP3)?;
+                desktop.execute(&action).await?;
+                assert_eq!(fs::read_to_string("stopped")?, "eof\n");
+                assert_eq!(fs::read_to_string("output")?, "--output DP-2\n");
+                desktop.execute(&json!({"type":"computer.click"})).await?;
+                assert_eq!(
+                    fs::read_to_string("output")?,
+                    "--output DP-2\n--output DP-3\n"
+                );
+                assert_eq!(
+                    wayland_packets()?,
+                    [
+                        json!({"op":"move","x":41,"y":67,"width":1280,"height":720,"transform":"Flipped180"}),
+                        json!({"op":"move","x":41,"y":67,"width":1280,"height":720,"transform":"90"}),
+                        json!({"op":"button","code":272,"down":true}),
+                        json!({"op":"button","code":272,"down":false}),
+                    ]
+                );
+                desktop.reset().await?;
+                overlay.await?;
+
+                fs::write("focus", "null")?;
+                let mut desktop = Backend::open(&opts).await?;
+                desktop.renderer = Some(Renderer::sandbox(false)?);
+                desktop.execute(&motion).await?;
+                fs::write("focus", DP3)?;
+                fs::write("fail-stop", "")?;
+                let error = desktop.execute(&action).await.unwrap_err();
+                assert!(
+                    error.to_string().contains("Wayland worker exited"),
+                    "{error:#}"
+                );
+                assert_eq!(desktop.capture.current_epoch(), None);
+                assert!(desktop.capture.jpeg().await.is_err());
+                desktop.reset().await?;
+                assert_eq!(desktop.capture.current_epoch(), None);
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn hyprland_retries_failed_button_release_before_admission() -> Result<()> {
+        isolated_on(
+            "backend::linux::display_tests::hyprland_retries_failed_button_release_before_admission",
+            "HYPRLAND_INSTANCE_SIGNATURE",
+            async {
+                let mut desktop = Backend::open(&linux_options()).await?;
+                assert_eq!(desktop.capture.current_epoch(), Some(0));
+                desktop.execute(&json!({"type":"computer.drag"})).await?;
+                fs::write("fail-up", "")?;
+                assert!(desktop.reset().await.is_err());
+                assert!(desktop.restore_display().await.is_err());
+                fs::remove_file("fail-up")?;
+                desktop.restore_display().await?;
+                desktop
+                    .execute(&json!({"type":"computer.move","x":41,"y":67}))
+                    .await?;
+                desktop.reset().await?;
+                assert!(fs::read_to_string("calls")?.ends_with(concat!(
+                    "ydotool click 0x40\n",
+                    "ydotool click 0x80\n",
+                    "ydotool click 0x80\n",
+                    "ydotool click 0x80\n",
+                    "hyprctl dispatch hl.dsp.cursor.move({x=82,y=134})\n",
+                )));
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn reconnect_preserves_the_pin_and_recovers_removed_outputs() -> Result<()> {
+        isolated_on(
+            "backend::linux::display_tests::reconnect_preserves_the_pin_and_recovers_removed_outputs",
+            "NIRI_SOCKET",
+            async {
+                let (mut linux, capture) =
+                    Linux::new(Monitor::detect(Compositor::Niri).await?, None);
+                let other = json!({"name":"DP-3","logical":{"x":0,"y":0,"width":1080,"height":1920,"transform":"90"}});
+                fs::write("focus", other.to_string())?;
+                linux.restore_display(&mut None).await?;
+                assert_eq!(capture.niri_output()?.as_deref(), Some("DP-2"));
+                assert_eq!(capture.current_epoch(), Some(1));
+
+                let changed = json!({"name":"DP-2","logical":{"x":100,"y":0,"width":800,"height":600,"transform":"180"}});
+                fs::write("outputs", json!({"DP-2":changed, "DP-3":other}).to_string())?;
+                let (renderer, mut requests) = Renderer::channel();
+                let mut renderer = Some(renderer);
+                tokio::select! {
+                    result = linux.restore_display(&mut renderer) => panic!("Unexpected restore: {result:?}"),
+                    Some(Request::Retarget(name, _)) = requests.recv() => assert_eq!(name, "DP-2"),
+                }
+                assert_eq!(capture.current_epoch(), None);
+                drop(requests);
+                assert!(renderer.as_ref().unwrap().is_closed());
+                // The fixture has no compositor. A dead overlay must prevent admission.
+                fs::remove_file("fixture")?;
+                assert!(linux.restore_display(&mut renderer).await.is_err());
+                assert_eq!(capture.current_epoch(), None);
+                let (replacement, mut requests) = Renderer::channel();
+                let mut renderer = Some(replacement);
+                let retry = async {
+                    let Some(Request::Retarget(name, reply)) = requests.recv().await else {
+                        panic!()
+                    };
+                    assert_eq!(name, "DP-2");
+                    reply.send(Ok(())).unwrap();
+                    Ok::<_, anyhow::Error>(())
+                };
+                tokio::try_join!(linux.restore_display(&mut renderer), retry)?;
+                assert_eq!(capture.niri_output()?.as_deref(), Some("DP-2"));
+                assert_eq!(linux.monitor.logical_rect, Some((100, 0, 800, 600)));
+                assert_eq!(capture.current_epoch(), Some(2));
+
+                fs::write("outputs", json!({"DP-3":other}).to_string())?;
+                linux.restore_display(&mut None).await?;
+                assert_eq!(capture.niri_output()?.as_deref(), Some("DP-3"));
+                assert_eq!(capture.current_epoch(), Some(3));
+                fs::write("focus", changed.to_string())?;
+                fs::write("outputs", json!({"DP-2":changed}).to_string())?;
+                linux.restore_display(&mut None).await?;
+                assert_eq!(capture.niri_output()?.as_deref(), Some("DP-2"));
+                assert_eq!(linux.monitor.screen.width, 1280);
+                assert_eq!(capture.current_epoch(), Some(4));
+                fs::write(
+                    "outputs",
+                    json!({"DP-2":{"name":"DP-2","logical":null}, "DP-3":other}).to_string(),
+                )?;
+                fs::write("focus", other.to_string())?;
+                linux.restore_display(&mut None).await?;
+                assert_eq!(capture.niri_output()?.as_deref(), Some("DP-3"));
+                assert_eq!(capture.current_epoch(), Some(5));
+
+                fs::write("outputs", json!({"DP-2":changed, "DP-3":other}).to_string())?;
+                linux.prepare_action().await?;
+                fs::write("focus", changed.to_string())?;
+                linux.reset().await?;
+                assert_eq!(capture.current_epoch(), None);
+                linux.restore_display(&mut None).await?;
+                assert_eq!(capture.niri_output()?.as_deref(), Some("DP-2"));
+                Ok(())
+            },
+        )
     }
 }
 
@@ -1131,7 +1694,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn input_backend_selection_preserves_sway_hyprland_x11_and_portal_wayland() {
+    fn input_backend_selection_prioritizes_native_compositors() {
+        for available in [true, false] {
+            assert_eq!(
+                select_input_backend(Compositor::Niri, available, available, available),
+                InputBackend::Niri
+            );
+        }
         assert_eq!(
             select_input_backend(Compositor::Sway, false, true, true),
             InputBackend::Sway
@@ -1187,26 +1756,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sway_refuses_global_ydotool_and_x11_init_is_lazy() -> Result<()> {
-        let sway = Linux::new(Monitor::default_for(Compositor::Sway));
-        let err = sway.ydotool(&["click", "0x40"]).await.unwrap_err();
-        assert!(err.to_string().contains("disabled for Sway"), "{err:#}");
+    async fn wayland_devices_refuse_global_ydotool_and_x11_init_is_lazy() -> Result<()> {
+        for compositor in [Compositor::Sway, Compositor::Niri] {
+            let (linux, _) = Linux::new(Monitor::default_for(compositor), None);
+            let err = linux.ydotool(&["--help"]).await.unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("Global input is disabled for {compositor:?}")
+            );
+        }
 
-        let none = Linux::new(Monitor::default_for(Compositor::None));
+        let (none, _) = Linux::new(Monitor::default_for(Compositor::None), None);
         let err = none.ydotool(&["click", "0x40"]).await.unwrap_err();
         assert!(
             err.to_string().contains("No display server detected"),
             "{err:#}"
         );
 
-        let mut x11 = Linux::new(Monitor::default_for(Compositor::X11));
+        let (mut x11, _) = Linux::new(Monitor::default_for(Compositor::X11), None);
         assert_eq!(x11.input_backend(), InputBackend::X11Enigo);
         assert!(x11.enigo.is_none());
         x11.execute("computer.hold", &json!({"key": "ctrl"}))
             .await?;
         assert_eq!(x11.modifiers, ["ctrl"]);
         assert!(x11.enigo.is_none());
-        x11.reset().await;
+        x11.reset().await?;
         assert!(x11.modifiers.is_empty());
         assert!(x11.buttons.is_empty());
         assert!(x11.pending_enigo_keys.is_empty());

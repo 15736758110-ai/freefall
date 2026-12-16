@@ -5,7 +5,7 @@ app=$(realpath "${1:-target/release/freefall}")
 test -x "$app"
 temp=$(mktemp -d)
 trap 'rm -rf -- "$temp"' EXIT
-env -u WAYLAND_DISPLAY -u SWAYSOCK -u HYPRLAND_INSTANCE_SIGNATURE \
+env -u WAYLAND_DISPLAY -u SWAYSOCK -u HYPRLAND_INSTANCE_SIGNATURE -u NIRI_SOCKET \
     -u FREEFALL_ACCESS_TOKEN -u FREEFALL_ACCOUNT_ID -u OPENAI_API_KEY \
     -u DBUS_SESSION_BUS_ADDRESS -u PYTHONOPTIMIZE \
     XDG_SESSION_TYPE=x11 XDG_CURRENT_DESKTOP=test HOME="$temp" \

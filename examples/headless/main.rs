@@ -401,9 +401,14 @@ mod linux {
                 "Unexpected socket"
             );
             ensure!(
-                ["DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE", "WAYLAND_SOCKET"]
-                    .into_iter()
-                    .all(|key| env::var_os(key).is_none()),
+                [
+                    "DISPLAY",
+                    "HYPRLAND_INSTANCE_SIGNATURE",
+                    "NIRI_SOCKET",
+                    "WAYLAND_SOCKET"
+                ]
+                .into_iter()
+                .all(|key| env::var_os(key).is_none()),
                 "Host display detected"
             );
             ensure!(
@@ -792,7 +797,7 @@ mod linux {
             (x - 5).max(0),
             y.max(0),
             (x + size * (expected.len() as i32 + 1)).min(mask.width() as i32),
-            (y + (1.2 * size as f64).round() as i32).min(mask.height() as i32),
+            (y + 2 * size).min(mask.height() as i32),
         );
         check_text_pixels(&region, expected)
     }
@@ -890,7 +895,7 @@ mod linux {
             "tool": "text1",
             "color": "cyan",
             "size": 28,
-            "points": ["160,250"],
+            "points": ["160,210"],
             "text": "Hello World",
         });
 
@@ -2064,6 +2069,7 @@ mod linux {
             "WAYLAND_DISPLAY",
             "WAYLAND_SOCKET",
             "HYPRLAND_INSTANCE_SIGNATURE",
+            "NIRI_SOCKET",
             "SWAYSOCK",
             "DBUS_SESSION_BUS_ADDRESS",
             "CODEX_HOME",

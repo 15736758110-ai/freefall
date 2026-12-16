@@ -494,6 +494,7 @@ async fn check_capture_failure(binary: &Path, tmp: &Path) -> Result<()> {
         "WAYLAND_SOCKET",
         "SWAYSOCK",
         "HYPRLAND_INSTANCE_SIGNATURE",
+        "NIRI_SOCKET",
     ] {
         cmd.env_remove(key);
     }

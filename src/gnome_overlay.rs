@@ -374,9 +374,7 @@ impl GnomeOverlay {
                     let _ = reply.send(res);
                 }
                 Request::Retarget(_, reply) => {
-                    let _ = reply.send(Err(anyhow!(
-                        "Cannot move a GNOME overlay to a Wayland output"
-                    )));
+                    let _ = reply.send(Err(anyhow!("Cannot move a GNOME overlay to Niri")));
                 }
                 Request::Reset(reply) => {
                     self.ink.reset();
