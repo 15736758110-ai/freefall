@@ -74,11 +74,19 @@ fn validate_private_file(file: &fs::File, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn acquire_lock(lock: &fs::File) -> Result<()> {
+struct FileLock(fs::File);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn acquire_lock(lock: fs::File) -> Result<FileLock> {
     let deadline = std::time::Instant::now() + LOCK_RETRY_TIMEOUT;
     loop {
         match lock.try_lock() {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(FileLock(lock)),
             Err(std::fs::TryLockError::WouldBlock) => {
                 if std::time::Instant::now() >= deadline {
                     bail!("Another process is updating accounts. Try again.");
@@ -187,7 +195,7 @@ impl Store {
             .open(parent.join(".auth.lock"))
             .context("Opening sign-in lock")?;
         validate_private_file(&lock, "Freefall sign-in lock")?;
-        acquire_lock(&lock)?;
+        let _guard = acquire_lock(lock)?;
         let mut store = Self::read(path)?;
         let result = edit(&mut store)?;
         store.save(path)?;

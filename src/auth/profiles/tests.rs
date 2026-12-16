@@ -82,9 +82,9 @@ fn edits_preserve_other_tokens_and_detect_stale_or_failed_changes() -> Result<()
     let lock = fs::OpenOptions::new()
         .write(true)
         .open(path.with_file_name(".auth.lock"))?;
-    lock.try_lock()?;
+    let guard = acquire_lock(lock)?;
     assert!(two.edit_at(&path, AccountEdit::RemoveCurrent).is_err());
-    drop(lock);
+    drop(guard);
     assert_eq!(Accounts::load_at(Some(&path), None, false)?, two);
     let single = two.edit_at(&path, AccountEdit::RemoveCurrent)?;
     let selected = single.edit_at(&path, AccountEdit::Select(first.current.clone()))?;
@@ -133,10 +133,10 @@ fn brief_lock_contention_retries_and_succeeds() -> Result<()> {
     let lock = fs::OpenOptions::new()
         .write(true)
         .open(path.with_file_name(".auth.lock"))?;
-    lock.try_lock()?;
+    let guard = acquire_lock(lock)?;
     let releaser = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(35));
-        drop(lock);
+        drop(guard);
     });
     let second = first.edit_at(&path, AccountEdit::Add("Personal".into()))?;
     releaser.join().unwrap();
