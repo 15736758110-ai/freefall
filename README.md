@@ -52,7 +52,7 @@
 
 > *“Why did the script fail? Box the typo in my editor and write the fix below it.”*
 
-![Skydive boxes the misspelled variable in Mousepad, underlines the original definition, and writes the fix on a click-through Wayland overlay next to the Python traceback in Alacritty.](docs/images/code-overlay.webp)
+[![Skydive boxes the misspelled variable in Mousepad, underlines the original definition, and writes the fix on a click-through Wayland overlay next to the Python traceback in Alacritty.](docs/images/code-overlay.webp)](https://colonelpanic8.github.io/freefall/#demo)
 
 *Live on Hyprland. Skydive switched workspaces and opened the terminal via described `Super` shortcuts, then boxed the typo and drew the fix on a click-through overlay — leaving the source file untouched.*
 
@@ -67,6 +67,7 @@ Every clip below is recorded at normal speed against live OpenAI Skydive session
 
 | Demo | Duration | What it shows |
 |---|---|---|
+| [**Freefall on Linux and Android**](https://www.youtube.com/shorts/pK75-wEBRNg) | `0:18` | Two captioned excerpts with synthetic voice prompts. Skydive marks a Python typo on Linux, then draws a parachute over a moving Android robot in Chrome. |
 | [**Live Hyprland Voice Session**](https://drive.google.com/file/d/1s1kPdYUF7U28ya_ncuNvBRCNpV4N577b/view) | `0:37` | Real desktop voice workflow — playing *Free Fallin'*, tiling `fastfetch`/`htop`, and driving `hyprtasking` & `hyprwinview` |
 | [**Live Android On-Device App**](https://drive.google.com/file/d/1I0YKMxVEWUll_I3lxqzXhACfKHETfMcG/view) | `0:38` | Standalone Kotlin/Compose app on Android — controlling Spotify, setting a timer, drawing a parachute over Android, and Q&A |
 | [**30-second Launch Tour**](https://drive.google.com/file/d/1m-KsKLVV0Tjic3oqy6FVWxd-QHIhTKmc/view) | `0:30` | Fast overview pairing live click-through code debugging with a named `@ff` local action and typing |
@@ -75,7 +76,7 @@ Every clip below is recorded at normal speed against live OpenAI Skydive session
 | [**Chart Q&A & Live Ink Follow-up**](https://drive.google.com/file/d/18RP8mQ5ON8n70hscYD-AeAPOVZA9ejBC/view) | `0:21` | Answering a question over a terminal chart, then replacing the annotation with a follow-up arrow on demand |
 | [**Full 1-Minute Desktop Tour**](https://drive.google.com/file/d/1ki3NcJ6Y4-fbgE85KvFVPHXH19WGfB8y/view) | `0:59` | All three Hyprland launch demos back-to-back with captions |
 
-[**Browse all demo recordings on Google Drive →**](https://drive.google.com/drive/folders/1OHyPtXl04xBm7VXD9hBJHuG6OQ30b1xZ)
+[**Download the media kit**](https://github.com/colonelpanic8/freefall/releases/download/v0.5.0/freefall-media-kit.zip) (ZIP, 6.6 MB) · [One-page fact sheet](https://github.com/colonelpanic8/freefall/releases/download/v0.5.0/freefall-fact-sheet.pdf) · [More recordings on Google Drive](https://drive.google.com/drive/folders/1OHyPtXl04xBm7VXD9hBJHuG6OQ30b1xZ)
 
 <table>
   <tr>
@@ -140,6 +141,8 @@ The native Kotlin/Compose Android app ([`android/`](android/)) runs directly on 
   <img src="docs/images/android-overlay.webp" width="560" alt="Freefall Android overlay showing Skydive drawing a yellow parachute and label over a falling Android alongside the floating dark Listening HUD pill.">
   <br>
   <sub>Live on Android — Skydive drawing a parachute and <code>Parachute!</code> callout while the floating HUD listens (<a href="https://drive.google.com/file/d/1I0YKMxVEWUll_I3lxqzXhACfKHETfMcG/view">watch the Android demo</a>).</sub>
+  <br>
+  <sub>Android is a trademark of Google LLC. The robot is adapted from Google’s work under <a href="https://creativecommons.org/licenses/by/3.0/">CC BY 3.0</a>.</sub>
 </div>
 
 ---

@@ -73,6 +73,7 @@ strong { color: var(--navy); font-weight: 650; }
 }
 .screen a:hover span { background: var(--blue); }
 figcaption { margin-top: 1.3rem; }
+.hero figcaption a { display: block; width: fit-content; margin-top: .25rem; }
 #try { background: #eff5ff; }
 .example, .downloads, .android { padding-block: clamp(3.5rem, 6vw, 5rem); }
 .example { grid-template-columns: 43% 50%; gap: 7%; }
