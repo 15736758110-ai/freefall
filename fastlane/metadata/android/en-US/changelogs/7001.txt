@@ -1,0 +1,2 @@
+* Fixed: Regenerated Fastlane Android changelogs with `scripts/fdroid/changelogs.py` so Android CI passes.
+* Fixed: Split F-Droid GitHub Pages build and deploy into separate workflow jobs to avoid artifact propagation races in `actions/deploy-pages`.

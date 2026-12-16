@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.7.1" date="2026-12-16">
+      <description>
+        <p>Fixed Fastlane changelog synchronization in CI and split GitHub Pages build and deploy jobs for the self-hosted F-Droid repository.</p>
+      </description>
+    </release>
     <release version="0.7.0" date="2026-12-16">
       <description>
         <p>Added X11 RandR multi-display selection, fail-closed input guards and layout-change teardown, click-through floating reply captions, opt-in X11 bar pinning, and cross-platform Save bar defaults.</p>

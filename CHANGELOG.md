@@ -2,6 +2,12 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.7.1]
+
+### Fixed
+- Regenerated Fastlane Android changelogs with `scripts/fdroid/changelogs.py` so Android CI passes.
+- Split F-Droid GitHub Pages build and deploy into separate workflow jobs to avoid artifact propagation races in `actions/deploy-pages`.
+
 ## [0.7.0]
 
 ### Added
