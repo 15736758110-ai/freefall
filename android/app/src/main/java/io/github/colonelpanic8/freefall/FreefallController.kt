@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 import io.github.colonelpanic8.freefall.auth.ChatGptAccount
 import io.github.colonelpanic8.freefall.auth.ChatGptAccountStore
@@ -113,15 +114,46 @@ class FreefallController(
     fun requestShizukuAccess() {
         val host = shizukuHost ?: return
         scope.launch {
-            host.requestAccess()
+            val result = host.requestAccess()
+            if (result == ShizukuControlHost.ALLOWED) {
+                routeErrors.remove("shizuku")
+                mutableSession.value = mutableSession.value.copy(errorBanner = null)
+            } else {
+                if (host.accessStatus() == ShizukuControlHost.ALLOWED) {
+                    routeErrors["shizuku"] = result
+                }
+                mutableSession.value = mutableSession.value.copy(errorBanner = result)
+                Toast.makeText(app, result, Toast.LENGTH_LONG).show()
+                if (result == ShizukuControlHost.SERVER_STOPPED) {
+                    host.openShizukuApp()
+                }
+            }
             refreshScreenControl()
+        }
+    }
+
+    fun openShizukuApp() {
+        val host = shizukuHost ?: return
+        if (!host.openShizukuApp()) {
+            mutableSession.value = mutableSession.value.copy(errorBanner = ShizukuControlHost.NOT_INSTALLED)
+            Toast.makeText(app, ShizukuControlHost.NOT_INSTALLED, Toast.LENGTH_LONG).show()
         }
     }
 
     fun restartShizukuHelper() {
         val host = shizukuHost ?: return
         scope.launch {
-            runCatching { host.restartHelper() }
+            val outcome = runCatching { host.restartHelper() }
+            if (outcome.isSuccess) {
+                routeErrors.remove("shizuku")
+                mutableSession.value = mutableSession.value.copy(errorBanner = null)
+                Toast.makeText(app, "Shizuku helper restarted.", Toast.LENGTH_SHORT).show()
+            } else {
+                val message = outcome.exceptionOrNull()?.message ?: ShizukuControlHost.SERVER_STOPPED
+                routeErrors["shizuku"] = message
+                mutableSession.value = mutableSession.value.copy(errorBanner = message)
+                Toast.makeText(app, message, Toast.LENGTH_LONG).show()
+            }
             refreshScreenControl()
         }
     }

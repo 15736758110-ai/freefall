@@ -95,6 +95,7 @@ class MainActivity : ComponentActivity() {
                     onCancelSignIn = controller::cancelSignIn,
                     onSignOut = controller::signOut,
                     onRequestShizuku = controller::requestShizukuAccess,
+                    onOpenShizuku = controller::openShizukuApp,
                     onRestartShizuku = controller::restartShizukuHelper,
                     onRefreshRoutes = controller::refreshScreenControl,
                     onSavePortal = { port, token ->
@@ -140,6 +141,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         permissionRevision++
         FreefallService.retryUpgrade(this)
+        freefall.shizukuHost?.onHostResumed()
         freefall.controller.refreshScreenControl()
     }
 

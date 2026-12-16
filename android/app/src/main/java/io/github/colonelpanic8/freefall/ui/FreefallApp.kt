@@ -75,6 +75,7 @@ import io.github.colonelpanic8.freefall.SessionUiState
 import io.github.colonelpanic8.freefall.auth.ChatGptAccount
 import io.github.colonelpanic8.freefall.auth.SignInState
 import io.github.colonelpanic8.freefall.control.ScreenControlStatus
+import io.github.colonelpanic8.freefall.control.ShizukuControlHost
 import io.github.colonelpanic8.freefall.data.OverlayRestMode
 import io.github.colonelpanic8.freefall.data.SettingsSnapshot
 import io.github.colonelpanic8.freefall.data.ThemeMode
@@ -96,6 +97,7 @@ internal fun FreefallApp(
     onCancelSignIn: () -> Unit,
     onSignOut: () -> Unit,
     onRequestShizuku: () -> Unit,
+    onOpenShizuku: () -> Unit,
     onRestartShizuku: () -> Unit,
     onRefreshRoutes: () -> Unit,
     onSavePortal: (Int, String) -> Unit,
@@ -167,6 +169,7 @@ internal fun FreefallApp(
                             onStartSignIn = onStartSignIn,
                             onCancelSignIn = onCancelSignIn,
                             onRequestShizuku = onRequestShizuku,
+                            onOpenShizuku = onOpenShizuku,
                             onOpenSettings = onOpenSettings,
                             onLiveMicChange = onLiveMicChange,
                             onPickSuggestion = { draft = it },
@@ -250,6 +253,7 @@ internal fun FreefallApp(
             onEffortChange = onEffortChange,
             onPreferredRouteChange = onPreferredRouteChange,
             onRequestShizuku = onRequestShizuku,
+            onOpenShizuku = onOpenShizuku,
             onRestartShizuku = onRestartShizuku,
             onRefreshRoutes = onRefreshRoutes,
             onSavePortal = onSavePortal,
@@ -334,6 +338,7 @@ private fun ReadyAndSetupContent(
     onStartSignIn: () -> Unit,
     onCancelSignIn: () -> Unit,
     onRequestShizuku: () -> Unit,
+    onOpenShizuku: () -> Unit,
     onOpenSettings: () -> Unit,
     onLiveMicChange: (Boolean) -> Unit,
     onPickSuggestion: (String) -> Unit,
@@ -380,18 +385,36 @@ private fun ReadyAndSetupContent(
             onCancelSignIn = onCancelSignIn,
         )
     } else if (!screenControl.ready) {
+        val shizukuRoute = screenControl.routes.firstOrNull { it.id == "shizuku" }
+        val showOpenShizuku =
+            shizukuSupported &&
+                (shizukuRoute?.detail == ShizukuControlHost.SERVER_STOPPED || shizukuRoute?.detail == ShizukuControlHost.PERMISSION_DENIED)
         BorderedCard {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Enable screen control", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Freefall uses Shizuku (recommended) or local Portal to stream your screen and perform taps.",
+                    shizukuRoute?.detail
+                        ?: "Freefall uses Shizuku (recommended) or local Portal to stream your screen and perform taps.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.onSurfaceVariant,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     if (shizukuSupported) {
                         Button(onClick = onRequestShizuku, shape = CircleShape, modifier = Modifier.heightIn(min = 40.dp)) {
                             Text("Allow Shizuku")
+                        }
+                    }
+                    if (showOpenShizuku) {
+                        OutlinedButton(
+                            onClick = onOpenShizuku,
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, colors.outlineVariant),
+                            modifier = Modifier.heightIn(min = 40.dp),
+                        ) {
+                            Text("Open Shizuku")
                         }
                     }
                     OutlinedButton(

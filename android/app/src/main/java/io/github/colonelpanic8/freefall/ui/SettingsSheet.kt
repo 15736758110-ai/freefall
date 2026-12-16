@@ -15,6 +15,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -80,6 +81,7 @@ internal fun SettingsSheet(
     onEffortChange: (String) -> Unit,
     onPreferredRouteChange: (String) -> Unit,
     onRequestShizuku: () -> Unit,
+    onOpenShizuku: () -> Unit,
     onRestartShizuku: () -> Unit,
     onRefreshRoutes: () -> Unit,
     onSavePortal: (Int, String) -> Unit,
@@ -144,17 +146,25 @@ internal fun SettingsSheet(
                         if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         RouteStatusRow(route)
                     }
-                    Row(
+                    FlowRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         if (shizukuSupported) {
                             OutlinedButton(
                                 onClick = onRequestShizuku,
-                                modifier = Modifier.weight(1f).heightIn(min = 40.dp),
+                                modifier = Modifier.heightIn(min = 40.dp),
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                             ) {
                                 Text("Allow Shizuku", style = MaterialTheme.typography.labelLarge)
+                            }
+                            OutlinedButton(
+                                onClick = onOpenShizuku,
+                                modifier = Modifier.heightIn(min = 40.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            ) {
+                                Text("Open Shizuku", style = MaterialTheme.typography.labelLarge)
                             }
                             OutlinedButton(
                                 onClick = onRestartShizuku,

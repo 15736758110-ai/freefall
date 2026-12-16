@@ -3,6 +3,7 @@ package io.github.colonelpanic8.freefall.control
 import android.annotation.SuppressLint
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.IBinder
@@ -10,9 +11,11 @@ import androidx.activity.ComponentActivity
 import androidx.lifecycle.Lifecycle
 import io.github.colonelpanic8.freefall.skydive.ScreenFrame
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
@@ -25,18 +28,36 @@ class ShizukuUnavailableException(
     message: String,
 ) : Exception(message)
 
-@SuppressLint("NewApi")
-class ShizukuControlHost(
-    context: Context,
-    private val onAccessChanged: () -> Unit = {},
-) {
-    private val applicationContext = context.applicationContext
-    private var surface: WeakReference<ComponentActivity>? = null
-    private var service: IDeviceControl? = null
-    private var pendingPermission: CompletableDeferred<Boolean>? = null
-    private var pendingBinding: CompletableDeferred<IDeviceControl>? = null
-    private var permissionDenied = false
+internal interface ShizukuBridge {
+    fun addListeners(
+        onPermissionResult: (requestCode: Int, granted: Boolean) -> Unit,
+        onBinderDead: () -> Unit,
+        onBinderReceived: () -> Unit,
+    )
 
+    fun isInstalled(): Boolean
+
+    fun openApp(): Boolean
+
+    fun isPreV11(): Boolean
+
+    fun pingBinder(): Boolean
+
+    fun permissionGranted(): Boolean
+
+    fun requestPermission(requestCode: Int)
+
+    fun bindUserService(connection: ServiceConnection)
+
+    fun unbindUserService(connection: ServiceConnection)
+
+    fun isServiceAlive(service: IDeviceControl): Boolean = service.asBinder().isBinderAlive
+}
+
+@SuppressLint("NewApi")
+private class AndroidShizukuBridge(
+    private val applicationContext: Context,
+) : ShizukuBridge {
     private val serviceArgs =
         rikka.shizuku.Shizuku
             .UserServiceArgs(ComponentName(applicationContext.packageName, ShizukuControlUserService::class.java.name))
@@ -45,23 +66,91 @@ class ShizukuControlHost(
             .tag("freefall-device-control")
             .version(2)
 
-    private val permissionListener =
-        rikka.shizuku.Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
-            if (requestCode != PERMISSION_REQUEST_CODE) return@OnRequestPermissionResultListener
-            val granted = grantResult == PackageManager.PERMISSION_GRANTED
-            permissionDenied = !granted
-            pendingPermission?.complete(granted)
-            onAccessChanged()
+    private var permissionListener: rikka.shizuku.Shizuku.OnRequestPermissionResultListener? = null
+    private var binderDeadListener: rikka.shizuku.Shizuku.OnBinderDeadListener? = null
+    private var binderReceivedListener: rikka.shizuku.Shizuku.OnBinderReceivedListener? = null
+
+    override fun addListeners(
+        onPermissionResult: (requestCode: Int, granted: Boolean) -> Unit,
+        onBinderDead: () -> Unit,
+        onBinderReceived: () -> Unit,
+    ) {
+        permissionListener =
+            rikka.shizuku.Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+                onPermissionResult(requestCode, grantResult == PackageManager.PERMISSION_GRANTED)
+            }
+        binderDeadListener = rikka.shizuku.Shizuku.OnBinderDeadListener { onBinderDead() }
+        binderReceivedListener = rikka.shizuku.Shizuku.OnBinderReceivedListener { onBinderReceived() }
+        rikka.shizuku.Shizuku.addRequestPermissionResultListener(checkNotNull(permissionListener))
+        rikka.shizuku.Shizuku.addBinderDeadListener(checkNotNull(binderDeadListener))
+        rikka.shizuku.Shizuku.addBinderReceivedListenerSticky(checkNotNull(binderReceivedListener))
+    }
+
+    override fun isInstalled(): Boolean =
+        try {
+            applicationContext.packageManager.getApplicationInfo(SHIZUKU_PACKAGE, 0)
+            true
+        } catch (_: PackageManager.NameNotFoundException) {
+            false
         }
 
-    private val binderDeadListener =
-        rikka.shizuku.Shizuku.OnBinderDeadListener {
-            service = null
-            pendingBinding?.completeExceptionally(ShizukuUnavailableException(SERVER_STOPPED))
-            onAccessChanged()
-        }
+    override fun openApp(): Boolean {
+        val intent =
+            applicationContext.packageManager
+                .getLaunchIntentForPackage(SHIZUKU_PACKAGE)
+                ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                ?: return false
+        return runCatching {
+            applicationContext.startActivity(intent)
+            true
+        }.getOrDefault(false)
+    }
 
-    private val binderReceivedListener = rikka.shizuku.Shizuku.OnBinderReceivedListener { onAccessChanged() }
+    override fun isPreV11(): Boolean = runCatching { rikka.shizuku.Shizuku.isPreV11() }.getOrDefault(false)
+
+    override fun pingBinder(): Boolean = runCatching { rikka.shizuku.Shizuku.pingBinder() }.getOrDefault(false)
+
+    override fun permissionGranted(): Boolean =
+        runCatching { rikka.shizuku.Shizuku.checkSelfPermission() }.getOrNull() == PackageManager.PERMISSION_GRANTED
+
+    override fun requestPermission(requestCode: Int) {
+        rikka.shizuku.Shizuku.requestPermission(requestCode)
+    }
+
+    override fun bindUserService(connection: ServiceConnection) {
+        rikka.shizuku.Shizuku.bindUserService(serviceArgs, connection)
+    }
+
+    override fun unbindUserService(connection: ServiceConnection) {
+        rikka.shizuku.Shizuku.unbindUserService(serviceArgs, connection, true)
+    }
+
+    private companion object {
+        const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
+    }
+}
+
+@SuppressLint("NewApi")
+class ShizukuControlHost internal constructor(
+    private val bridge: ShizukuBridge,
+    private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val bindTimeoutMillis: Long = BIND_TIMEOUT_MILLIS,
+    private val foregroundSurfaceOverride: (() -> Boolean)? = null,
+    private val onAccessChanged: () -> Unit = {},
+) {
+    constructor(
+        context: Context,
+        onAccessChanged: () -> Unit = {},
+    ) : this(
+        bridge = AndroidShizukuBridge(context.applicationContext),
+        onAccessChanged = onAccessChanged,
+    )
+
+    private var surface: WeakReference<ComponentActivity>? = null
+    private var service: IDeviceControl? = null
+    private var pendingPermission: CompletableDeferred<Boolean>? = null
+    private var pendingBinding: CompletableDeferred<IDeviceControl>? = null
+    private var permissionDenied = false
 
     private val connection =
         object : ServiceConnection {
@@ -69,9 +158,7 @@ class ShizukuControlHost(
                 name: ComponentName,
                 binder: IBinder,
             ) {
-                val connected = IDeviceControl.Stub.asInterface(binder)
-                service = connected
-                pendingBinding?.complete(connected)
+                onHelperConnected(IDeviceControl.Stub.asInterface(binder))
             }
 
             override fun onServiceDisconnected(name: ComponentName) {
@@ -80,9 +167,28 @@ class ShizukuControlHost(
         }
 
     init {
-        rikka.shizuku.Shizuku.addRequestPermissionResultListener(permissionListener)
-        rikka.shizuku.Shizuku.addBinderDeadListener(binderDeadListener)
-        rikka.shizuku.Shizuku.addBinderReceivedListener(binderReceivedListener)
+        bridge.addListeners(
+            onPermissionResult = { requestCode, granted ->
+                if (requestCode != PERMISSION_REQUEST_CODE) return@addListeners
+                permissionDenied = !granted
+                pendingPermission?.complete(granted)
+                onAccessChanged()
+            },
+            onBinderDead = {
+                service = null
+                pendingPermission?.completeExceptionally(ShizukuUnavailableException(SERVER_STOPPED))
+                pendingBinding?.completeExceptionally(ShizukuUnavailableException(SERVER_STOPPED))
+                onAccessChanged()
+            },
+            onBinderReceived = {
+                onAccessChanged()
+            },
+        )
+    }
+
+    internal fun onHelperConnected(connected: IDeviceControl) {
+        service = connected
+        pendingBinding?.complete(connected)
     }
 
     fun attach(activity: ComponentActivity) {
@@ -93,32 +199,41 @@ class ShizukuControlHost(
         if (surface?.get() === activity) surface = null
     }
 
+    fun onHostResumed() {
+        if (bridge.pingBinder() && bridge.permissionGranted()) {
+            permissionDenied = false
+            pendingPermission?.complete(true)
+        }
+    }
+
+    fun openShizukuApp(): Boolean = bridge.openApp()
+
     suspend fun unavailableReason(): String? =
-        withContext(Dispatchers.Main.immediate) {
+        withContext(mainDispatcher) {
             when {
-                !isShizukuInstalled() -> NOT_INSTALLED
-                !runCatching { rikka.shizuku.Shizuku.pingBinder() }.getOrDefault(false) -> SERVER_STOPPED
-                permissionGranted() -> null
+                !bridge.pingBinder() -> if (bridge.isInstalled()) SERVER_STOPPED else NOT_INSTALLED
+                bridge.isPreV11() -> UPDATE_SHIZUKU
+                bridge.permissionGranted() -> null
                 permissionDenied -> PERMISSION_DENIED
-                resumedSurface() == null -> SURFACE_REQUIRED
+                !hasForegroundSurface() -> SURFACE_REQUIRED
                 else -> null
             }
         }
 
     suspend fun accessStatus(): String =
-        withContext(Dispatchers.Main.immediate) {
+        withContext(mainDispatcher) {
             when {
-                !isShizukuInstalled() -> NOT_INSTALLED
-                !runCatching { rikka.shizuku.Shizuku.pingBinder() }.getOrDefault(false) -> SERVER_STOPPED
-                permissionGranted() -> ALLOWED
+                !bridge.pingBinder() -> if (bridge.isInstalled()) SERVER_STOPPED else NOT_INSTALLED
+                bridge.isPreV11() -> UPDATE_SHIZUKU
+                bridge.permissionGranted() -> ALLOWED
                 else -> NOT_ALLOWED
             }
         }
 
     suspend fun requestAccess(): String =
-        withContext(Dispatchers.Main.immediate) {
+        withContext(mainDispatcher) {
             try {
-                requireService()
+                requireService(interactive = true)
                 ALLOWED
             } catch (error: ShizukuUnavailableException) {
                 error.message ?: accessStatus()
@@ -126,11 +241,13 @@ class ShizukuControlHost(
         }
 
     suspend fun restartHelper() {
-        withContext(Dispatchers.Main.immediate) {
+        withContext(mainDispatcher) {
             service = null
-            runCatching { rikka.shizuku.Shizuku.unbindUserService(serviceArgs, connection, true) }
+            pendingBinding?.cancel()
+            pendingBinding = null
+            runCatching { bridge.unbindUserService(connection) }.getOrNull()
             delay(HELPER_EXIT_MILLIS)
-            requireService()
+            requireService(interactive = true)
         }
     }
 
@@ -139,12 +256,12 @@ class ShizukuControlHost(
         params: JsonObject,
         timeoutMillis: Long = TIMEOUT_MILLIS,
     ): String {
-        val helper = withContext(Dispatchers.Main.immediate) { requireService() }
+        val helper = withContext(mainDispatcher) { requireService(interactive = false) }
         return withContext(Dispatchers.IO) { helper.command(method, params.toString(), timeoutMillis) }
     }
 
     internal suspend fun videoFrame(): ScreenFrame {
-        val helper = withContext(Dispatchers.Main.immediate) { requireService() }
+        val helper = withContext(mainDispatcher) { requireService(interactive = false) }
         return withContext(Dispatchers.IO) {
             val size = IntArray(2)
             val bitmap = helper.videoFrame(size, TIMEOUT_MILLIS)
@@ -167,65 +284,78 @@ class ShizukuControlHost(
             }
         }
 
-    private suspend fun requireService(): IDeviceControl {
-        if (!isShizukuInstalled()) throw ShizukuUnavailableException(NOT_INSTALLED)
-        if (!runCatching { rikka.shizuku.Shizuku.pingBinder() }.getOrDefault(false)) {
-            throw ShizukuUnavailableException(SERVER_STOPPED)
+    private suspend fun requireService(interactive: Boolean): IDeviceControl {
+        if (!bridge.pingBinder()) {
+            throw ShizukuUnavailableException(if (bridge.isInstalled()) SERVER_STOPPED else NOT_INSTALLED)
         }
-        if (!permissionGranted()) {
-            if (resumedSurface() == null) throw ShizukuUnavailableException(SURFACE_REQUIRED)
-            if (!requestPermission()) throw ShizukuUnavailableException(PERMISSION_DENIED)
+        if (bridge.isPreV11()) {
+            throw ShizukuUnavailableException(UPDATE_SHIZUKU)
         }
-        service?.takeIf { it.asBinder().isBinderAlive }?.let { return it }
-        pendingBinding?.let { return it.await() }
+        if (!bridge.permissionGranted()) {
+            if (!hasForegroundSurface()) throw ShizukuUnavailableException(SURFACE_REQUIRED)
+            if (!requestPermission(replaceExisting = interactive)) throw ShizukuUnavailableException(PERMISSION_DENIED)
+        } else {
+            permissionDenied = false
+        }
+        service?.takeIf { bridge.isServiceAlive(it) }?.let { return it }
+        pendingBinding?.let { return awaitBinding(it) }
         val binding = CompletableDeferred<IDeviceControl>()
         pendingBinding = binding
         binding.invokeOnCompletion { if (pendingBinding === binding) pendingBinding = null }
         try {
-            rikka.shizuku.Shizuku.bindUserService(serviceArgs, connection)
+            bridge.bindUserService(connection)
         } catch (error: Exception) {
             binding.completeExceptionally(ShizukuUnavailableException(error.message ?: SERVER_STOPPED))
         }
-        return binding.await()
+        return awaitBinding(binding)
     }
 
-    private suspend fun requestPermission(): Boolean {
-        pendingPermission?.let { return it.await() }
+    private suspend fun awaitBinding(binding: CompletableDeferred<IDeviceControl>): IDeviceControl {
+        val connected = withTimeoutOrNull(bindTimeoutMillis) { binding.await() }
+        if (connected != null) return connected
+        binding.cancel()
+        runCatching { bridge.unbindUserService(connection) }.getOrNull()
+        throw ShizukuUnavailableException(HELPER_TIMEOUT)
+    }
+
+    private suspend fun requestPermission(replaceExisting: Boolean): Boolean {
+        if (replaceExisting) {
+            pendingPermission?.cancel()
+            pendingPermission = null
+        } else {
+            pendingPermission?.let { return it.await() }
+        }
+        permissionDenied = false
         val permission = CompletableDeferred<Boolean>()
         pendingPermission = permission
         permission.invokeOnCompletion { if (pendingPermission === permission) pendingPermission = null }
         try {
-            rikka.shizuku.Shizuku.requestPermission(PERMISSION_REQUEST_CODE)
+            bridge.requestPermission(PERMISSION_REQUEST_CODE)
         } catch (error: Exception) {
             permission.completeExceptionally(ShizukuUnavailableException(error.message ?: SERVER_STOPPED))
         }
         return permission.await()
     }
 
-    private fun permissionGranted() =
-        runCatching { rikka.shizuku.Shizuku.checkSelfPermission() }.getOrNull() == PackageManager.PERMISSION_GRANTED
-
-    private fun resumedSurface() = surface?.get()?.takeIf { it.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) }
-
-    private fun isShizukuInstalled(): Boolean =
-        try {
-            applicationContext.packageManager.getApplicationInfo(SHIZUKU_PACKAGE, 0)
-            true
-        } catch (_: PackageManager.NameNotFoundException) {
-            false
-        }
+    private fun hasForegroundSurface(): Boolean {
+        foregroundSurfaceOverride?.let { return it() }
+        val activity = surface?.get() ?: return false
+        return activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+    }
 
     companion object {
         const val NOT_INSTALLED = "Shizuku is not installed. Install and start Shizuku to let Freefall control the screen."
         const val SERVER_STOPPED = "Shizuku is not running. Start it in Shizuku, then return to Freefall."
+        const val UPDATE_SHIZUKU = "Update Shizuku to version 11 or newer to let Freefall control the screen."
         const val PERMISSION_DENIED = "Shizuku access was denied. Allow Freefall in Shizuku before trying again."
         const val SURFACE_REQUIRED = "Open Freefall once to allow Shizuku access."
+        const val HELPER_TIMEOUT = "Shizuku did not start Freefall's helper in time. Restart Shizuku and try again."
         const val ALLOWED = "Shizuku is running and Freefall is allowed."
         const val NOT_ALLOWED = "Shizuku is running, but Freefall has not been allowed yet."
 
-        private const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
-        private const val PERMISSION_REQUEST_CODE = 62119
+        internal const val PERMISSION_REQUEST_CODE = 62119
         private const val HELPER_EXIT_MILLIS = 300L
+        private const val BIND_TIMEOUT_MILLIS = 10_000L
         private const val TIMEOUT_MILLIS = 15_000L
     }
 }
