@@ -95,7 +95,7 @@ async fn next_review(
 ) -> Result<Review> {
     loop {
         let packet = peer.outgoing.recv().await.context("Peer ended")?;
-        let Packet::Frame(jpeg, delivery) = packet else {
+        let Packet::Frame(frame, delivery) = packet else {
             panic!("Unexpected message while waiting for a review")
         };
         let sampled = delivery.sample.is_some();
@@ -104,6 +104,7 @@ async fn next_review(
             .transmit(async { Ok::<_, anyhow::Error>(()) })
             .await?;
         if sampled {
+            let jpeg = frame.into_jpeg_bytes()?;
             let (body, reply) = requests.recv().await.context("Missing review")?;
             assert_eq!(body["store"], false);
             assert_eq!(body["tools"], json!([]));

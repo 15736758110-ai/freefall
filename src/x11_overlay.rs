@@ -384,6 +384,9 @@ impl<C: Connection> X11Overlay<C> {
             Request::Frame(reply) => {
                 let _ = reply.send(Err(anyhow!("Use X11 screen capture for frames")));
             }
+            Request::RawFrame(reply) => {
+                let _ = reply.send(Err(anyhow!("Use X11 screen capture for frames")));
+            }
         }
     }
 

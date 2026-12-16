@@ -9,6 +9,7 @@ pub mod config;
 mod cursor;
 pub mod demo;
 mod fonts;
+pub mod frame;
 pub mod gnome_overlay;
 mod ink;
 #[cfg(all(test, target_os = "linux"))]

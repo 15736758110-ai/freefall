@@ -3,20 +3,28 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
-use tokio::{io::AsyncWriteExt, process::ChildStdin, sync::mpsc, time::timeout};
+use tokio::{
+    io::{AsyncWrite, AsyncWriteExt},
+    sync::mpsc,
+    time::timeout,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     backend::Backend,
+    frame::{
+        FrameEncoding, MAX_MEDIA_PACKET_SIZE, RAW_FRAME_HEADER_LEN, REPEAT_FRAME_MAGIC, VideoFrame,
+        encode_raw_header,
+    },
     options::{Mode, Options},
     process::Worker,
     protocol::{self, Trace},
     session::{self, ConnectionState, ControlCommand, Packet, SessionEvent},
 };
 
-async fn send(writer: &mut ChildStdin, bytes: &[u8]) -> Result<()> {
+async fn send<W: AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) -> Result<()> {
     ensure!(
-        (1..=16 * 1024 * 1024).contains(&bytes.len()),
+        (1..=MAX_MEDIA_PACKET_SIZE).contains(&bytes.len()),
         "Invalid media packet size"
     );
     writer.write_u32(bytes.len() as u32).await?;
@@ -24,12 +32,66 @@ async fn send(writer: &mut ChildStdin, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-async fn write(mut writer: ChildStdin, mut packets: mpsc::Receiver<Packet>) -> Result<()> {
+async fn send_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &VideoFrame) -> Result<()> {
+    match frame {
+        VideoFrame::Jpeg(bytes) => send(writer, bytes).await,
+        VideoFrame::Raw {
+            format,
+            width,
+            height,
+            data,
+        } => {
+            let expected = format.payload_len(*width, *height)?;
+            ensure!(
+                data.len() == expected,
+                "Invalid raw frame payload size: got {}, expected {expected}",
+                data.len()
+            );
+            let total = RAW_FRAME_HEADER_LEN + data.len();
+            ensure!(
+                (1..=MAX_MEDIA_PACKET_SIZE).contains(&total),
+                "Invalid media packet size"
+            );
+            let header = encode_raw_header(*format, *width, *height);
+            writer.write_u32(total as u32).await?;
+            writer.write_all(&header).await?;
+            writer.write_all(data).await?;
+            Ok(())
+        }
+    }
+}
+
+async fn send_repeat<W: AsyncWrite + Unpin>(writer: &mut W) -> Result<()> {
+    send(writer, &REPEAT_FRAME_MAGIC).await
+}
+
+async fn write<W: AsyncWrite + Unpin>(
+    mut writer: W,
+    mut packets: mpsc::Receiver<Packet>,
+) -> Result<()> {
+    let mut last_sent: Option<VideoFrame> = None;
     while let Some(packet) = packets.recv().await {
         match packet {
             Packet::Json(event) => send(&mut writer, &serde_json::to_vec(&event)?).await?,
-            Packet::Frame(jpeg, delivered) => {
-                delivered.transmit(send(&mut writer, &jpeg)).await?;
+            Packet::Frame(frame, delivered) => {
+                let repeat = last_sent
+                    .as_ref()
+                    .is_some_and(|prev| prev.same_content(&frame));
+                let mut transmitted = false;
+                delivered
+                    .transmit(async {
+                        if repeat {
+                            send_repeat(&mut writer).await?;
+                        } else {
+                            send_frame(&mut writer, &frame).await?;
+                        }
+                        transmitted = true;
+                        Ok::<_, anyhow::Error>(())
+                    })
+                    .await?;
+                if transmitted && !repeat {
+                    last_sent = Some(frame);
+                }
             }
         }
     }
@@ -101,7 +163,7 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
     if opts.mode != Mode::Sandbox {
         tokio::select! {
             signal = crate::interrupt() => return signal,
-            frame = tokio::time::timeout_at(deadline, backend.capture.jpeg()) => {
+            frame = tokio::time::timeout_at(deadline, backend.capture.frame(FrameEncoding::NativeRaw)) => {
                 frame.context("Timed out checking screen capture")?
                     .context("Cannot capture the screen before connecting")?;
             }
@@ -194,13 +256,15 @@ pub async fn run_controlled(
     if opts.mode != Mode::Sandbox {
         let capture_check = async {
             match deadline {
-                Some(dl) => tokio::time::timeout_at(dl, backend.capture.jpeg())
-                    .await
-                    .context("Timed out checking screen capture")?
-                    .context("Cannot capture the screen before connecting"),
+                Some(dl) => {
+                    tokio::time::timeout_at(dl, backend.capture.frame(FrameEncoding::NativeRaw))
+                        .await
+                        .context("Timed out checking screen capture")?
+                        .context("Cannot capture the screen before connecting")
+                }
                 None => backend
                     .capture
-                    .jpeg()
+                    .frame(FrameEncoding::NativeRaw)
                     .await
                     .context("Cannot capture the screen before connecting"),
             }
@@ -342,4 +406,96 @@ async fn worker_exit_preserves_the_fatal_diagnostic() {
         .await
         .unwrap_err();
     assert_eq!(error.to_string(), "Audio negotiation failed");
+}
+
+#[tokio::test]
+async fn writer_frames_raw_jpeg_json_repeats_identical_and_ignores_dropped_obsolete() -> Result<()>
+{
+    use crate::frame::{IncomingPacket, RawFrameRef, RawPixelFormat, classify_packet};
+    use clap::Parser;
+
+    let opts = Options::parse_from(["freefall"]);
+    let trace = Trace::default();
+    let backend = Backend::open(&opts).await?;
+    let capture = backend.capture.clone();
+    let (session, _events, peer) = session::pair(&opts, &trace, &capture);
+
+    let (tx, rx) = mpsc::channel(8);
+    let mut wire = Vec::new();
+
+    let frame_a = VideoFrame::rgb24(4, 2, vec![11u8; 4 * 2 * 3])?;
+    let frame_b = VideoFrame::rgb24(4, 2, vec![99u8; 4 * 2 * 3])?;
+    let frame_jpeg = VideoFrame::jpeg(vec![0xff, 0xd8, 0xaa, 0xbb, 0xff, 0xd9]);
+
+    // 1. JSON control event
+    tx.send(Packet::Json(json!({"kind":"mic","enabled":false})))
+        .await?;
+    // 2. First raw RGB24 frame -> full header + pixels
+    let (d1, w1) = session.test_delivery(0, capture.banner_revision());
+    tx.send(Packet::Frame(frame_a.clone(), d1)).await?;
+    // 3. Identical consecutive raw frame -> compact 4-byte Repeat packet
+    let (d2, w2) = session.test_delivery(0, capture.banner_revision());
+    tx.send(Packet::Frame(frame_a.clone(), d2)).await?;
+    // 4. Obsolete changed frame (stale banner revision) -> skipped without updating last_sent
+    let (d3, w3) = session.test_delivery(0, capture.banner_revision() + 99);
+    tx.send(Packet::Frame(frame_b.clone(), d3)).await?;
+    // 5. Same as frame_a again -> STILL Repeat because frame_b was never written!
+    let (d4, w4) = session.test_delivery(0, capture.banner_revision());
+    tx.send(Packet::Frame(frame_a, d4)).await?;
+    // 6. Real changed frame -> full header + new pixels
+    let (d5, w5) = session.test_delivery(0, capture.banner_revision());
+    tx.send(Packet::Frame(frame_b, d5)).await?;
+    // 7. JPEG pass-through frame -> raw JPEG bytes, followed by Repeat
+    let (d6, w6) = session.test_delivery(0, capture.banner_revision());
+    tx.send(Packet::Frame(frame_jpeg.clone(), d6)).await?;
+    let (d7, w7) = session.test_delivery(0, capture.banner_revision());
+    tx.send(Packet::Frame(frame_jpeg, d7)).await?;
+    drop(tx);
+    drop(peer);
+
+    write(&mut wire, rx).await?;
+    for wait in [w1, w2, w3, w4, w5, w6, w7] {
+        wait.await?;
+    }
+
+    // Parse all length-prefixed packets back out of `wire`.
+    let mut cursor = wire.as_slice();
+    let mut packets = Vec::new();
+    while !cursor.is_empty() {
+        let len = u32::from_be_bytes(cursor[..4].try_into().unwrap()) as usize;
+        cursor = &cursor[4..];
+        packets.push(&cursor[..len]);
+        cursor = &cursor[len..];
+    }
+    assert_eq!(packets.len(), 7);
+    assert!(matches!(
+        classify_packet(packets[0])?,
+        IncomingPacket::Json(_)
+    ));
+    assert_eq!(
+        classify_packet(packets[1])?,
+        IncomingPacket::Raw(RawFrameRef {
+            format: RawPixelFormat::Rgb24,
+            width: 4,
+            height: 2,
+            data: &[11u8; 24],
+        })
+    );
+    assert_eq!(classify_packet(packets[2])?, IncomingPacket::Repeat);
+    assert_eq!(classify_packet(packets[3])?, IncomingPacket::Repeat);
+    assert_eq!(
+        classify_packet(packets[4])?,
+        IncomingPacket::Raw(RawFrameRef {
+            format: RawPixelFormat::Rgb24,
+            width: 4,
+            height: 2,
+            data: &[99u8; 24],
+        })
+    );
+    assert_eq!(
+        classify_packet(packets[5])?,
+        IncomingPacket::Jpeg(&[0xff, 0xd8, 0xaa, 0xbb, 0xff, 0xd9])
+    );
+    assert_eq!(classify_packet(packets[6])?, IncomingPacket::Repeat);
+    Ok(())
 }

@@ -79,12 +79,13 @@ impl Planner {
         Some(planner)
     }
 
-    pub(super) fn sample(&self, jpeg: &[u8]) -> Option<Sample> {
+    pub(super) fn sample(&self, frame: &crate::frame::VideoFrame) -> Option<Sample> {
         let requested = self.state.lock().unwrap().requested.take()?;
-        (!requested.is_closed()).then(|| Sample {
-            requested,
-            jpeg: jpeg.to_vec(),
-        })
+        if requested.is_closed() {
+            return None;
+        }
+        let jpeg = frame.clone().into_jpeg_bytes().ok()?.to_vec();
+        Some(Sample { requested, jpeg })
     }
 
     pub(super) fn user_message(&self, text: &str) {

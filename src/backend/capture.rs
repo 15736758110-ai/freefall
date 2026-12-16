@@ -20,6 +20,7 @@ use super::portal::{PortalCapture, PortalOpenResult};
 use super::win_capture::{MonitorTarget, WinCapturer};
 use crate::{
     cursor::Cursor,
+    frame::{FrameEncoding, VideoFrame},
     ink::{LabelChip, View},
     options::{Monitors, executable},
     process::{command, output, run},
@@ -1273,6 +1274,11 @@ impl ActionBanner {
         self.0.renders.load(Ordering::Relaxed)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub(crate) fn blend_rgb(&self, target: &mut RgbImage) {
         let canvas = target.dimensions();
         if canvas.0 == 0 || canvas.1 == 0 {
@@ -1443,6 +1449,14 @@ impl Capture {
     }
 
     pub async fn jpeg(&self) -> Result<Vec<u8>> {
+        Ok(self
+            .frame(FrameEncoding::Jpeg)
+            .await?
+            .into_jpeg_bytes()?
+            .to_vec())
+    }
+
+    pub(crate) async fn frame(&self, encoding: FrameEncoding) -> Result<VideoFrame> {
         let target = match &self.source {
             Source::Linux(display) => {
                 ensure!(!display.is_closed(), "Display unavailable");
@@ -1452,37 +1466,40 @@ impl Capture {
         };
         let banner = self.banner.borrow().1.clone();
         self.source
-            .jpeg(&target, banner, None)
+            .frame(&target, banner, None, encoding)
             .await?
             .context("Empty frame")
     }
 
-    pub(crate) async fn jpeg_target(
+    pub(crate) async fn frame_target(
         &self,
         target: &CaptureTarget,
         expected: u64,
-    ) -> Result<Option<Vec<u8>>> {
+        encoding: FrameEncoding,
+    ) -> Result<Option<VideoFrame>> {
         let banner = self.banner.borrow().1.clone();
         self.source
-            .jpeg(
+            .frame(
                 target,
                 banner,
                 Some(StaleCheck {
                     banner: &self.banner,
                     expected,
                 }),
+                encoding,
             )
             .await
     }
 }
 
 impl Source {
-    async fn jpeg(
+    async fn frame(
         &self,
         target: &CaptureTarget,
         banner: Option<ActionBanner>,
         stale: Option<StaleCheck<'_>>,
-    ) -> Result<Option<Vec<u8>>> {
+        encoding: FrameEncoding,
+    ) -> Result<Option<VideoFrame>> {
         let is_stale = || stale.is_some_and(StaleCheck::is_stale);
         let (data, format, screen, dimensions) = match self {
             #[cfg(test)]
@@ -1490,18 +1507,37 @@ impl Source {
                 attempts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 anyhow::bail!("No display")
             }
-            Self::Sandbox(renderer) => {
-                let jpeg = renderer.frame().await?;
-                if is_stale() {
-                    return Ok(None);
+            Self::Sandbox(renderer) => match encoding {
+                FrameEncoding::NativeRaw => {
+                    let mut rgb = renderer.raw_frame().await?;
+                    if is_stale() {
+                        return Ok(None);
+                    }
+                    if let Some(banner) = banner {
+                        rgb = tokio::task::spawn_blocking(move || {
+                            banner.blend_rgb(&mut rgb);
+                            rgb
+                        })
+                        .await?;
+                        if is_stale() {
+                            return Ok(None);
+                        }
+                    }
+                    return Ok(Some(VideoFrame::from_rgb_image(rgb)?));
                 }
-                let Some(banner) = banner else {
-                    return Ok(Some(jpeg));
-                };
-                return Ok(Some(
-                    tokio::task::spawn_blocking(move || banner.composite_jpeg(jpeg)).await??,
-                ));
-            }
+                FrameEncoding::Jpeg => {
+                    let jpeg = renderer.frame().await?;
+                    if is_stale() {
+                        return Ok(None);
+                    }
+                    let Some(banner) = banner else {
+                        return Ok(Some(VideoFrame::jpeg(jpeg)));
+                    };
+                    let composited =
+                        tokio::task::spawn_blocking(move || banner.composite_jpeg(jpeg)).await??;
+                    return Ok((!is_stale()).then(|| VideoFrame::jpeg(composited)));
+                }
+            },
             Self::Linux(_) => {
                 let CaptureTarget::Linux(target) = target else {
                     bail!("Missing Linux display target");
@@ -1512,7 +1548,7 @@ impl Source {
                         bail!("Wayland display required (or X11 DISPLAY) for Linux capture");
                     }
                     Compositor::Sway | Compositor::Hyprland | Compositor::Niri => {
-                        return capture_grim(monitor, banner, stale).await;
+                        return capture_grim(monitor, banner, stale, encoding).await;
                     }
                     Compositor::GnomeWayland | Compositor::KdeWayland => {
                         #[cfg(target_os = "linux")]
@@ -1521,7 +1557,7 @@ impl Source {
                                 "XDG Desktop Portal PipeWire capture session not initialized",
                             )?;
                             let frame = portal
-                                .jpeg(monitor.screen, monitor.dimensions.clone(), banner)
+                                .frame(monitor.screen, monitor.dimensions.clone(), banner, encoding)
                                 .await?;
                             return Ok((!is_stale()).then_some(frame));
                         }
@@ -1529,23 +1565,23 @@ impl Source {
                         bail!("Wayland portal capture is only supported on Linux");
                     }
                     Compositor::X11 | Compositor::Windows => {
-                        let frame = capture_xcap(monitor, banner).await?;
+                        let frame = capture_xcap(monitor, banner, encoding).await?;
                         return Ok((!is_stale()).then_some(frame));
                     }
                     Compositor::GenericWayland => {
                         #[cfg(target_os = "linux")]
                         if let Some(portal) = &monitor.portal {
                             let frame = portal
-                                .jpeg(monitor.screen, monitor.dimensions.clone(), banner)
+                                .frame(monitor.screen, monitor.dimensions.clone(), banner, encoding)
                                 .await?;
                             return Ok((!is_stale()).then_some(frame));
                         }
-                        return capture_generic_wayland(monitor, banner, stale).await;
+                        return capture_generic_wayland(monitor, banner, stale, encoding).await;
                     }
                 }
             }
             Self::Windows(monitor) => {
-                let frame = capture_xcap(monitor, banner).await?;
+                let frame = capture_xcap(monitor, banner, encoding).await?;
                 return Ok((!is_stale()).then_some(frame));
             }
             Self::Android(screen, dimensions) => {
@@ -1561,7 +1597,7 @@ impl Source {
             }
         };
         let frame = tokio::task::spawn_blocking(move || {
-            convert(data, format, screen, dimensions, banner.as_ref())
+            convert_frame(data, format, screen, dimensions, banner.as_ref(), encoding)
         })
         .await??;
         Ok((!is_stale()).then_some(frame))
@@ -1572,7 +1608,8 @@ async fn capture_grim(
     monitor: &Monitor,
     banner: Option<ActionBanner>,
     stale: Option<StaleCheck<'_>>,
-) -> Result<Option<Vec<u8>>> {
+    encoding: FrameEncoding,
+) -> Result<Option<VideoFrame>> {
     ensure!(
         env_non_empty("WAYLAND_DISPLAY"),
         "Wayland display required for Linux capture"
@@ -1597,12 +1634,13 @@ async fn capture_grim(
     let dimensions = (monitor.output.is_none() && monitor.outputs.is_empty())
         .then(|| monitor.dimensions.clone());
     let frame = tokio::task::spawn_blocking(move || {
-        convert(
+        convert_frame(
             bytes,
             ImageFormat::Jpeg,
             screen,
             dimensions,
             banner.as_ref(),
+            encoding,
         )
     })
     .await??;
@@ -1751,7 +1789,29 @@ pub(crate) fn encode_multi_monitor_rgba(
     Ok(jpeg)
 }
 
-async fn capture_xcap(monitor: &Monitor, banner: Option<ActionBanner>) -> Result<Vec<u8>> {
+#[cfg(windows)]
+fn prepare_multi_monitor_frame(
+    screen: Screen,
+    logical_rect: Rect,
+    captures: &[(Rect, RgbaImage)],
+    banner: Option<&ActionBanner>,
+    encoding: FrameEncoding,
+) -> Result<VideoFrame> {
+    let mut rgb = composite_multi_monitor_rgb(screen, logical_rect, captures)?;
+    if let Some(banner) = banner {
+        banner.blend_rgb(&mut rgb);
+    }
+    match encoding {
+        FrameEncoding::Jpeg => Ok(VideoFrame::jpeg(encode_rgb_jpeg(&rgb, 80)?)),
+        FrameEncoding::NativeRaw => VideoFrame::from_rgb_image(rgb),
+    }
+}
+
+async fn capture_xcap(
+    monitor: &Monitor,
+    banner: Option<ActionBanner>,
+    encoding: FrameEncoding,
+) -> Result<VideoFrame> {
     let screen = monitor.screen;
     let dimensions = monitor.dimensions.clone();
     #[cfg(not(windows))]
@@ -1764,7 +1824,7 @@ async fn capture_xcap(monitor: &Monitor, banner: Option<ActionBanner>) -> Result
             let image = xcap_monitor
                 .capture_image()
                 .context("xcap monitor capture failed")?;
-            encode_rgba(image, screen, Some(dimensions), banner.as_ref())
+            prepare_frame_from_rgba(&image, screen, Some(dimensions), banner.as_ref(), encoding)
         })
         .await?
     }
@@ -1796,7 +1856,13 @@ async fn capture_xcap(monitor: &Monitor, banner: Option<ActionBanner>) -> Result
                     }
                     bail!("No configured Windows monitors are currently available for capture");
                 }
-                encode_multi_monitor_rgba(screen, logical_rect, &captures, banner.as_ref())
+                prepare_multi_monitor_frame(
+                    screen,
+                    logical_rect,
+                    &captures,
+                    banner.as_ref(),
+                    encoding,
+                )
             })
             .await?;
         }
@@ -1807,7 +1873,7 @@ async fn capture_xcap(monitor: &Monitor, banner: Option<ActionBanner>) -> Result
                     .map_err(|_| anyhow::anyhow!("Windows capture lock poisoned"))?;
                 let (jpeg, source_dims) = guard.capture_jpeg(screen, banner.as_ref())?;
                 *dimensions.write().unwrap() = source_dims;
-                Ok(jpeg)
+                Ok(VideoFrame::jpeg(jpeg))
             })
             .await?;
         }
@@ -1828,7 +1894,7 @@ async fn capture_xcap(monitor: &Monitor, banner: Option<ActionBanner>) -> Result
             {
                 *offset_lock.write().unwrap() = (mx, my);
             }
-            encode_rgba(image, screen, Some(dimensions), banner.as_ref())
+            prepare_frame_from_rgba(&image, screen, Some(dimensions), banner.as_ref(), encoding)
         })
         .await?
     }
@@ -1838,21 +1904,22 @@ async fn capture_generic_wayland(
     monitor: &Monitor,
     banner: Option<ActionBanner>,
     stale: Option<StaleCheck<'_>>,
-) -> Result<Option<Vec<u8>>> {
+    encoding: FrameEncoding,
+) -> Result<Option<VideoFrame>> {
     ensure!(
         env_non_empty("WAYLAND_DISPLAY"),
         "Wayland display required for Linux capture"
     );
     let is_stale = || stale.is_some_and(StaleCheck::is_stale);
     match monitor.wayland_capture.load(Ordering::Relaxed) {
-        WAYLAND_CAPTURE_GRIM => capture_grim(monitor, banner, stale).await,
+        WAYLAND_CAPTURE_GRIM => capture_grim(monitor, banner, stale, encoding).await,
         WAYLAND_CAPTURE_XCAP => {
-            let frame = capture_xcap(monitor, banner).await?;
+            let frame = capture_xcap(monitor, banner, encoding).await?;
             Ok((!is_stale()).then_some(frame))
         }
         _ => {
             if executable("grim").is_some() {
-                match capture_grim(monitor, banner.clone(), stale).await {
+                match capture_grim(monitor, banner.clone(), stale, encoding).await {
                     Ok(frame) => {
                         monitor
                             .wayland_capture
@@ -1861,7 +1928,7 @@ async fn capture_generic_wayland(
                     }
                     Err(grim_err) => {
                         if monitor.has_xcap() {
-                            match capture_xcap(monitor, banner).await {
+                            match capture_xcap(monitor, banner, encoding).await {
                                 Ok(frame) => {
                                     monitor
                                         .wayland_capture
@@ -1880,7 +1947,7 @@ async fn capture_generic_wayland(
                 }
             }
             if monitor.has_xcap() {
-                let frame = capture_xcap(monitor, banner).await?;
+                let frame = capture_xcap(monitor, banner, encoding).await?;
                 monitor
                     .wayland_capture
                     .store(WAYLAND_CAPTURE_XCAP, Ordering::Relaxed);
@@ -1894,12 +1961,28 @@ async fn capture_generic_wayland(
     }
 }
 
-pub(crate) fn encode_rgba(
-    image: RgbaImage,
+fn rgba_to_rgb(image: &RgbaImage) -> RgbImage {
+    let (width, height) = image.dimensions();
+    let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+    for &[r, g, b, _] in image.as_raw().as_chunks::<4>().0 {
+        rgb.extend_from_slice(&[r, g, b]);
+    }
+    RgbImage::from_raw(width, height, rgb).expect("RGB buffer matches RGBA dimensions")
+}
+
+fn encode_rgb_jpeg(rgb: &RgbImage, quality: u8) -> Result<Vec<u8>> {
+    let mut jpeg = Vec::new();
+    JpegEncoder::new_with_quality(&mut jpeg, quality).encode_image(rgb)?;
+    Ok(jpeg)
+}
+
+pub(crate) fn prepare_frame_from_rgba(
+    image: &RgbaImage,
     screen: Screen,
     dimensions: Option<Dimensions>,
     banner: Option<&ActionBanner>,
-) -> Result<Vec<u8>> {
+    encoding: FrameEncoding,
+) -> Result<VideoFrame> {
     let source = image.dimensions();
     ensure!(
         source.0 > 0
@@ -1907,32 +1990,48 @@ pub(crate) fn encode_rgba(
             && u64::from(source.0) * u64::from(source.1) <= 64 * 1024 * 1024,
         "Invalid capture dimensions"
     );
-    let dynamic = image::DynamicImage::ImageRgba8(image);
     let mut rgb = if source == (screen.width, screen.height) {
-        dynamic.into_rgb8()
+        rgba_to_rgb(image)
     } else {
-        dynamic
-            .resize_exact(screen.width, screen.height, FilterType::Triangle)
-            .into_rgb8()
+        let resized =
+            image::imageops::resize(image, screen.width, screen.height, FilterType::Triangle);
+        rgba_to_rgb(&resized)
     };
     if let Some(banner) = banner {
         banner.blend_rgb(&mut rgb);
     }
-    let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpeg, 80).encode_image(&rgb)?;
+    let frame = match encoding {
+        FrameEncoding::NativeRaw => VideoFrame::from_rgb_image(rgb)?,
+        FrameEncoding::Jpeg => VideoFrame::jpeg(encode_rgb_jpeg(&rgb, 80)?),
+    };
     if let Some(size) = dimensions {
         *size.write().unwrap() = source;
     }
-    Ok(jpeg)
+    Ok(frame)
 }
 
-fn convert(
+#[cfg(test)]
+pub(crate) fn encode_rgba(
+    image: RgbaImage,
+    screen: Screen,
+    dimensions: Option<Dimensions>,
+    banner: Option<&ActionBanner>,
+) -> Result<Vec<u8>> {
+    Ok(
+        prepare_frame_from_rgba(&image, screen, dimensions, banner, FrameEncoding::Jpeg)?
+            .into_jpeg_bytes()?
+            .to_vec(),
+    )
+}
+
+fn convert_frame(
     data: Vec<u8>,
     format: ImageFormat,
     screen: Screen,
     dimensions: Option<Dimensions>,
     banner: Option<&ActionBanner>,
-) -> Result<Vec<u8>> {
+    encoding: FrameEncoding,
+) -> Result<VideoFrame> {
     let source =
         image::ImageReader::with_format(std::io::Cursor::new(&data), format).into_dimensions()?;
     ensure!(
@@ -1946,7 +2045,7 @@ fn convert(
         && source == (screen.width, screen.height)
         && data.ends_with(&[0xff, 0xd9])
     {
-        data
+        VideoFrame::jpeg(data)
     } else {
         let image = image::load_from_memory_with_format(&data, format)?;
         let mut rgb = if source == (screen.width, screen.height) {
@@ -1959,14 +2058,35 @@ fn convert(
         if let Some(banner) = banner {
             banner.blend_rgb(&mut rgb);
         }
-        let mut jpeg = Vec::new();
-        JpegEncoder::new_with_quality(&mut jpeg, 80).encode_image(&rgb)?;
-        jpeg
+        match encoding {
+            FrameEncoding::NativeRaw => VideoFrame::from_rgb_image(rgb)?,
+            FrameEncoding::Jpeg => VideoFrame::jpeg(encode_rgb_jpeg(&rgb, 80)?),
+        }
     };
     if let Some(size) = dimensions {
         *size.write().unwrap() = source;
     }
     Ok(frame)
+}
+
+#[cfg(test)]
+fn convert(
+    data: Vec<u8>,
+    format: ImageFormat,
+    screen: Screen,
+    dimensions: Option<Dimensions>,
+    banner: Option<&ActionBanner>,
+) -> Result<Vec<u8>> {
+    Ok(convert_frame(
+        data,
+        format,
+        screen,
+        dimensions,
+        banner,
+        FrameEncoding::Jpeg,
+    )?
+    .into_jpeg_bytes()?
+    .to_vec())
 }
 
 #[cfg(test)]
@@ -2521,6 +2641,97 @@ mod tests {
         assert_eq!(*dims.read().unwrap(), (320, 180));
         let decoded = image::load_from_memory(&jpeg)?.to_rgb8();
         assert_eq!(decoded.dimensions(), (1280, 720));
+        Ok(())
+    }
+
+    #[test]
+    fn native_raw_avoids_jpeg_roundtrip_while_preserving_grim_passthrough_and_chrome_jpeg()
+    -> Result<()> {
+        use crate::frame::RawPixelFormat;
+
+        let dims = Arc::new(RwLock::new((0, 0)));
+        let screen = Screen {
+            width: 64,
+            height: 32,
+            ink: true,
+        };
+        let rgba = RgbaImage::from_pixel(64, 32, image::Rgba([12, 134, 245, 255]));
+        let raw = prepare_frame_from_rgba(
+            &rgba,
+            screen,
+            Some(dims.clone()),
+            None,
+            FrameEncoding::NativeRaw,
+        )?;
+        assert_eq!(*dims.read().unwrap(), (64, 32));
+        match raw {
+            VideoFrame::Raw {
+                format: RawPixelFormat::Rgb24,
+                width: 64,
+                height: 32,
+                data,
+            } => {
+                // Exact RGB pixels with zero lossy JPEG quantization.
+                assert_eq!(data.len(), 64 * 32 * 3);
+                assert!(
+                    data.as_chunks::<3>()
+                        .0
+                        .iter()
+                        .all(|&px| px == [12, 134, 245])
+                );
+            }
+            other => bail!("expected exact RGB24 raw frame, got {other:?}"),
+        }
+
+        // Chrome mode still produces JPEG from RGBA.
+        let chrome = prepare_frame_from_rgba(&rgba, screen, None, None, FrameEncoding::Jpeg)?;
+        assert!(chrome.is_jpeg());
+
+        // `convert_frame` keeps grim JPEG pass-through when no banner is active and size matches.
+        let plain_jpeg = encode_rgba(rgba, screen, None, None)?;
+        let passthrough = convert_frame(
+            plain_jpeg.clone(),
+            ImageFormat::Jpeg,
+            screen,
+            None,
+            None,
+            FrameEncoding::NativeRaw,
+        )?;
+        assert_eq!(passthrough, VideoFrame::jpeg(plain_jpeg.clone()));
+
+        // When a banner is composited or source is PNG (Android), NativeRaw emits raw RGB24
+        // instead of re-encoding back to JPEG.
+        let banner = ActionBanner::new("@ff check • ok", "cyan").context("banner")?;
+        let composited = convert_frame(
+            plain_jpeg,
+            ImageFormat::Jpeg,
+            screen,
+            None,
+            Some(&banner),
+            FrameEncoding::NativeRaw,
+        )?;
+        assert!(composited.is_raw());
+
+        let png_img = RgbaImage::from_pixel(128, 64, image::Rgba([10, 200, 90, 255]));
+        let mut png_bytes = std::io::Cursor::new(Vec::new());
+        png_img.write_to(&mut png_bytes, ImageFormat::Png)?;
+        let android_raw = convert_frame(
+            png_bytes.into_inner(),
+            ImageFormat::Png,
+            screen,
+            None,
+            None,
+            FrameEncoding::NativeRaw,
+        )?;
+        assert!(matches!(
+            android_raw,
+            VideoFrame::Raw {
+                format: RawPixelFormat::Rgb24,
+                width: 64,
+                height: 32,
+                ..
+            }
+        ));
         Ok(())
     }
 

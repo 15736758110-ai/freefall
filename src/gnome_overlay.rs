@@ -389,6 +389,9 @@ impl GnomeOverlay {
                 Request::Frame(reply) => {
                     let _ = reply.send(Err(anyhow!("Use PipeWire portal for GNOME capture")));
                 }
+                Request::RawFrame(reply) => {
+                    let _ = reply.send(Err(anyhow!("Use PipeWire portal for GNOME capture")));
+                }
             }
         }
         let _ = self.clear_remote().await;
