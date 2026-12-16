@@ -1039,9 +1039,7 @@ mod linux {
             let before = desktop.capture()?;
             replay.perform(box_cmd.clone()).await?;
             replay.perform(label_cmd.clone()).await?;
-            // OCR needs the complete label after the typing dot exits.
-            const SETTLED_LABEL: Duration = Duration::from_millis(500);
-            sleep(SETTLED_LABEL).await;
+            sleep(Duration::from_millis(150)).await;
             let frame = desktop.capture()?;
             frame.save(output.join("ink.png"))?;
             let mask = cyan(&frame);

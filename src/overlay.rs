@@ -26,7 +26,6 @@ mod linux {
         env,
         io::{ErrorKind, Write},
         os::fd::AsFd,
-        time::{Duration, Instant},
     };
 
     use anyhow::{Context as _, Result, anyhow, ensure};
@@ -68,7 +67,7 @@ mod linux {
 
     use super::OutputTarget;
     use crate::{
-        ink::{Ink, pixmap_to_bgra},
+        ink::{Ink, pixmap_to_bgra_in_place},
         protocol::Screen,
         renderer::Request,
     };
@@ -274,7 +273,6 @@ mod linux {
         fractional: Option<WpFractionalScaleV1>,
         shm: WlShm,
         ink: Ink,
-        next_frame: Option<Instant>,
     }
 
     pub fn layer_shell_version() -> Result<u32> {
@@ -384,7 +382,6 @@ mod linux {
                 fractional,
                 shm,
                 ink: Ink::new(screen.width, screen.height),
-                next_frame: None,
             };
             overlay.redraw()?;
             overlay.queue.roundtrip(&mut overlay.state)?;
@@ -413,23 +410,15 @@ mod linux {
             let (w, h) = (buf_w as i32, buf_h as i32);
             let mut pixmap =
                 Pixmap::new(buf_w, buf_h).context("Failed to allocate overlay buffer")?;
-            let now = Instant::now();
-            // The last animated paint schedules a final settled frame even if the commit runs late.
-            self.next_frame = self.ink.paint_animated(&mut pixmap, w, h, now)?.then(|| {
-                let interval = Duration::from_secs_f64(1.0 / 60.0);
-                match self.next_frame {
-                    Some(deadline) if deadline > now => deadline,
-                    Some(deadline) if deadline + interval > now => deadline + interval,
-                    _ => now + interval,
-                }
-            });
-            let data = pixmap_to_bgra(&pixmap);
+            self.ink.paint(&mut pixmap, w, h)?;
+            pixmap_to_bgra_in_place(&mut pixmap);
+            let data = pixmap.data();
             let stride = w * 4;
             let mut file = match env::var_os("XDG_RUNTIME_DIR") {
                 Some(dir) => tempfile::tempfile_in(dir)?,
                 None => tempfile::tempfile()?,
             };
-            file.write_all(&data)?;
+            file.write_all(data)?;
             let q = self.queue.handle();
             let pool = self
                 .shm
@@ -459,12 +448,7 @@ mod linux {
                 let Some(read) = self.queue.prepare_read() else {
                     continue;
                 };
-                let next_frame = self.next_frame;
                 tokio::select! {
-                    _ = async { tokio::time::sleep_until(next_frame.unwrap().into()).await }, if next_frame.is_some() => {
-                        drop(read);
-                        self.redraw()?;
-                    }
                     ready = socket.readable() => {
                         let mut ready = ready?;
                         match read.read() {
@@ -597,7 +581,7 @@ mod windows_overlay {
     };
 
     use crate::{
-        ink::{Ink, pixmap_to_bgra},
+        ink::{Ink, pixmap_to_bgra_in_place},
         protocol::Screen,
         renderer::Request,
     };
@@ -716,7 +700,8 @@ mod windows_overlay {
             let mut pixmap =
                 Pixmap::new(width, height).context("Failed to allocate overlay buffer")?;
             self.ink.paint(&mut pixmap, w, h)?;
-            let bgra = pixmap_to_bgra(&pixmap);
+            pixmap_to_bgra_in_place(&mut pixmap);
+            let bgra = pixmap.data();
 
             unsafe {
                 let screen_dc = GetDC(ptr::null_mut());
