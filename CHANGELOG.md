@@ -2,6 +2,14 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.7.0]
+
+### Added
+- X11 RandR multi-display selection (`--list-displays`, `--monitors` / `--display` for `primary`, connector name, index, or `all`), expanded-bar display selector, and unified RandR geometry across capture, ink, pointer mapping, and focus checks.
+- X11 fail-closed input guards: rejects out-of-frame coordinates, inter-monitor gaps, and input directed at the Freefall bar (`WM_CLASS = freefall-bar`), and ends the session while releasing held inputs if the RandR display layout changes.
+- X11 click-through floating reply captions and safety notices on a chosen display, with a draggable logo handle and **Replies** controls for display, placement, text size, and auto-hide.
+- Opt-in X11 bar pinning (**Settings → General → Keep on top** on window managers advertising `_NET_WM_STATE_ABOVE`) and cross-platform **Save bar defaults** to persist current monitor selection, Mic, Wake, and Overlay into `config.toml`.
+
 ## [0.6.0]
 
 ### Added
