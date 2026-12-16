@@ -39,6 +39,8 @@ pub enum ControlCommand {
     TestOverlay,
     #[cfg(target_os = "linux")]
     Typewriter(bool),
+    /// Locally hide or show overlay ink without erasing drawings.
+    SetOverlayVisible(bool),
     ClearOverlay,
     /// Mute or unmute a session that started with the microphone.
     Mic(bool),
@@ -51,6 +53,8 @@ pub enum SessionEvent {
     Status { text: String, tone: Tone },
     Reply(String),
     Log(String),
+    OverlayVisible(bool),
+    MicLevel(f32),
     Cleared,
 }
 
@@ -341,6 +345,16 @@ impl Session<'_> {
         while let Some(StampedPacket { packet, ingress }) = input.recv().await {
             match packet["kind"].as_str().unwrap_or_default() {
                 "stats" => stats(self.trace, &packet),
+                "mic_level" => {
+                    if let Some(level) = packet["level"].as_f64() {
+                        let clamped = if level.is_finite() {
+                            (level as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        self.notify(SessionEvent::MicLevel(clamped));
+                    }
+                }
                 "log" => {
                     let message = packet["message"].as_str().unwrap_or_default();
                     log(self.trace, message);
@@ -696,6 +710,33 @@ impl Session<'_> {
                 ControlCommand::Mic(enabled) => {
                     self.send(json!({"kind":"mic","enabled":enabled})).await?;
                 }
+                ControlCommand::SetOverlayVisible(visible) => match &renderer {
+                    Some(renderer) => match renderer.set_visible(visible).await {
+                        Ok(()) => {
+                            self.notify(SessionEvent::OverlayVisible(visible));
+                            self.notify(SessionEvent::Status {
+                                text: if visible {
+                                    "Overlay ink shown".into()
+                                } else {
+                                    "Overlay ink hidden".into()
+                                },
+                                tone: Tone::Info,
+                            });
+                        }
+                        Err(e) => {
+                            self.notify(SessionEvent::OverlayVisible(!visible));
+                            self.notify(SessionEvent::Log(format!(
+                                "Overlay visibility failed: {e:#}"
+                            )));
+                        }
+                    },
+                    None => {
+                        self.notify(SessionEvent::OverlayVisible(!visible));
+                        self.notify(SessionEvent::Log(
+                            "Overlay visibility failed: no desktop overlay available".into(),
+                        ));
+                    }
+                },
                 ControlCommand::ClearOverlay => {
                     if let Err(e) = self.clear_overlay(renderer.as_ref()).await {
                         self.notify(SessionEvent::Log(format!("Clear overlay failed: {e:#}")));
@@ -1828,6 +1869,139 @@ mod tests {
             })
             .await??;
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn control_channel_toggles_overlay_visibility_and_reports_errors() -> Result<()> {
+        use crate::renderer::Request;
+        let opts = Options::parse_from(["freefall", "--bar"]);
+        let trace = Trace::default();
+        let backend = Backend::open(&opts).await?;
+        let (session, _events, _peer) = pair(&opts, &trace, &backend.capture);
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+        let session = session.with_observer(obs_tx);
+
+        // Supported renderer toggles visibility cleanly without disconnecting.
+        let (renderer, mut requests) = Renderer::channel();
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(4);
+        ctrl_tx
+            .send(ControlCommand::SetOverlayVisible(false))
+            .await?;
+        ctrl_tx
+            .send(ControlCommand::SetOverlayVisible(true))
+            .await?;
+        ctrl_tx.send(ControlCommand::Disconnect).await?;
+        let control = session.control(ctrl_rx, Some(renderer), backend.screen);
+        let replies = async {
+            let mut seen = Vec::new();
+            while let Some(request) = requests.recv().await {
+                let Request::Visible(visible, reply) = request else {
+                    panic!("Unexpected renderer request");
+                };
+                seen.push(visible);
+                reply.send(Ok(())).unwrap();
+            }
+            seen
+        };
+        let (res, seen) = tokio::join!(control, replies);
+        res?;
+        assert_eq!(seen, [false, true]);
+        assert!(matches!(
+            obs_rx.try_recv()?,
+            SessionEvent::OverlayVisible(false)
+        ));
+        assert!(matches!(
+            obs_rx.try_recv()?,
+            SessionEvent::Status { text, .. } if text == "Overlay ink hidden"
+        ));
+        assert!(matches!(
+            obs_rx.try_recv()?,
+            SessionEvent::OverlayVisible(true)
+        ));
+        assert!(matches!(
+            obs_rx.try_recv()?,
+            SessionEvent::Status { text, .. } if text == "Overlay ink shown"
+        ));
+        assert!(obs_rx.try_recv().is_err());
+
+        // Unsupported sandbox renderer reverts visibility and logs locally.
+        let sandbox = Renderer::sandbox(false)?;
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(2);
+        ctrl_tx
+            .send(ControlCommand::SetOverlayVisible(false))
+            .await?;
+        ctrl_tx.send(ControlCommand::Disconnect).await?;
+        session
+            .control(ctrl_rx, Some(sandbox), backend.screen)
+            .await?;
+        assert!(matches!(
+            obs_rx.try_recv()?,
+            SessionEvent::OverlayVisible(true)
+        ));
+        assert!(matches!(
+            obs_rx.try_recv()?,
+            SessionEvent::Log(msg) if msg.contains("Overlay visibility failed")
+        ));
+
+        // Missing renderer reverts visibility and logs locally.
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(2);
+        ctrl_tx
+            .send(ControlCommand::SetOverlayVisible(false))
+            .await?;
+        ctrl_tx.send(ControlCommand::Disconnect).await?;
+        session.control(ctrl_rx, None, backend.screen).await?;
+        assert!(matches!(
+            obs_rx.try_recv()?,
+            SessionEvent::OverlayVisible(true)
+        ));
+        assert!(matches!(
+            obs_rx.try_recv()?,
+            SessionEvent::Log(msg) if msg.contains("no desktop overlay available")
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mic_level_events_notify_observer_without_trace_entries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let trace_path = dir.path().join("trace.jsonl");
+        let opts = Options::parse_from(["freefall", "--bar"]);
+        let trace = Trace::open(Some(&trace_path))?;
+        let backend = Backend::open(&opts).await?;
+        let (session, events, peer) = pair(&opts, &trace, &backend.capture);
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+        let session = session.with_observer(obs_tx);
+
+        peer.incoming
+            .send(json!({"kind":"mic_level","level":0.42}))
+            .await?;
+        peer.incoming
+            .send(json!({"kind":"mic_level","level":1.75}))
+            .await?;
+        peer.incoming
+            .send(json!({"kind":"mic_level","level":-0.5}))
+            .await?;
+        peer.incoming
+            .send(json!({"kind":"mic_level","level":0.0}))
+            .await?;
+        drop(peer);
+
+        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
+        session.receive(events, cmd_tx).await?;
+
+        let mut levels = Vec::new();
+        while let Ok(ev) = obs_rx.try_recv() {
+            if let SessionEvent::MicLevel(level) = ev {
+                levels.push(level);
+            }
+        }
+        assert_eq!(levels.len(), 4);
+        assert!((levels[0] - 0.42).abs() < 1e-6);
+        assert_eq!(levels[1], 1.0);
+        assert_eq!(levels[2], 0.0);
+        assert_eq!(levels[3], 0.0);
+        assert_eq!(std::fs::read_to_string(&trace_path)?, "");
         Ok(())
     }
 }

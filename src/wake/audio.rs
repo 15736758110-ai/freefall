@@ -9,6 +9,65 @@ use super::fbank::SAMPLE_RATE;
 /// 1600 samples = 100 ms of 16 kHz mono audio.
 pub const MIC_CHUNK_SAMPLES: usize = 1_600;
 
+/// Speech-level meter for 10 Hz (`MIC_CHUNK_SAMPLES` = 100 ms) wake-word standby audio,
+/// suppressing silence, inactive phases, and negligible changes.
+#[derive(Default)]
+pub(crate) struct WakeLevelMeter {
+    last_emitted: f32,
+}
+
+impl WakeLevelMeter {
+    const MIN_DB: f32 = -50.0;
+    const MAX_DB: f32 = -6.0;
+    const MIN_DELTA: f32 = 0.03;
+
+    pub(crate) fn normalized_rms(samples: &[f32]) -> f32 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let sum_sq: f64 = samples
+            .iter()
+            .map(|&s| {
+                let v = f64::from(s);
+                v * v
+            })
+            .sum();
+        let rms = (sum_sq / samples.len() as f64).sqrt() as f32;
+        if !rms.is_finite() || rms <= 0.0 {
+            return 0.0;
+        }
+        let db = 20.0 * rms.log10();
+        if db <= Self::MIN_DB {
+            return 0.0;
+        }
+        let raw = ((db - Self::MIN_DB) / (Self::MAX_DB - Self::MIN_DB)).clamp(0.0, 1.0);
+        (raw * 100.0).round() / 100.0
+    }
+
+    pub(crate) fn push(&mut self, samples: &[f32], suppressed: bool) -> Option<f32> {
+        if suppressed {
+            if self.last_emitted > 0.0 {
+                self.last_emitted = 0.0;
+                return Some(0.0);
+            }
+            return None;
+        }
+        let level = Self::normalized_rms(samples);
+        if level == 0.0 {
+            if self.last_emitted > 0.0 {
+                self.last_emitted = 0.0;
+                return Some(0.0);
+            }
+            return None;
+        }
+        if self.last_emitted == 0.0 || (level - self.last_emitted).abs() >= Self::MIN_DELTA {
+            self.last_emitted = level;
+            return Some(level);
+        }
+        None
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Chime {
     /// Short rising two-tone cue when the wake word triggers.
@@ -463,5 +522,36 @@ mod tests {
             assert!(samples.iter().any(|&s| s.abs() > 1000));
             assert!(samples.iter().all(|&s| s.abs() <= 10_000));
         }
+    }
+
+    #[test]
+    fn wake_level_meter_suppresses_silence_and_active_phase() {
+        let mut meter = WakeLevelMeter::default();
+        let silent = vec![0.0f32; MIC_CHUNK_SAMPLES];
+        let noise = vec![0.0015f32; MIC_CHUNK_SAMPLES]; // ~-56 dBFS
+        let soft = vec![0.03f32; MIC_CHUNK_SAMPLES]; // ~-30 dBFS
+        let loud = vec![0.30f32; MIC_CHUNK_SAMPLES]; // ~-10 dBFS
+
+        assert_eq!(meter.push(&silent, false), None);
+        assert_eq!(meter.push(&noise, false), None);
+
+        let soft_level = meter.push(&soft, false).expect("soft speech emits");
+        assert!(soft_level > 0.3 && soft_level < 0.7, "soft={soft_level}");
+        assert_eq!(meter.push(&soft, false), None);
+
+        let loud_level = meter.push(&loud, false).expect("loud speech emits");
+        assert!(loud_level > soft_level && loud_level <= 1.0);
+
+        // Entering Active phase suppresses standby metering and emits 0.0 once.
+        assert_eq!(meter.push(&loud, true), Some(0.0));
+        assert_eq!(meter.push(&loud, true), None);
+
+        // Returning to standby with silence emits nothing.
+        assert_eq!(meter.push(&silent, false), None);
+
+        // Speech followed by silence emits 0.0 once, then suppresses.
+        assert!(meter.push(&soft, false).is_some());
+        assert_eq!(meter.push(&silent, false), Some(0.0));
+        assert_eq!(meter.push(&silent, false), None);
     }
 }

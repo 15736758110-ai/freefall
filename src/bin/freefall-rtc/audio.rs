@@ -81,6 +81,91 @@ fn peak(pcm: &[i16]) -> u64 {
         .unwrap_or_default()
 }
 
+/// Throttled speech-level meter emitting normalized `0.0..=1.0` levels at ~12.5 Hz
+/// while suppressing silence, mute, and negligible changes.
+struct MicMeter {
+    frames_per_emit: usize,
+    frames: usize,
+    window_max: f32,
+    last_emitted: f32,
+}
+
+impl MicMeter {
+    /// 4 x 20 ms Opus frames = 80 ms (~12.5 Hz).
+    const FRAMES_PER_EMIT: usize = 4;
+    const MIN_DB: f32 = -50.0;
+    const MAX_DB: f32 = -6.0;
+    const MIN_DELTA: f32 = 0.03;
+
+    fn new() -> Self {
+        Self {
+            frames_per_emit: Self::FRAMES_PER_EMIT,
+            frames: 0,
+            window_max: 0.0,
+            last_emitted: 0.0,
+        }
+    }
+
+    fn normalized_rms(pcm: &[i16]) -> f32 {
+        if pcm.is_empty() {
+            return 0.0;
+        }
+        let sum_sq: f64 = pcm
+            .iter()
+            .map(|&s| {
+                let v = f64::from(s) / 32768.0;
+                v * v
+            })
+            .sum();
+        let rms = (sum_sq / pcm.len() as f64).sqrt() as f32;
+        if !rms.is_finite() || rms <= 0.0 {
+            return 0.0;
+        }
+        let db = 20.0 * rms.log10();
+        if db <= Self::MIN_DB {
+            return 0.0;
+        }
+        let raw = ((db - Self::MIN_DB) / (Self::MAX_DB - Self::MIN_DB)).clamp(0.0, 1.0);
+        (raw * 100.0).round() / 100.0
+    }
+
+    fn json_level(level: f32) -> f64 {
+        (f64::from(level) * 100.0).round() / 100.0
+    }
+
+    fn push(&mut self, pcm: &[i16], muted: bool) -> Option<f32> {
+        if muted {
+            self.frames = 0;
+            self.window_max = 0.0;
+            if self.last_emitted > 0.0 {
+                self.last_emitted = 0.0;
+                return Some(0.0);
+            }
+            return None;
+        }
+        self.window_max = self.window_max.max(Self::normalized_rms(pcm));
+        self.frames += 1;
+        if self.frames < self.frames_per_emit {
+            return None;
+        }
+        let emit_level = self.window_max;
+        self.frames = 0;
+        self.window_max = 0.0;
+        if emit_level == 0.0 {
+            if self.last_emitted > 0.0 {
+                self.last_emitted = 0.0;
+                return Some(0.0);
+            }
+            return None;
+        }
+        if self.last_emitted == 0.0 || (emit_level - self.last_emitted).abs() >= Self::MIN_DELTA {
+            self.last_emitted = emit_level;
+            return Some(emit_level);
+        }
+        None
+    }
+}
+
 #[cfg(not(windows))]
 #[derive(Clone, Copy, Debug)]
 enum PulseStream {
@@ -650,8 +735,10 @@ impl Source {
         let mic_source = matches!(self, Self::Mic | Self::MicPriority);
         #[cfg(not(target_os = "linux"))]
         let mic_source = matches!(self, Self::Mic);
+        let mut mic_meter = MicMeter::new();
         loop {
             clock.tick().await;
+            let muted = mic_source && mic_muted.load(Relaxed);
             match &mut self {
                 #[cfg(windows)]
                 Self::Mic => {
@@ -659,8 +746,11 @@ impl Source {
                         .context("WASAPI mic unavailable")?
                         .read_frame(&mut pcm)
                         .await?;
-                    if mic_muted.load(Relaxed) {
+                    if muted {
                         pcm.fill(0);
+                    }
+                    if let Some(level) = mic_meter.push(&pcm, muted) {
+                        send(json!({"kind":"mic_level","level":MicMeter::json_level(level)}));
                     }
                 }
                 Self::Wav(file) => {
@@ -680,8 +770,11 @@ impl Source {
                 _ => {
                     let capture = input.as_mut().context("Missing audio capture process")?;
                     pcm = capture.frame()?;
-                    if mic_source && mic_muted.load(Relaxed) {
+                    if muted {
                         pcm.fill(0);
+                    }
+                    if mic_source && let Some(level) = mic_meter.push(&pcm, muted) {
+                        send(json!({"kind":"mic_level","level":MicMeter::json_level(level)}));
                     }
                     #[cfg(target_os = "linux")]
                     if let Some((monitor, selector)) = &mut priority {
@@ -1286,5 +1379,61 @@ while "$CAT" "$source.pcm"; do "$SLEEP" 0.095; done
             .samples::<i16>()
             .collect::<hound::Result<Vec<_>>>()?;
         Ok(pcm)
+    }
+
+    #[test]
+    fn mic_meter_throttles_suppresses_silence_and_zeros_immediately_on_mute() {
+        let mut meter = MicMeter::new();
+        let silent = [0i16; FRAME];
+        let noise_floor = [60i16; FRAME]; // ~-55 dBFS, below -50 dBFS floor
+        let soft = [800i16; FRAME]; // ~-32 dBFS
+        let loud = [10_000i16; FRAME]; // ~-10 dBFS
+
+        // Silence and ambient noise below the floor never emit.
+        for _ in 0..16 {
+            assert_eq!(meter.push(&silent, false), None);
+            assert_eq!(meter.push(&noise_floor, false), None);
+        }
+
+        // Speech emits only once every FRAMES_PER_EMIT (4) frames (~12.5 Hz).
+        for _ in 0..3 {
+            assert_eq!(meter.push(&soft, false), None);
+        }
+        let soft_level = meter.push(&soft, false).expect("window flush emits speech");
+        assert!(soft_level > 0.2 && soft_level < 0.7, "soft={soft_level}");
+
+        // Steady unchanged speech is suppressed until level changes meaningfully.
+        for _ in 0..8 {
+            assert_eq!(meter.push(&soft, false), None);
+        }
+
+        // Louder speech emits a higher normalized level on the window boundary.
+        for _ in 0..3 {
+            assert_eq!(meter.push(&loud, false), None);
+        }
+        let loud_level = meter.push(&loud, false).expect("louder speech emits");
+        assert!(
+            loud_level > soft_level && loud_level <= 1.0,
+            "loud={loud_level}"
+        );
+
+        // Returning to silence emits 0.0 once, then stays completely silent.
+        for _ in 0..3 {
+            assert_eq!(meter.push(&silent, false), None);
+        }
+        assert_eq!(meter.push(&silent, false), Some(0.0));
+        for _ in 0..12 {
+            assert_eq!(meter.push(&silent, false), None);
+        }
+
+        // Muting mid-speech flushes 0.0 immediately (without waiting for the full window)
+        // and suppresses all further output while muted.
+        for _ in 0..4 {
+            let _ = meter.push(&loud, false);
+        }
+        assert_eq!(meter.push(&loud, true), Some(0.0));
+        for _ in 0..12 {
+            assert_eq!(meter.push(&loud, true), None);
+        }
     }
 }
