@@ -557,6 +557,7 @@ impl DiagnosticsState {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum BarAction {
+    BarInput,
     Connect {
         prompt: Option<String>,
         mic: bool,
@@ -2806,6 +2807,11 @@ fn spawn_driver(
                                 && let Some(w) = &wake
                             {
                                 w.set_phase(WakePhase::Standby);
+                            }
+                        }
+                        BarAction::BarInput => {
+                            if let Some(session) = &active {
+                                let _ = session.control.try_send(ControlCommand::BarInput);
                             }
                         }
                         BarAction::SendText(text) => {
@@ -6917,6 +6923,24 @@ impl eframe::App for BarApp {
             }
         }
         self.drain_events(ctx);
+
+        if self.state.base_opts.idle_timeout.is_some()
+            && self.state.is_active()
+            && ctx.input(|i| {
+                i.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Text(_)
+                            | egui::Event::Paste(_)
+                            | egui::Event::Key { pressed: true, .. }
+                            | egui::Event::PointerButton { pressed: true, .. }
+                            | egui::Event::MouseWheel { .. }
+                    )
+                })
+            })
+        {
+            self.dispatch(BarAction::BarInput);
+        }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
             match self.state.close_behavior(self.tray.is_available()) {

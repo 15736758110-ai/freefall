@@ -371,6 +371,9 @@ pub struct Options {
     /// Session limit in seconds. Defaults to 35, unlimited with --ui.
     #[arg(long, value_name = "SECONDS")]
     timeout: Option<f64>,
+    /// Disconnect after this many seconds of inactivity in --bar. Disabled by default.
+    #[arg(long, requires = "bar", value_name = "SECONDS", value_parser = clap::value_parser!(u32).range(1..))]
+    pub(crate) idle_timeout: Option<u32>,
     /// Loopback port for the browser peer. Zero selects an available port.
     #[arg(long, default_value_t = 0)]
     pub port: u16,
@@ -1370,6 +1373,27 @@ mod tests {
         assert!(Options::try_parse_from(["freefall", "--login", "--demo"]).is_err());
         assert!(Options::try_parse_from(["freefall", "--login", "--bar"]).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn idle_timeout_is_opt_in_and_independent_of_the_session_limit() {
+        assert!(
+            Options::parse_from(["freefall", "--bar"])
+                .idle_timeout
+                .is_none()
+        );
+        assert!(Options::try_parse_from(["freefall", "--idle-timeout", "180"]).is_err());
+        assert!(Options::try_parse_from(["freefall", "--bar", "--idle-timeout", "0"]).is_err());
+        let opts = Options::parse_from([
+            "freefall",
+            "--bar",
+            "--idle-timeout",
+            "180",
+            "--timeout",
+            "600",
+        ]);
+        assert_eq!(opts.idle_timeout, Some(180));
+        assert_eq!(opts.limit(), Some(Duration::from_secs(600)));
     }
 
     #[test]
