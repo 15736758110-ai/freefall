@@ -3389,6 +3389,7 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         native_options,
         Box::new(move |cc| {
             configure_visuals(&cc.egui_ctx, &palette);
+            crate::fonts::install(&cc.egui_ctx);
             let wordmark_light = cc.egui_ctx.load_texture(
                 "freefall-wordmark-light",
                 wordmark_light,
