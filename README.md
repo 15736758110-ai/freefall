@@ -70,7 +70,8 @@ freefall.exe --mode windows --bar
 ```
 
 - Opens as a compact prompt with **Connect**; the prompt widens while focused or holding text, and the chevron expands the toggles, overlay tests, status, **Log**, and **Settings**.
-- **Settings** lets you configure theme, reasoning effort, FPS, timeout, session defaults, context, audio defaults, wake-word options, and `@ff` local actions — changes apply live and save automatically to `$XDG_CONFIG_HOME/freefall/config.toml` (`%APPDATA%\freefall\config.toml` on Windows).
+- **Settings** lets you manage your account (**Settings → Account**) and configure theme, reasoning effort, FPS, timeout, session defaults, context, audio defaults, wake-word options, and `@ff` local actions — changes apply live and save automatically to `$XDG_CONFIG_HOME/freefall/config.toml` (`%APPDATA%\freefall\config.toml` on Windows).
+- **In-bar Sign-in:** If no account is signed in yet, the bar offers a **Sign in** button directly (browser PKCE OAuth with automatic device-code fallback) without needing a terminal or the `codex` CLI. Manage or sign out from **Settings → Account**.
 - The window is transparent around a rounded panel. On Hyprland, add a rule such as `float`, `decorate = false`, `no_shadow`, `no_blur` for class `freefall-bar` so the compositor does not frame it.
 - **Test overlay** works offline before connecting.
 - **Connect** starts a live session; the button turns into **Cancel** while connecting and **Stop** once connected.
@@ -318,7 +319,7 @@ Each action maps an exact name and short description to a fixed `argv` array. Wh
   ```sh
   freefall --probe
   ```
-- **Authentication (`--login`):** Signs in via Codex and verifies credentials. Signaling resolves tokens from `FREEFALL_ACCESS_TOKEN`, `$CODEX_HOME/auth.json` / `~/.codex/auth.json`, or a `codex app-server` fallback. Neither `freefall-rtc` nor the Chrome UI ever receives the OAuth token.
+- **Authentication (`--login` & in-bar Sign in):** Sign in natively with ChatGPT OAuth (browser PKCE with automatic device-code fallback) directly from `--bar` (**Sign in** / **Settings → Account**) or `freefall --login` without requiring the `codex` CLI. Tokens are saved privately in `$XDG_STATE_HOME/freefall/auth.json` (mode `0600` on Linux/Unix) or `%LOCALAPPDATA%\freefall\auth.json` on Windows and refresh automatically. Signaling resolves credentials in order from `FREEFALL_ACCESS_TOKEN`, Freefall's stored sign-in, `$CODEX_HOME/auth.json` / `~/.codex/auth.json`, or a `codex app-server` fallback. Neither `freefall-rtc` nor the Chrome UI ever receives the OAuth token.
 - **Session traces (`--trace`):** Appends timestamped events, command results, and audio stats to a mode-`0600` JSONL file. Traces can contain prompts, labels, typed text, and session IDs—keep them private. See [docs/protocol.md](docs/protocol.md) for wire protocol and transport details.
 
 ---

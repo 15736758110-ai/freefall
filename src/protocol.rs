@@ -969,7 +969,7 @@ pub async fn probe_report_with_model_dir(wake_model_dir: Option<&Path>) -> Probe
         }
         Err(e) => {
             let hint = format!(
-                "Run `freefall --login` or `codex login`, or set {}.",
+                "Click Sign in, run `freefall --login` or `codex login`, or set {}.",
                 auth::ENV_ACCESS_TOKEN
             );
             let msg = format!("{e:#}");

@@ -25,6 +25,7 @@ use crate::{
     audio_devices::{
         AudioDevice, AudioDeviceList, enumerate_devices, normalize_device_name, selection_display,
     },
+    auth::{self, AccountSummary, AuthSource, AuthStatus, SignInMethod, SignInProgress},
     backend::{
         Backend,
         capture::{Compositor, WindowsMonitorInfo, current_compositor},
@@ -545,6 +546,10 @@ pub enum BarAction {
     },
     ClearOverlay,
     RunDiagnostics,
+    StartSignIn(SignInMethod),
+    CancelSignIn,
+    SignOut,
+    RefreshAuth,
     Shutdown,
 }
 
@@ -552,11 +557,44 @@ pub enum BarAction {
 pub enum SettingsTab {
     #[default]
     General,
+    Account,
     Audio,
     Wake,
     Actions,
     Planner,
     Diagnostics,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SignInUiState {
+    #[default]
+    Idle,
+    Starting,
+    BrowserPending {
+        auth_url: String,
+    },
+    DeviceCode {
+        user_code: String,
+        verification_url: String,
+    },
+    Exchanging,
+    Error(String),
+}
+
+impl SignInUiState {
+    pub fn is_in_progress(&self) -> bool {
+        matches!(
+            self,
+            Self::Starting
+                | Self::BrowserPending { .. }
+                | Self::DeviceCode { .. }
+                | Self::Exchanging
+        )
+    }
+
+    pub fn is_visible(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1074,6 +1112,11 @@ enum BarEvent {
     WakeMicLevel(f32),
     DiagnosticsReport(Box<ProbeReport>),
     AudioDevices(AudioDeviceList),
+    AuthStatus(AuthStatus),
+    SignInProgress(SignInProgress),
+    SignInSucceeded(AccountSummary),
+    SignInFailed(String),
+    SignInCancelled,
     #[cfg(target_os = "linux")]
     LayerShellSupport(bool),
 }
@@ -1085,6 +1128,8 @@ pub struct BarState {
     compositor: Compositor,
     layer_shell_available: bool,
     pub connection: ConnectionState,
+    pub auth_status: AuthStatus,
+    pub sign_in: SignInUiState,
     pub prompt_draft: String,
     pub mic: bool,
     pub live_mic: Option<bool>,
@@ -1142,6 +1187,8 @@ impl BarState {
             layer_shell_available,
             base_opts: opts,
             connection: ConnectionState::Disconnected,
+            auth_status: AuthStatus::Unknown,
+            sign_in: SignInUiState::Idle,
             prompt_draft,
             mic,
             live_mic: None,
@@ -1604,6 +1651,40 @@ impl BarState {
         }
     }
 
+    pub fn needs_sign_in(&self) -> bool {
+        self.auth_status.is_signed_out() || self.auth_status.summary().is_some_and(|s| s.expired)
+    }
+
+    pub fn start_sign_in(&mut self, method: SignInMethod) -> BarAction {
+        self.sign_in = SignInUiState::Starting;
+        self.status_line = "Starting ChatGPT sign-in…".into();
+        self.status_tone = Tone::Info;
+        BarAction::StartSignIn(method)
+    }
+
+    pub fn cancel_sign_in(&mut self) -> Option<BarAction> {
+        if self.sign_in.is_in_progress() {
+            self.sign_in = SignInUiState::Idle;
+            if !self.is_active() {
+                self.status_line = "Sign-in canceled".into();
+                self.status_tone = Tone::Info;
+            }
+            Some(BarAction::CancelSignIn)
+        } else {
+            self.sign_in = SignInUiState::Idle;
+            None
+        }
+    }
+
+    pub fn sign_out(&mut self) -> BarAction {
+        self.sign_in = SignInUiState::Idle;
+        if !self.is_active() {
+            self.status_line = "Signing out…".into();
+            self.status_tone = Tone::Info;
+        }
+        BarAction::SignOut
+    }
+
     /// Handle submitting the prompt input box.
     /// Starts a session if disconnected, or sends mid-session text if already active.
     pub fn submit_prompt(&mut self) -> Option<BarAction> {
@@ -1611,6 +1692,12 @@ impl BarState {
             return None;
         }
         if !self.is_active() {
+            if self.needs_sign_in() {
+                if self.sign_in.is_in_progress() {
+                    return None;
+                }
+                return Some(self.start_sign_in(SignInMethod::Auto));
+            }
             return self.connect_action();
         }
         let text = self.prompt_draft.trim().to_owned();
@@ -1621,7 +1708,15 @@ impl BarState {
 
     fn session_action(&mut self) -> Option<BarAction> {
         let reason = match self.connection {
-            ConnectionState::Disconnected => return self.connect_action(),
+            ConnectionState::Disconnected => {
+                if self.sign_in.is_in_progress() {
+                    return self.cancel_sign_in();
+                }
+                if self.needs_sign_in() {
+                    return Some(self.start_sign_in(SignInMethod::Auto));
+                }
+                return self.connect_action();
+            }
             ConnectionState::Connecting => "Connection canceled",
             ConnectionState::Connected => "Stopped — input released and overlay cleared",
             ConnectionState::Demo => "Overlay preview stopped",
@@ -1935,6 +2030,96 @@ impl BarState {
                 self.status_tone = Tone::Error;
                 self.push_log(LogKind::Error, msg);
             }
+            BarEvent::AuthStatus(status) => {
+                let signed_out = status.is_signed_out();
+                let expired = status.summary().is_some_and(|s| s.expired);
+                self.auth_status = status;
+                if !self.is_active() && !self.sign_in.is_in_progress() {
+                    if signed_out
+                        && (self.status_line.is_empty()
+                            || self.status_line == "Signing out…"
+                            || self.status_line == "Disconnected")
+                    {
+                        self.status_line = "Sign in with ChatGPT to connect".into();
+                        self.status_tone = Tone::Info;
+                    } else if expired && self.status_line.is_empty() {
+                        self.status_line = "ChatGPT sign-in expired — sign in again".into();
+                        self.status_tone = Tone::Warning;
+                    } else if !signed_out
+                        && !expired
+                        && (self.status_line == "Sign in with ChatGPT to connect"
+                            || self.status_line == "Signing out…")
+                    {
+                        self.status_line = if self.wake_word && self.wake_ready {
+                            self.wake_standby_status()
+                        } else {
+                            String::new()
+                        };
+                        self.status_tone = Tone::Info;
+                    }
+                }
+            }
+            BarEvent::SignInProgress(progress) => match progress {
+                SignInProgress::Starting => {
+                    self.sign_in = SignInUiState::Starting;
+                    if !self.is_active() {
+                        self.status_line = "Starting ChatGPT sign-in…".into();
+                        self.status_tone = Tone::Info;
+                    }
+                }
+                SignInProgress::BrowserPending { auth_url } => {
+                    self.sign_in = SignInUiState::BrowserPending { auth_url };
+                    if !self.is_active() {
+                        self.status_line = "Complete sign-in in your browser…".into();
+                        self.status_tone = Tone::Info;
+                    }
+                }
+                SignInProgress::DeviceCode {
+                    user_code,
+                    verification_url,
+                } => {
+                    if !self.is_active() {
+                        self.status_line = format!("Enter code {user_code} in your browser…");
+                        self.status_tone = Tone::Info;
+                    }
+                    self.sign_in = SignInUiState::DeviceCode {
+                        user_code,
+                        verification_url,
+                    };
+                }
+                SignInProgress::Exchanging => {
+                    self.sign_in = SignInUiState::Exchanging;
+                    if !self.is_active() {
+                        self.status_line = "Completing ChatGPT sign-in…".into();
+                        self.status_tone = Tone::Info;
+                    }
+                }
+            },
+            BarEvent::SignInSucceeded(summary) => {
+                let label = summary.display_label();
+                self.auth_status = AuthStatus::SignedIn(summary);
+                self.sign_in = SignInUiState::Idle;
+                let msg = format!("Signed in as {label}");
+                if !self.is_active() {
+                    self.status_line = msg.clone();
+                    self.status_tone = Tone::Info;
+                }
+                self.push_log(LogKind::Status, msg);
+            }
+            BarEvent::SignInFailed(err) => {
+                self.sign_in = SignInUiState::Error(err.clone());
+                let msg = format!("Sign-in failed: {err}");
+                self.status_line = msg.clone();
+                self.status_tone = Tone::Error;
+                self.push_log(LogKind::Error, msg);
+            }
+            BarEvent::SignInCancelled => {
+                self.sign_in = SignInUiState::Idle;
+                if !self.is_active() {
+                    self.status_line = "Sign-in canceled".into();
+                    self.status_tone = Tone::Info;
+                }
+            }
             #[cfg(target_os = "linux")]
             BarEvent::LayerShellSupport(available) => {
                 self.layer_shell_available = available;
@@ -2156,6 +2341,30 @@ fn start_session(
     })
 }
 
+struct ActiveSignIn {
+    cancel: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+async fn stop_sign_in(active: &mut Option<ActiveSignIn>) {
+    if let Some(sign_in) = active.take() {
+        sign_in.cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), sign_in.task).await;
+    }
+}
+
+fn spawn_auth_probe(
+    events: &mpsc::UnboundedSender<BarEvent>,
+    repaint: &Arc<Mutex<Option<egui::Context>>>,
+) -> tokio::task::JoinHandle<()> {
+    let events = events.clone();
+    let repaint = repaint.clone();
+    tokio::spawn(async move {
+        let status = auth::inspect_status().await;
+        emit(&events, &repaint, BarEvent::AuthStatus(status));
+    })
+}
+
 fn spawn_driver(
     runtime: &Handle,
     mut base_opts: Options,
@@ -2166,6 +2375,9 @@ fn spawn_driver(
 ) -> tokio::task::JoinHandle<()> {
     runtime.spawn(async move {
         let mut active: Option<ActiveSession> = None;
+        let mut active_sign_in: Option<ActiveSignIn> = None;
+        let mut auth_probe: Option<tokio::task::JoinHandle<()>> =
+            Some(spawn_auth_probe(&events, &repaint));
         let mut preview: Option<PreviewOverlay> = None;
         let mut wake_cfg = base_opts.wake_config();
         let mut wake: Option<WakeHandle> = None;
@@ -2232,6 +2444,10 @@ fn spawn_driver(
                                 if let Some(w) = &wake {
                                     w.set_phase(WakePhase::Standby);
                                 }
+                                if let Some(probe) = auth_probe.take() {
+                                    probe.abort();
+                                }
+                                auth_probe = Some(spawn_auth_probe(&events, &repaint));
                             }
                             ConnectionState::Connecting => {
                                 if let Some(w) = &wake {
@@ -2748,7 +2964,94 @@ fn spawn_driver(
                                 );
                             });
                         }
+                        BarAction::StartSignIn(method) => {
+                            stop_sign_in(&mut active_sign_in).await;
+                            let cancel = CancellationToken::new();
+                            let cancel_child = cancel.clone();
+                            let events_bg = events.clone();
+                            let repaint_bg = repaint.clone();
+                            let task = tokio::spawn(async move {
+                                let progress_events = events_bg.clone();
+                                let progress_repaint = repaint_bg.clone();
+                                let outcome = auth::sign_in(
+                                    method,
+                                    cancel_child.clone(),
+                                    move |progress| {
+                                        emit(
+                                            &progress_events,
+                                            &progress_repaint,
+                                            BarEvent::SignInProgress(progress),
+                                        );
+                                    },
+                                )
+                                .await;
+                                match outcome {
+                                    Ok(summary) => {
+                                        emit(
+                                            &events_bg,
+                                            &repaint_bg,
+                                            BarEvent::SignInSucceeded(summary),
+                                        );
+                                    }
+                                    Err(_) if cancel_child.is_cancelled() => {
+                                        emit(&events_bg, &repaint_bg, BarEvent::SignInCancelled);
+                                    }
+                                    Err(e) => {
+                                        emit(
+                                            &events_bg,
+                                            &repaint_bg,
+                                            BarEvent::SignInFailed(format!("{e:#}")),
+                                        );
+                                        let status = auth::inspect_status().await;
+                                        emit(&events_bg, &repaint_bg, BarEvent::AuthStatus(status));
+                                    }
+                                }
+                            });
+                            active_sign_in = Some(ActiveSignIn { cancel, task });
+                        }
+                        BarAction::CancelSignIn => {
+                            stop_sign_in(&mut active_sign_in).await;
+                            emit(&events, &repaint, BarEvent::SignInCancelled);
+                        }
+                        BarAction::SignOut => {
+                            stop_sign_in(&mut active_sign_in).await;
+                            match auth::sign_out() {
+                                Ok(removed) => {
+                                    if removed {
+                                        emit_session(
+                                            &events,
+                                            &repaint,
+                                            SessionEvent::Log("Signed out of Freefall".into()),
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    emit_session(
+                                        &events,
+                                        &repaint,
+                                        SessionEvent::Status {
+                                            text: format!("Sign-out failed: {e:#}"),
+                                            tone: Tone::Error,
+                                        },
+                                    );
+                                }
+                            }
+                            if let Some(probe) = auth_probe.take() {
+                                probe.abort();
+                            }
+                            auth_probe = Some(spawn_auth_probe(&events, &repaint));
+                        }
+                        BarAction::RefreshAuth => {
+                            if let Some(probe) = auth_probe.take() {
+                                probe.abort();
+                            }
+                            auth_probe = Some(spawn_auth_probe(&events, &repaint));
+                        }
                         BarAction::Shutdown => {
+                            if let Some(probe) = auth_probe.take() {
+                                probe.abort();
+                            }
+                            stop_sign_in(&mut active_sign_in).await;
                             if let Some(w) = wake.take() {
                                 w.stop().await;
                             }
@@ -2760,6 +3063,10 @@ fn spawn_driver(
                 }
             }
         }
+        if let Some(probe) = auth_probe.take() {
+            probe.abort();
+        }
+        stop_sign_in(&mut active_sign_in).await;
         if let Some(w) = wake.take() {
             w.stop().await;
         }
@@ -2782,6 +3089,7 @@ struct BarApp {
     prompt_open: bool,
     mic_smoother: MicLevelSmoother,
     last_confirm_id: Option<String>,
+    copied_until: Option<(&'static str, Instant)>,
 }
 
 impl BarApp {
@@ -2818,6 +3126,7 @@ impl BarApp {
             prompt_open: false,
             mic_smoother: MicLevelSmoother::default(),
             last_confirm_id: None,
+            copied_until: None,
         }
     }
 
@@ -2921,7 +3230,7 @@ impl BarApp {
             ctx.request_repaint();
         }
 
-        let session = session_button(ui, &p, self.state.connection);
+        let session = primary_session_button(ui, &p, &self.state);
         // A double-click on Stop must not start a new session.
         let repeated_start = self.state.connection == ConnectionState::Disconnected
             && (session.double_clicked() || session.triple_clicked());
@@ -3161,6 +3470,295 @@ impl BarApp {
         } else if let Some(status) = self.status_text(now) {
             ui.add(egui::Label::new(status).truncate());
         }
+        if self.state.sign_in.is_visible() {
+            self.sign_in_panel_ui(ui, ctx, now);
+        }
+    }
+
+    fn auth_badge_ui(&mut self, ui: &mut egui::Ui) -> Option<f32> {
+        let p = self.palette;
+        let (label, tint, lead, hint) = match &self.state.auth_status {
+            AuthStatus::SignedIn(summary) if summary.expired => (
+                "Sign-in expired".to_owned(),
+                p.warning_tint(),
+                Lead::Dot { filled: true },
+                format!(
+                    "{} ({}) — expired, click to sign in again",
+                    summary.display_label(),
+                    summary.source_detail()
+                ),
+            ),
+            AuthStatus::SignedIn(summary) => (
+                summary.short_label(),
+                p.ghost_tint(),
+                Lead::Dot { filled: true },
+                format!(
+                    "{} ({}) — click for Account settings",
+                    summary.display_label(),
+                    summary.source_detail()
+                ),
+            ),
+            AuthStatus::SignedOut { .. } => (
+                "Not signed in".to_owned(),
+                p.warning_tint(),
+                Lead::Dot { filled: false },
+                "Click to sign in with ChatGPT".to_owned(),
+            ),
+            AuthStatus::Unknown => return None,
+        };
+        let resp = button(ui, &label, tint, lead, true, ButtonSpec::GHOST).on_hover_text(hint);
+        if resp.clicked() {
+            self.state.settings.tab = SettingsTab::Account;
+            self.state.settings_open = true;
+            self.state.log_open = false;
+        }
+        Some(resp.rect.left())
+    }
+
+    fn copy_with_feedback(
+        &mut self,
+        ctx: &egui::Context,
+        tag: &'static str,
+        text: String,
+        now: Instant,
+    ) {
+        ctx.copy_text(text);
+        self.copied_until = Some((tag, now + Duration::from_millis(1800)));
+        ctx.request_repaint_after(Duration::from_millis(1800));
+    }
+
+    fn is_copied(&self, tag: &'static str, now: Instant) -> bool {
+        self.copied_until
+            .is_some_and(|(active, until)| active == tag && now < until)
+    }
+
+    fn sign_in_panel_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, now: Instant) {
+        let p = self.palette;
+        let sign_in = self.state.sign_in.clone();
+        Frame::new()
+            .fill(p.log_bg)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                match sign_in {
+                    SignInUiState::Idle => {}
+                    SignInUiState::Starting => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Starting ChatGPT sign-in…")
+                                    .size(12.0)
+                                    .color(p.text),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if button(
+                                    ui,
+                                    "Cancel",
+                                    p.ghost_tint(),
+                                    Lead::None,
+                                    true,
+                                    ButtonSpec::CHIP,
+                                )
+                                .clicked()
+                                    && let Some(action) = self.state.cancel_sign_in()
+                                {
+                                    self.dispatch(action);
+                                }
+                            });
+                        });
+                    }
+                    SignInUiState::BrowserPending { auth_url } => {
+                        ui.label(
+                            RichText::new(
+                                "Complete ChatGPT sign-in in your browser to connect Freefall.",
+                            )
+                            .size(12.0)
+                            .color(p.text),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            if action_button(
+                                ui,
+                                &p,
+                                "Open browser",
+                                p.primary_tint(),
+                                true,
+                                ButtonSpec::CHIP,
+                            )
+                            .clicked()
+                                && let Err(e) = auth::open_browser_url(&auth_url)
+                            {
+                                self.state.status_line = format!("Could not open browser: {e:#}");
+                                self.state.status_tone = Tone::Warning;
+                            }
+                            let copy_label = if self.is_copied("auth_url", now) {
+                                "Copied!"
+                            } else {
+                                "Copy link"
+                            };
+                            if action_button(
+                                ui,
+                                &p,
+                                copy_label,
+                                p.secondary_tint(),
+                                true,
+                                ButtonSpec::CHIP,
+                            )
+                            .clicked()
+                            {
+                                self.copy_with_feedback(ctx, "auth_url", auth_url.clone(), now);
+                            }
+                            if action_button(
+                                ui,
+                                &p,
+                                "Use code",
+                                p.secondary_tint(),
+                                true,
+                                ButtonSpec::CHIP,
+                            )
+                            .on_hover_text("Switch to one-time device-code sign-in")
+                            .clicked()
+                            {
+                                let action = self.state.start_sign_in(SignInMethod::DeviceCode);
+                                self.dispatch(action);
+                            }
+                            if button(
+                                ui,
+                                "Cancel",
+                                p.ghost_tint(),
+                                Lead::None,
+                                true,
+                                ButtonSpec::CHIP,
+                            )
+                            .clicked()
+                                && let Some(action) = self.state.cancel_sign_in()
+                            {
+                                self.dispatch(action);
+                            }
+                        });
+                    }
+                    SignInUiState::DeviceCode {
+                        user_code,
+                        verification_url,
+                    } => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Enter code").size(12.0).color(p.muted));
+                            ui.label(
+                                RichText::new(&user_code)
+                                    .size(14.0)
+                                    .monospace()
+                                    .strong()
+                                    .color(p.accent),
+                            );
+                            ui.label(
+                                RichText::new("at auth.openai.com/codex/device")
+                                    .size(12.0)
+                                    .color(p.muted),
+                            );
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            let copy_label = if self.is_copied("device_code", now) {
+                                "Copied!"
+                            } else {
+                                "Copy code"
+                            };
+                            if action_button(
+                                ui,
+                                &p,
+                                copy_label,
+                                p.primary_tint(),
+                                true,
+                                ButtonSpec::CHIP,
+                            )
+                            .clicked()
+                            {
+                                self.copy_with_feedback(ctx, "device_code", user_code.clone(), now);
+                            }
+                            if action_button(
+                                ui,
+                                &p,
+                                "Open browser",
+                                p.secondary_tint(),
+                                true,
+                                ButtonSpec::CHIP,
+                            )
+                            .clicked()
+                                && let Err(e) = auth::open_browser_url(&verification_url)
+                            {
+                                self.state.status_line = format!("Could not open browser: {e:#}");
+                                self.state.status_tone = Tone::Warning;
+                            }
+                            if button(
+                                ui,
+                                "Cancel",
+                                p.ghost_tint(),
+                                Lead::None,
+                                true,
+                                ButtonSpec::CHIP,
+                            )
+                            .clicked()
+                                && let Some(action) = self.state.cancel_sign_in()
+                            {
+                                self.dispatch(action);
+                            }
+                        });
+                    }
+                    SignInUiState::Exchanging => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Completing ChatGPT sign-in…")
+                                    .size(12.0)
+                                    .color(p.text),
+                            );
+                        });
+                    }
+                    SignInUiState::Error(err) => {
+                        ui.label(RichText::new(err).size(12.0).color(p.red_text));
+                        ui.horizontal_wrapped(|ui| {
+                            if action_button(
+                                ui,
+                                &p,
+                                "Try again",
+                                p.primary_tint(),
+                                true,
+                                ButtonSpec::CHIP,
+                            )
+                            .clicked()
+                            {
+                                let action = self.state.start_sign_in(SignInMethod::Auto);
+                                self.dispatch(action);
+                            }
+                            if action_button(
+                                ui,
+                                &p,
+                                "Use code",
+                                p.secondary_tint(),
+                                true,
+                                ButtonSpec::CHIP,
+                            )
+                            .clicked()
+                            {
+                                let action = self.state.start_sign_in(SignInMethod::DeviceCode);
+                                self.dispatch(action);
+                            }
+                            if button(
+                                ui,
+                                "Dismiss",
+                                p.ghost_tint(),
+                                Lead::None,
+                                true,
+                                ButtonSpec::CHIP,
+                            )
+                            .clicked()
+                            {
+                                let _ = self.state.cancel_sign_in();
+                            }
+                        });
+                    }
+                }
+            });
     }
 
     fn expanded_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, now: Instant) {
@@ -3200,7 +3798,8 @@ impl BarApp {
             }
             let drag_right = ui
                 .with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    self.window_controls(ui, ctx)
+                    let controls_left = self.window_controls(ui, ctx);
+                    self.auth_badge_ui(ui).unwrap_or(controls_left)
                 })
                 .inner;
             (drag_left, drag_right)
@@ -3392,6 +3991,10 @@ impl BarApp {
         let (line, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
         ui.painter().rect_filled(line, 0.0, p.border);
+
+        if self.state.sign_in.is_visible() {
+            self.sign_in_panel_ui(ui, ctx, now);
+        }
 
         ui.horizontal(|ui| {
             let has_ctx = self.state.has_session_context();
@@ -3825,6 +4428,7 @@ impl BarApp {
                     let actions_label = format!("Actions ({})", self.state.settings.actions.len());
                     let tabs = [
                         (SettingsTab::General, "General"),
+                        (SettingsTab::Account, "Account"),
                         (SettingsTab::Audio, "Audio"),
                         (SettingsTab::Wake, "Wake"),
                         (SettingsTab::Actions, actions_label.as_str()),
@@ -3949,6 +4553,9 @@ impl BarApp {
                                     &mut mark_debounced,
                                     &mut trigger_refresh_monitors,
                                 );
+                            }
+                            SettingsTab::Account => {
+                                self.settings_account_tab(ui, &p);
                             }
                             SettingsTab::Audio => {
                                 self.settings_audio_tab(
@@ -4380,6 +4987,218 @@ impl BarApp {
             )
             .changed();
         ui.label(RichText::new("During a session, type /planner pause or /planner resume. Open Log to see guidance.").size(12.0).color(p.muted));
+    }
+
+    fn settings_account_tab(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let in_progress = self.state.sign_in.is_in_progress();
+        let status = self.state.auth_status.clone();
+
+        Frame::new()
+            .fill(p.panel)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                match &status {
+                    AuthStatus::SignedIn(summary) => {
+                        let status_color = if summary.expired { p.amber } else { p.accent };
+                        ui.label(
+                            RichText::new(summary.display_label())
+                                .size(13.0)
+                                .strong()
+                                .color(status_color),
+                        );
+                        ui.label(
+                            RichText::new(format!("Source: {}", summary.source_detail()))
+                                .size(11.5)
+                                .color(p.muted),
+                        );
+                        if let Some(account_id) = &summary.account_id {
+                            ui.label(
+                                RichText::new(format!("Account ID: {account_id}"))
+                                    .size(11.0)
+                                    .monospace()
+                                    .color(p.muted),
+                            );
+                        }
+                        if summary.expired {
+                            ui.label(
+                                RichText::new(
+                                    "This sign-in appears expired. Sign in again to connect.",
+                                )
+                                .size(11.5)
+                                .color(p.amber),
+                            );
+                        } else if summary.needs_refresh {
+                            ui.label(
+                                RichText::new(
+                                    "Access token will refresh automatically on the next Connect.",
+                                )
+                                .size(11.5)
+                                .color(p.muted),
+                            );
+                        }
+                    }
+                    AuthStatus::SignedOut { reason } => {
+                        ui.label(
+                            RichText::new("Not signed in")
+                                .size(13.0)
+                                .strong()
+                                .color(p.amber),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Sign in with your ChatGPT account to connect to Skydive directly from Freefall.",
+                            )
+                            .size(11.5)
+                            .color(p.muted),
+                        );
+                        if let Some(reason) = reason {
+                            ui.label(RichText::new(reason).size(11.0).color(p.red_text));
+                        }
+                    }
+                    AuthStatus::Unknown => {
+                        ui.label(
+                            RichText::new("Checking saved credentials…")
+                                .size(12.0)
+                                .color(p.muted),
+                        );
+                    }
+                }
+            });
+
+        if !in_progress {
+            ui.horizontal_wrapped(|ui| match &status {
+                AuthStatus::SignedOut { .. } => {
+                    if action_button(
+                        ui,
+                        p,
+                        "Sign in with Browser",
+                        p.primary_tint(),
+                        true,
+                        ButtonSpec::CHIP,
+                    )
+                    .clicked()
+                    {
+                        let action = self.state.start_sign_in(SignInMethod::Auto);
+                        self.dispatch(action);
+                    }
+                    if action_button(
+                        ui,
+                        p,
+                        "Use Device Code",
+                        p.secondary_tint(),
+                        true,
+                        ButtonSpec::CHIP,
+                    )
+                    .clicked()
+                    {
+                        let action = self.state.start_sign_in(SignInMethod::DeviceCode);
+                        self.dispatch(action);
+                    }
+                    if button(
+                        ui,
+                        "Recheck",
+                        p.ghost_tint(),
+                        Lead::None,
+                        true,
+                        ButtonSpec::CHIP,
+                    )
+                    .clicked()
+                    {
+                        self.dispatch(BarAction::RefreshAuth);
+                    }
+                }
+                AuthStatus::SignedIn(summary) => {
+                    if summary.source != AuthSource::Env {
+                        let primary_label = if summary.can_sign_out {
+                            "Switch account"
+                        } else {
+                            "Sign in with Freefall"
+                        };
+                        let tint = if summary.expired {
+                            p.primary_tint()
+                        } else {
+                            p.secondary_tint()
+                        };
+                        if action_button(ui, p, primary_label, tint, true, ButtonSpec::CHIP)
+                            .clicked()
+                        {
+                            let action = self.state.start_sign_in(SignInMethod::Auto);
+                            self.dispatch(action);
+                        }
+                        if action_button(
+                            ui,
+                            p,
+                            "Use Device Code",
+                            p.secondary_tint(),
+                            true,
+                            ButtonSpec::CHIP,
+                        )
+                        .clicked()
+                        {
+                            let action = self.state.start_sign_in(SignInMethod::DeviceCode);
+                            self.dispatch(action);
+                        }
+                    }
+                    if summary.can_sign_out
+                        && button(
+                            ui,
+                            "Sign out",
+                            p.ghost_tint(),
+                            Lead::None,
+                            true,
+                            ButtonSpec::CHIP,
+                        )
+                        .on_hover_text("Remove Freefall's stored sign-in tokens")
+                        .clicked()
+                    {
+                        let action = self.state.sign_out();
+                        self.dispatch(action);
+                    }
+                    if button(
+                        ui,
+                        "Recheck",
+                        p.ghost_tint(),
+                        Lead::None,
+                        true,
+                        ButtonSpec::CHIP,
+                    )
+                    .clicked()
+                    {
+                        self.dispatch(BarAction::RefreshAuth);
+                    }
+                }
+                AuthStatus::Unknown => {
+                    if button(
+                        ui,
+                        "Recheck",
+                        p.ghost_tint(),
+                        Lead::None,
+                        true,
+                        ButtonSpec::CHIP,
+                    )
+                    .clicked()
+                    {
+                        self.dispatch(BarAction::RefreshAuth);
+                    }
+                }
+            });
+        }
+
+        let note = match &status {
+            AuthStatus::SignedIn(summary) if summary.source == AuthSource::Env => {
+                "FREEFALL_ACCESS_TOKEN is set in this environment and takes precedence over stored sign-ins."
+            }
+            AuthStatus::SignedIn(summary) if !summary.can_sign_out => {
+                "Using existing Codex credentials. Signing in or out in Freefall never modifies Codex CLI files."
+            }
+            _ => {
+                "Tokens are stored privately for your user account and never shared with media workers or traces."
+            }
+        };
+        ui.label(RichText::new(note).size(11.0).color(p.muted));
     }
 
     fn settings_audio_tab(
@@ -5658,6 +6477,34 @@ fn mic_button(ui: &mut egui::Ui, p: &Palette, state: &BarState, level: f32) -> e
     response.on_hover_text(hint)
 }
 
+fn primary_session_button(ui: &mut egui::Ui, p: &Palette, state: &BarState) -> egui::Response {
+    if state.connection == ConnectionState::Disconnected {
+        if state.sign_in.is_in_progress() {
+            return button(
+                ui,
+                "Cancel",
+                p.warning_tint(),
+                Lead::Spinner,
+                true,
+                ButtonSpec::ACTION,
+            )
+            .on_hover_text("Cancel ChatGPT sign-in");
+        }
+        if state.needs_sign_in() {
+            return button(
+                ui,
+                "Sign in",
+                p.primary_tint(),
+                Lead::Dot { filled: false },
+                true,
+                ButtonSpec::ACTION,
+            )
+            .on_hover_text("Sign in with ChatGPT to connect");
+        }
+    }
+    session_button(ui, p, state.connection)
+}
+
 fn session_button(ui: &mut egui::Ui, p: &Palette, state: ConnectionState) -> egui::Response {
     let (label, tint, lead, hint) = match state {
         ConnectionState::Disconnected => (
@@ -5833,7 +6680,10 @@ impl eframe::App for BarApp {
 
         let width = if expanded {
             expanded_bar_width(self.state.base_opts.mode)
-        } else if self.prompt_open || self.state.pending_confirm.is_some() {
+        } else if self.prompt_open
+            || self.state.pending_confirm.is_some()
+            || self.state.sign_in.is_visible()
+        {
             BAR_WIDTH_COLLAPSED
         } else if self.state.live_overlay.is_some() {
             BAR_WIDTH_COMPACT + ButtonSpec::CLOSE.min_width + 6.0
@@ -8208,5 +9058,125 @@ mod tests {
         })));
         state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
         assert!(state.pending_confirm.is_none());
+    }
+
+    #[test]
+    fn bar_auth_status_and_in_bar_sign_in_state_transitions() {
+        let mut state = BarState::new(Options::parse_from(["freefall", "--bar", "--no-mic"]));
+        assert_eq!(state.auth_status, AuthStatus::Unknown);
+        assert!(!state.needs_sign_in());
+        assert_eq!(state.sign_in, SignInUiState::Idle);
+
+        // Background auth check reports signed out.
+        state.apply_bar_event(BarEvent::AuthStatus(AuthStatus::SignedOut { reason: None }));
+        assert!(state.needs_sign_in());
+        assert_eq!(state.status_line, "Sign in with ChatGPT to connect");
+
+        // Submitting a prompt while signed out keeps the draft and starts sign-in.
+        state.prompt_draft = "Highlight the Save button".into();
+        assert_eq!(
+            state.submit_prompt(),
+            Some(BarAction::StartSignIn(SignInMethod::Auto))
+        );
+        assert_eq!(state.prompt_draft, "Highlight the Save button");
+        assert_eq!(state.sign_in, SignInUiState::Starting);
+        assert!(state.sign_in.is_in_progress());
+
+        // Browser pending -> clicking primary button cancels sign-in.
+        state.apply_bar_event(BarEvent::SignInProgress(SignInProgress::BrowserPending {
+            auth_url: "https://auth.openai.com/oauth/authorize?state=abc".into(),
+        }));
+        assert!(matches!(
+            state.sign_in,
+            SignInUiState::BrowserPending { .. }
+        ));
+        assert_eq!(state.session_action(), Some(BarAction::CancelSignIn));
+        assert_eq!(state.sign_in, SignInUiState::Idle);
+
+        // Primary button starts sign-in again, then transitions to device code and succeeds.
+        assert_eq!(
+            state.session_action(),
+            Some(BarAction::StartSignIn(SignInMethod::Auto))
+        );
+        state.apply_bar_event(BarEvent::SignInProgress(SignInProgress::DeviceCode {
+            user_code: "ABCD-1234".into(),
+            verification_url: "https://auth.openai.com/codex/device".into(),
+        }));
+        assert!(state.status_line.contains("ABCD-1234"));
+        state.apply_bar_event(BarEvent::SignInProgress(SignInProgress::Exchanging));
+        assert_eq!(state.sign_in, SignInUiState::Exchanging);
+
+        let summary = AccountSummary {
+            source: AuthSource::FreefallAuth(PathBuf::from("/tmp/freefall/auth.json")),
+            email: Some("dev@example.com".into()),
+            plan: Some("pro".into()),
+            account_id: Some("acct_1".into()),
+            can_sign_out: true,
+            needs_refresh: false,
+            expired: false,
+        };
+        state.apply_bar_event(BarEvent::SignInSucceeded(summary.clone()));
+        assert_eq!(state.sign_in, SignInUiState::Idle);
+        assert!(!state.needs_sign_in());
+        assert_eq!(state.auth_status, AuthStatus::SignedIn(summary));
+        assert!(state.status_line.contains("ChatGPT Pro · dev@example.com"));
+
+        // Now submitting the preserved prompt connects normally.
+        assert!(matches!(
+            state.submit_prompt(),
+            Some(BarAction::Connect {
+                prompt: Some(ref text),
+                ..
+            }) if text == "Highlight the Save button"
+        ));
+        assert!(state.prompt_draft.is_empty());
+    }
+
+    #[test]
+    fn bar_auth_handles_errors_expired_tokens_and_sign_out() {
+        let mut state = BarState::new(Options::parse_from(["freefall", "--bar"]));
+
+        // Sign-in failure surfaces an inline error and can be dismissed.
+        state.apply_bar_event(BarEvent::SignInFailed("network unreachable".into()));
+        assert_eq!(
+            state.sign_in,
+            SignInUiState::Error("network unreachable".into())
+        );
+        assert!(state.sign_in.is_visible());
+        assert!(!state.sign_in.is_in_progress());
+        assert!(matches!(state.status_tone, Tone::Error));
+        assert_eq!(state.cancel_sign_in(), None);
+        assert_eq!(state.sign_in, SignInUiState::Idle);
+
+        // Refreshable token is still ready to connect.
+        state.apply_bar_event(BarEvent::AuthStatus(AuthStatus::SignedIn(AccountSummary {
+            source: AuthSource::FreefallAuth(PathBuf::from("/tmp/auth.json")),
+            email: Some("user@example.com".into()),
+            plan: None,
+            account_id: None,
+            can_sign_out: true,
+            needs_refresh: true,
+            expired: false,
+        })));
+        assert!(!state.needs_sign_in());
+
+        // Expired token without refresh triggers re-sign-in.
+        state.apply_bar_event(BarEvent::AuthStatus(AuthStatus::SignedIn(AccountSummary {
+            source: AuthSource::AuthFile(PathBuf::from("/tmp/codex/auth.json")),
+            email: Some("old@example.com".into()),
+            plan: None,
+            account_id: Some("acct_old".into()),
+            can_sign_out: false,
+            needs_refresh: false,
+            expired: true,
+        })));
+        assert!(state.needs_sign_in());
+
+        // Sign-out dispatches SignOut action and clears local state cleanly.
+        assert_eq!(state.sign_out(), BarAction::SignOut);
+        assert_eq!(state.status_line, "Signing out…");
+        state.apply_bar_event(BarEvent::AuthStatus(AuthStatus::SignedOut { reason: None }));
+        assert!(state.needs_sign_in());
+        assert_eq!(state.status_line, "Sign in with ChatGPT to connect");
     }
 }
