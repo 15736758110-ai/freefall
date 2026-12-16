@@ -74,9 +74,71 @@ pub const CONTEXT_PRESETS: &[ContextPreset] = &[
 
 fn expanded_bar_width(mode: Mode) -> f32 {
     if system_audio_supported(mode) {
-        704.0
+        752.0
     } else {
         624.0
+    }
+}
+
+fn sanitize_level(level: f32) -> f32 {
+    if level.is_finite() {
+        level.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Smoothly interpolates live microphone levels for UI rendering and stops
+/// scheduling animation frames as soon as the indicator settles.
+#[derive(Clone, Debug, Default)]
+pub struct MicLevelSmoother {
+    displayed: f32,
+    last_update: Option<Instant>,
+}
+
+impl MicLevelSmoother {
+    const SNAP_EPSILON: f32 = 0.01;
+    const ATTACK_TAU_SECS: f32 = 0.035;
+    const RELEASE_TAU_SECS: f32 = 0.11;
+
+    pub fn value(&self) -> f32 {
+        self.displayed
+    }
+
+    pub fn reset(&mut self) {
+        self.displayed = 0.0;
+        self.last_update = None;
+    }
+
+    /// Advance the displayed level toward `target` at `now`.
+    /// Returns `true` only while further animation frames are needed.
+    pub fn step(&mut self, target: f32, now: Instant) -> bool {
+        let target = sanitize_level(target);
+        if (target - self.displayed).abs() < Self::SNAP_EPSILON {
+            self.displayed = target;
+            self.last_update = None;
+            return false;
+        }
+        let dt = self
+            .last_update
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+            .unwrap_or(0.016)
+            .clamp(0.0, 0.25);
+        self.last_update = Some(now);
+        let tau = if target > self.displayed {
+            Self::ATTACK_TAU_SECS
+        } else {
+            Self::RELEASE_TAU_SECS
+        };
+        let alpha = 1.0 - (-dt / tau).exp();
+        self.displayed += (target - self.displayed) * alpha;
+        if (target - self.displayed).abs() < Self::SNAP_EPSILON {
+            self.displayed = target;
+            self.last_update = None;
+            false
+        } else {
+            true
+        }
     }
 }
 
@@ -160,6 +222,7 @@ pub enum BarAction {
     SetClearContextOnDisconnect(bool),
     InjectSessionContext(String),
     SetMic(bool),
+    SetOverlayVisible(bool),
     Disconnect,
     EmergencyStop,
     SetWakeWord(bool),
@@ -667,6 +730,10 @@ enum BarEvent {
     LiveMic(Option<bool>),
     #[cfg(any(windows, test))]
     WindowsMonitors(Vec<WindowsMonitorInfo>),
+    /// Live desktop overlay visibility of the active session or preview; `None` when unavailable.
+    LiveOverlay(Option<bool>),
+    /// Normalized standby microphone level (`0.0..=1.0`) from the wake-word listener.
+    WakeMicLevel(f32),
     #[cfg(target_os = "linux")]
     LayerShellSupport(bool),
 }
@@ -681,10 +748,12 @@ pub struct BarState {
     pub prompt_draft: String,
     pub mic: bool,
     pub live_mic: Option<bool>,
+    pub mic_level: f32,
     pub system_audio: bool,
     pub wake_word: bool,
     pub wake_ready: bool,
     pub overlay: bool,
+    pub live_overlay: Option<bool>,
     pub hyprland_bindings: bool,
     pub monitors: Monitors,
     pub windows_monitors: Vec<WindowsMonitorInfo>,
@@ -731,10 +800,12 @@ impl BarState {
             prompt_draft,
             mic,
             live_mic: None,
+            mic_level: 0.0,
             system_audio,
             wake_word,
             wake_ready: false,
             overlay,
+            live_overlay: None,
             hyprland_bindings,
             monitors,
             windows_monitors: Vec::new(),
@@ -806,12 +877,16 @@ impl BarState {
                 self.wake_word = false;
                 self.wake_ready = false;
                 if !self.is_active() {
+                    self.mic_level = 0.0;
                     self.status_line = "Wake-word listening off".into();
                     self.status_tone = Tone::Info;
                 }
             }
             WakeUpdate::Restart => {
                 self.wake_ready = false;
+                if !self.is_active() {
+                    self.mic_level = 0.0;
+                }
             }
         }
         BarAction::ApplyConfig(Box::new(cfg.clone()))
@@ -827,10 +902,12 @@ impl BarState {
         self.wake_ready = false;
         if enabled {
             if !self.is_active() {
+                self.mic_level = 0.0;
                 self.status_line = "Starting wake-word listener…".into();
                 self.status_tone = Tone::Info;
             }
         } else if !self.is_active() {
+            self.mic_level = 0.0;
             self.status_line = "Wake-word listening off".into();
             self.status_tone = Tone::Info;
         }
@@ -846,13 +923,40 @@ impl BarState {
         }
     }
 
+    /// Whether the microphone is actively being monitored right now
+    /// (live unmuted session microphone or local wake-word standby).
+    pub fn mic_listening(&self) -> bool {
+        if self.is_active() {
+            self.live_mic == Some(true)
+        } else {
+            self.wake_word && self.wake_ready
+        }
+    }
+
+    /// Whether live overlay ink is currently visible (`true` when no live overlay is active).
+    pub fn overlay_visible(&self) -> bool {
+        self.live_overlay.unwrap_or(true)
+    }
+
+    /// Toggle local overlay ink visibility without erasing drawings when a desktop overlay is live.
+    pub fn toggle_overlay_visibility(&mut self) -> Option<BarAction> {
+        let visible = self.live_overlay?;
+        let next = !visible;
+        self.live_overlay = Some(next);
+        Some(BarAction::SetOverlayVisible(next))
+    }
+
     pub fn toggle_mic(&mut self) -> Option<BarAction> {
         if self.is_active()
             && let Some(on) = self.live_mic
         {
-            self.mic = !on;
-            self.live_mic = Some(!on);
-            return Some(BarAction::SetMic(!on));
+            let next = !on;
+            self.mic = next;
+            self.live_mic = Some(next);
+            if !next {
+                self.mic_level = 0.0;
+            }
+            return Some(BarAction::SetMic(next));
         }
         self.mic = !self.mic;
         if self.is_active() && self.mic {
@@ -1140,6 +1244,8 @@ impl BarState {
         let session_context = self.normalized_session_context();
         self.connection = ConnectionState::Connecting;
         self.applied_session_context = Some(session_context.clone().unwrap_or_default());
+        self.live_overlay = None;
+        self.mic_level = 0.0;
         self.status_line = "Connecting to Skydive…".into();
         self.status_tone = Tone::Info;
         Some(BarAction::Connect {
@@ -1158,6 +1264,8 @@ impl BarState {
         self.double_escape.reset();
         self.connection = ConnectionState::Disconnected;
         self.live_mic = None;
+        self.live_overlay = None;
+        self.mic_level = 0.0;
         self.on_session_disconnected(was_active);
         self.apply_event(SessionEvent::Status {
             text: reason.to_owned(),
@@ -1185,16 +1293,14 @@ impl BarState {
             SessionEvent::State(state) => {
                 let was_active = self.is_active();
                 self.connection = state;
-                if state == ConnectionState::Disconnected {
-                    self.live_mic = None;
-                    self.on_session_disconnected(was_active);
-                }
                 match state {
                     ConnectionState::Connecting => {
                         if self.applied_session_context.is_none() {
                             self.applied_session_context =
                                 Some(self.session_context.trim().to_owned());
                         }
+                        self.live_overlay = None;
+                        self.mic_level = 0.0;
                         self.status_line = "Connecting to Skydive…".into();
                         self.status_tone = Tone::Info;
                     }
@@ -1211,6 +1317,10 @@ impl BarState {
                         self.status_tone = Tone::Info;
                     }
                     ConnectionState::Disconnected => {
+                        self.live_mic = None;
+                        self.live_overlay = None;
+                        self.mic_level = 0.0;
+                        self.on_session_disconnected(was_active);
                         if self.status_line == "Connecting to Skydive…"
                             || self.status_line == "Connected to Skydive"
                         {
@@ -1255,10 +1365,25 @@ impl BarState {
                 };
                 self.push_log(kind, line);
             }
+            SessionEvent::OverlayVisible(visible) => {
+                if self.connection != ConnectionState::Disconnected {
+                    self.live_overlay = Some(visible);
+                }
+            }
+            SessionEvent::MicLevel(level) => {
+                if self.is_active() {
+                    self.mic_level = if self.live_mic == Some(true) {
+                        sanitize_level(level)
+                    } else {
+                        0.0
+                    };
+                }
+            }
             SessionEvent::Cleared => {
                 self.push_log(LogKind::Status, "Overlay cleared");
                 if self.connection == ConnectionState::Demo {
                     self.connection = ConnectionState::Disconnected;
+                    self.live_overlay = None;
                 }
                 self.status_line = "Overlay cleared".into();
                 self.status_tone = Tone::Info;
@@ -1271,20 +1396,47 @@ impl BarState {
             BarEvent::Session(ev) => self.apply_event(ev),
             BarEvent::WakeStatus { listening, text } => {
                 self.wake_ready = listening;
+                if !listening && !self.is_active() {
+                    self.mic_level = 0.0;
+                }
                 if !self.is_active() {
                     self.status_line = text.clone();
                     self.status_tone = Tone::Info;
                 }
                 self.push_log(LogKind::Status, text);
             }
-            BarEvent::LiveMic(mic) => self.live_mic = mic,
+            BarEvent::LiveMic(mic) => {
+                self.live_mic = mic;
+                if mic != Some(true) {
+                    self.mic_level = 0.0;
+                }
+            }
             #[cfg(any(windows, test))]
             BarEvent::WindowsMonitors(monitors) => {
                 self.windows_monitors = monitors;
             }
+            BarEvent::LiveOverlay(visible) => {
+                self.live_overlay = if self.connection == ConnectionState::Disconnected {
+                    None
+                } else {
+                    visible
+                };
+            }
+            BarEvent::WakeMicLevel(level) => {
+                if !self.is_active() {
+                    self.mic_level = if self.wake_word && self.wake_ready {
+                        sanitize_level(level)
+                    } else {
+                        0.0
+                    };
+                }
+            }
             BarEvent::WakeError(err) => {
                 self.wake_word = false;
                 self.wake_ready = false;
+                if !self.is_active() {
+                    self.mic_level = 0.0;
+                }
                 let msg = format!("Wake-word error: {err}");
                 self.status_line = msg.clone();
                 self.status_tone = Tone::Error;
@@ -1317,6 +1469,7 @@ async fn clear_preview(preview: &mut Option<PreviewOverlay>) {
             .apply(&json!({"type": "annotations.clear"}))
             .await;
         let _ = p.renderer.status("", Tone::Info).await;
+        let _ = p.renderer.set_visible(true).await;
     }
 }
 
@@ -1480,6 +1633,13 @@ fn start_session(
                 return;
             }
         };
+        let has_desktop_overlay = backend.renderer.is_some()
+            && !matches!(session_opts.mode, Mode::Sandbox | Mode::Android);
+        emit(
+            &events_clone,
+            &repaint_clone,
+            BarEvent::LiveOverlay(has_desktop_overlay.then_some(true)),
+        );
         if let Err(e) = crate::native::run_controlled(
             &session_opts,
             backend,
@@ -1605,6 +1765,11 @@ fn spawn_driver(
                                 wake_cfg.primary_start_phrase()
                             );
                             emit(&events, &repaint, BarEvent::WakeStatus { listening: true, text });
+                        }
+                        WakeEvent::MicLevel(level) => {
+                            if active.is_none() {
+                                emit(&events, &repaint, BarEvent::WakeMicLevel(level));
+                            }
                         }
                         WakeEvent::Error(err) => {
                             if let Some(w) = wake.take() {
@@ -1757,6 +1922,56 @@ fn spawn_driver(
                             {
                                 let live = session.control.send(ControlCommand::Mic(enabled)).await.is_ok();
                                 emit(&events, &repaint, BarEvent::LiveMic(live.then_some(enabled)));
+                            }
+                        }
+                        BarAction::SetOverlayVisible(visible) => {
+                            if let Some(session) = &active {
+                                if session
+                                    .control
+                                    .send(ControlCommand::SetOverlayVisible(visible))
+                                    .await
+                                    .is_err()
+                                {
+                                    emit(&events, &repaint, BarEvent::LiveOverlay(None));
+                                }
+                            } else if let Some(p) = &preview {
+                                match p.renderer.set_visible(visible).await {
+                                    Ok(()) => {
+                                        emit_session(
+                                            &events,
+                                            &repaint,
+                                            SessionEvent::OverlayVisible(visible),
+                                        );
+                                        emit_session(
+                                            &events,
+                                            &repaint,
+                                            SessionEvent::Status {
+                                                text: if visible {
+                                                    "Overlay ink shown".into()
+                                                } else {
+                                                    "Overlay ink hidden".into()
+                                                },
+                                                tone: Tone::Info,
+                                            },
+                                        );
+                                    }
+                                    Err(e) => {
+                                        emit_session(
+                                            &events,
+                                            &repaint,
+                                            SessionEvent::OverlayVisible(!visible),
+                                        );
+                                        emit_session(
+                                            &events,
+                                            &repaint,
+                                            SessionEvent::Log(format!(
+                                                "Overlay visibility failed: {e:#}"
+                                            )),
+                                        );
+                                    }
+                                }
+                            } else {
+                                emit(&events, &repaint, BarEvent::LiveOverlay(None));
                             }
                         }
                         BarAction::Disconnect | BarAction::EmergencyStop => {
@@ -1952,6 +2167,7 @@ fn spawn_driver(
                                 }
                             }
                             if let Some(p) = preview.as_ref() {
+                                let _ = p.renderer.set_visible(true).await;
                                 let _ = p
                                     .renderer
                                     .status("freefall Overlay Test — click right through", Tone::Info)
@@ -1969,6 +2185,7 @@ fn spawn_driver(
                                         &repaint,
                                         SessionEvent::State(ConnectionState::Demo),
                                     );
+                                    emit(&events, &repaint, BarEvent::LiveOverlay(Some(true)));
                                     emit_session(
                                         &events,
                                         &repaint,
@@ -2017,6 +2234,7 @@ struct BarApp {
     repaint: Arc<Mutex<Option<egui::Context>>>,
     requested_size: Vec2,
     prompt_open: bool,
+    mic_smoother: MicLevelSmoother,
 }
 
 impl BarApp {
@@ -2046,6 +2264,7 @@ impl BarApp {
             repaint,
             requested_size: Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL),
             prompt_open: false,
+            mic_smoother: MicLevelSmoother::default(),
         }
     }
 
@@ -2159,7 +2378,7 @@ impl BarApp {
             self.dispatch(action);
         }
 
-        let mic = mic_button(ui, &p, &self.state);
+        let mic = mic_button(ui, &p, &self.state, self.mic_smoother.value());
         if mic.clicked()
             && let Some(action) = self.state.toggle_mic()
         {
@@ -2288,6 +2507,14 @@ impl BarApp {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.window_controls(ui, ctx);
+                if let Some(visible) = self.state.live_overlay {
+                    let eye = overlay_eye_button(ui, &self.palette, visible);
+                    if eye.clicked()
+                        && let Some(action) = self.state.toggle_overlay_visibility()
+                    {
+                        self.dispatch(action);
+                    }
+                }
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let input = self.prompt_field(ui, "Ask Skydive…", false);
                 // egui keeps widget focus after the window loses it.
@@ -2493,6 +2720,32 @@ impl BarApp {
                     self.dispatch(BarAction::TestOverlay {
                         overlay: self.state.overlay,
                     });
+                }
+
+                if let Some(visible) = self.state.live_overlay {
+                    let (label, tint, hint) = if visible {
+                        (
+                            "Hide ink",
+                            p.secondary_tint(),
+                            "Hide overlay ink without erasing drawings",
+                        )
+                    } else {
+                        ("Show ink", p.warning_tint(), "Show hidden overlay ink")
+                    };
+                    let vis_btn = button(
+                        ui,
+                        label,
+                        tint,
+                        Lead::Eye { visible },
+                        true,
+                        ButtonSpec::CHIP,
+                    )
+                    .on_hover_text(hint);
+                    if vis_btn.clicked()
+                        && let Some(action) = self.state.toggle_overlay_visibility()
+                    {
+                        self.dispatch(action);
+                    }
                 }
             });
         });
@@ -3844,11 +4097,22 @@ impl Tint {
 #[derive(Clone, Copy)]
 enum Lead {
     None,
-    Dot { filled: bool },
+    Dot {
+        filled: bool,
+    },
     Spinner,
     Stop,
-    Chevron { open: bool },
-    Mic { on: bool },
+    Chevron {
+        open: bool,
+    },
+    Mic {
+        on: bool,
+        level: f32,
+        meter_color: Color32,
+    },
+    Eye {
+        visible: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -3935,10 +4199,15 @@ fn button_raw(
         .layout_no_wrap(label.to_owned(), font.clone(), tint.text)
         .size()
         .x;
+    let icon_width = match lead {
+        Lead::None => 0.0,
+        Lead::Eye { .. } => 13.0,
+        _ => LEAD_SIZE,
+    };
     let lead_width = match lead {
         Lead::None => 0.0,
-        _ if label.is_empty() => LEAD_SIZE,
-        _ => LEAD_SIZE + LEAD_GAP,
+        _ if label.is_empty() => icon_width,
+        _ => icon_width + LEAD_GAP,
     };
     let width = (text_width + lead_width + spec.pad * 2.0).max(spec.min_width);
     let sense = if enabled {
@@ -3972,7 +4241,7 @@ fn button_raw(
         let galley = painter.layout_no_wrap(label.to_owned(), font, tint.text);
         let content_width = galley.size().x + lead_width;
         let left = rect.center().x - content_width / 2.0;
-        let center = Pos2::new(left + LEAD_SIZE / 2.0, rect.center().y);
+        let center = Pos2::new(left + icon_width / 2.0, rect.center().y);
         match lead {
             Lead::None => {}
             Lead::Dot { filled: true } => {
@@ -4008,7 +4277,19 @@ fn button_raw(
                 };
                 painter.add(egui::Shape::convex_polygon(points, tint.text, Stroke::NONE));
             }
-            Lead::Mic { on } => paint_mic(painter, rect.center(), tint.text, on),
+            Lead::Mic {
+                on,
+                level,
+                meter_color,
+            } => paint_mic(painter, rect.center(), tint.text, on, level, meter_color),
+            Lead::Eye { visible } => {
+                let eye_center = if label.is_empty() {
+                    rect.center()
+                } else {
+                    center
+                };
+                paint_eye(painter, eye_center, tint.text, visible);
+            }
         }
         painter.galley(
             Pos2::new(left + lead_width, rect.center().y - galley.size().y / 2.0),
@@ -4075,7 +4356,14 @@ fn action_button(
     button(ui, label, tint, Lead::None, enabled, spec)
 }
 
-fn paint_mic(painter: &egui::Painter, center: Pos2, color: Color32, on: bool) {
+fn paint_mic(
+    painter: &egui::Painter,
+    center: Pos2,
+    color: Color32,
+    on: bool,
+    level: f32,
+    meter_color: Color32,
+) {
     let stroke = Stroke::new(1.5, color);
     let capsule = egui::Rect::from_center_size(center + Vec2::new(0.0, -2.5), Vec2::new(6.0, 9.0));
     if on {
@@ -4104,16 +4392,91 @@ fn paint_mic(painter: &egui::Painter, center: Pos2, color: Color32, on: bool) {
             Stroke::new(1.75, color),
         );
     }
+    if level > 0.0 {
+        let level = level.clamp(0.0, 1.0);
+        let inner_h = 2.5 + 8.5 * level;
+        let inner_color = meter_color.gamma_multiply(0.55 + 0.45 * level);
+        for sign in [-1.0, 1.0] {
+            let bar = egui::Rect::from_center_size(
+                center + Vec2::new(sign * 7.8, -2.0),
+                Vec2::new(1.5, inner_h),
+            );
+            painter.rect_filled(bar, CornerRadius::same(1), inner_color);
+        }
+        if level > 0.2 {
+            let outer = ((level - 0.2) / 0.8).clamp(0.0, 1.0);
+            let outer_h = 2.0 + 5.5 * outer;
+            let outer_color = meter_color.gamma_multiply(0.35 + 0.55 * outer);
+            for sign in [-1.0, 1.0] {
+                let bar = egui::Rect::from_center_size(
+                    center + Vec2::new(sign * 10.2, -2.0),
+                    Vec2::new(1.5, outer_h),
+                );
+                painter.rect_filled(bar, CornerRadius::same(1), outer_color);
+            }
+        }
+    }
 }
 
-fn mic_button(ui: &mut egui::Ui, p: &Palette, state: &BarState) -> egui::Response {
+fn paint_eye(painter: &egui::Painter, center: Pos2, color: Color32, visible: bool) {
+    let stroke = Stroke::new(1.5, color);
+    let rx = 6.2;
+    let ry = 3.8;
+    let arc = |sign: f32| -> Vec<Pos2> {
+        (0..=12)
+            .map(|i| {
+                let t = i as f32 / 12.0;
+                let x = -rx + 2.0 * rx * t;
+                let y = sign * ry * (std::f32::consts::PI * t).sin();
+                center + Vec2::new(x, y)
+            })
+            .collect()
+    };
+    painter.add(egui::Shape::line(arc(-1.0), stroke));
+    painter.add(egui::Shape::line(arc(1.0), stroke));
+    if visible {
+        painter.circle_filled(center, 2.0, color);
+    } else {
+        painter.circle_stroke(center, 1.8, Stroke::new(1.3, color));
+        painter.line_segment(
+            [center + Vec2::new(-5.5, -5.5), center + Vec2::new(5.5, 5.5)],
+            Stroke::new(1.75, color),
+        );
+    }
+}
+
+fn overlay_eye_button(ui: &mut egui::Ui, p: &Palette, visible: bool) -> egui::Response {
+    let (tint, hint, label) = if visible {
+        (
+            p.accent_tint(),
+            "Hide overlay ink without erasing drawings",
+            "Hide ink",
+        )
+    } else {
+        (p.warning_tint(), "Show hidden overlay ink", "Show ink")
+    };
+    let response = button_raw(ui, "", tint, Lead::Eye { visible }, true, ButtonSpec::CLOSE);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, visible, label));
+    response.on_hover_text(hint)
+}
+
+fn mic_button(ui: &mut egui::Ui, p: &Palette, state: &BarState, level: f32) -> egui::Response {
     let on = state.mic_on();
+    let active_level = if state.mic_listening() {
+        sanitize_level(level)
+    } else {
+        0.0
+    };
     let stuck_off = state.is_active() && state.live_mic.is_none();
-    let tint = match (on, stuck_off) {
+    let mut tint = match (on, stuck_off) {
         (true, _) => p.accent_tint(),
         (false, true) => p.disabled(p.off_tint()),
         (false, false) => p.off_tint(),
     };
+    if active_level > 0.0 {
+        tint.fill = mix(tint.fill, p.accent, 0.16 * active_level);
+        tint.stroke = mix(tint.stroke, p.accent, 0.7 * active_level);
+    }
     let hint = match (state.is_active(), state.live_mic) {
         (true, Some(true)) => "Mute the microphone",
         (true, Some(false)) => "Unmute the microphone",
@@ -4124,10 +4487,28 @@ fn mic_button(ui: &mut egui::Ui, p: &Palette, state: &BarState) -> egui::Respons
                 "This session started without the microphone; turn it on for the next Connect"
             }
         }
+        (false, _) if state.wake_word && state.wake_ready => {
+            if on {
+                "Microphone on for the next session (wake-word listening locally)"
+            } else {
+                "Microphone off for the next session (wake-word listening locally)"
+            }
+        }
         (false, _) if on => "Microphone on for the next session (click to turn off)",
         (false, _) => "Microphone off for the next session (click to turn on)",
     };
-    let response = button_raw(ui, "", tint, Lead::Mic { on }, true, ButtonSpec::CLOSE);
+    let response = button_raw(
+        ui,
+        "",
+        tint,
+        Lead::Mic {
+            on,
+            level: active_level,
+            meter_color: p.accent,
+        },
+        true,
+        ButtonSpec::CLOSE,
+    );
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, "Mic"));
     response.on_hover_text(hint)
 }
@@ -4228,6 +4609,15 @@ impl eframe::App for BarApp {
         if self.state.double_escape.armed_at(now) {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
+        let mic_target = if self.state.mic_listening() {
+            self.state.mic_level
+        } else {
+            self.mic_smoother.reset();
+            0.0
+        };
+        if self.mic_smoother.step(mic_target, now) {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
 
         let expanded = self.state.expanded;
         // The window is transparent; the rounded panel is the only visible surface.
@@ -4259,6 +4649,8 @@ impl eframe::App for BarApp {
             expanded_bar_width(self.state.base_opts.mode)
         } else if self.prompt_open {
             BAR_WIDTH_COLLAPSED
+        } else if self.state.live_overlay.is_some() {
+            BAR_WIDTH_COMPACT + ButtonSpec::CLOSE.min_width + 6.0
         } else {
             BAR_WIDTH_COMPACT
         };
@@ -5885,5 +6277,187 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&config_path)?, before_disk);
         assert!(matches!(state.status_tone, Tone::Error));
         Ok(())
+    }
+
+    #[test]
+    fn overlay_visibility_toggles_live_in_session_and_preview_and_resets_cleanly() {
+        let opts = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
+        let mut state = BarState::new(opts);
+
+        // Disconnected: no live overlay to toggle.
+        assert_eq!(state.live_overlay, None);
+        assert!(state.overlay_visible());
+        assert_eq!(state.toggle_overlay_visibility(), None);
+
+        // Late OverlayVisible while disconnected is ignored.
+        state.apply_event(SessionEvent::OverlayVisible(false));
+        assert_eq!(state.live_overlay, None);
+
+        // Active session with a desktop overlay can toggle visibility live.
+        state.connect_action();
+        state.apply_bar_event(BarEvent::LiveOverlay(Some(true)));
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        assert_eq!(state.live_overlay, Some(true));
+        assert!(state.overlay_visible());
+
+        assert_eq!(
+            state.toggle_overlay_visibility(),
+            Some(BarAction::SetOverlayVisible(false))
+        );
+        assert_eq!(state.live_overlay, Some(false));
+        assert!(!state.overlay_visible());
+
+        // Clearing ink during an active session keeps the overlay toggle available.
+        state.apply_event(SessionEvent::Cleared);
+        assert_eq!(state.connection, ConnectionState::Connected);
+        assert_eq!(state.live_overlay, Some(false));
+
+        assert_eq!(
+            state.toggle_overlay_visibility(),
+            Some(BarAction::SetOverlayVisible(true))
+        );
+        assert_eq!(state.live_overlay, Some(true));
+        assert!(state.overlay_visible());
+
+        // Hide again, then disconnect: visibility resets cleanly to visible / unavailable.
+        assert_eq!(
+            state.toggle_overlay_visibility(),
+            Some(BarAction::SetOverlayVisible(false))
+        );
+        assert!(!state.overlay_visible());
+        state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+        assert_eq!(state.live_overlay, None);
+        assert!(state.overlay_visible());
+
+        // Local overlay preview (Demo) also supports live hide/show and resets on clear or connect.
+        state.apply_event(SessionEvent::State(ConnectionState::Demo));
+        state.apply_bar_event(BarEvent::LiveOverlay(Some(true)));
+        assert_eq!(
+            state.toggle_overlay_visibility(),
+            Some(BarAction::SetOverlayVisible(false))
+        );
+        assert!(!state.overlay_visible());
+        // Backend failure event reverts optimistic toggle.
+        state.apply_event(SessionEvent::OverlayVisible(true));
+        assert!(state.overlay_visible());
+        // Clear overlay in Demo returns to Disconnected and clears live_overlay.
+        state.apply_event(SessionEvent::Cleared);
+        assert_eq!(state.connection, ConnectionState::Disconnected);
+        assert_eq!(state.live_overlay, None);
+
+        // Emergency stop from hidden preview resets live_overlay immediately.
+        state.apply_event(SessionEvent::State(ConnectionState::Demo));
+        state.apply_bar_event(BarEvent::LiveOverlay(Some(false)));
+        assert!(!state.overlay_visible());
+        let _ = state.trigger_emergency_stop("Emergency stop");
+        assert_eq!(state.live_overlay, None);
+        assert!(state.overlay_visible());
+    }
+
+    #[test]
+    fn mic_level_tracks_active_mic_and_wake_standby_and_zeros_when_muted_or_idle() {
+        let opts = Options::parse_from(["freefall", "--mode", "linux", "--bar", "--mic"]);
+        let mut state = BarState::new(opts);
+
+        // Idle disconnected without wake-word ignores all levels.
+        assert!(!state.mic_listening());
+        state.apply_event(SessionEvent::MicLevel(0.7));
+        state.apply_bar_event(BarEvent::WakeMicLevel(0.6));
+        assert_eq!(state.mic_level, 0.0);
+
+        // Wake-word standby accepts WakeMicLevel and ignores SessionEvent::MicLevel.
+        let _ = state.toggle_wake_word(true);
+        state.apply_bar_event(BarEvent::WakeMicLevel(0.5));
+        assert_eq!(state.mic_level, 0.0, "not ready yet");
+        state.apply_bar_event(BarEvent::WakeStatus {
+            listening: true,
+            text: "Listening locally for “hey freefall”".into(),
+        });
+        assert!(state.mic_listening());
+        state.apply_bar_event(BarEvent::WakeMicLevel(0.55));
+        assert!((state.mic_level - 0.55).abs() < 1e-6);
+        // Stale session mic levels while disconnected do not clobber standby level.
+        state.apply_event(SessionEvent::MicLevel(0.9));
+        assert!((state.mic_level - 0.55).abs() < 1e-6);
+
+        // Connecting resets standby level; active unmuted session accepts SessionEvent::MicLevel.
+        state.connect_action();
+        assert_eq!(state.mic_level, 0.0);
+        state.apply_bar_event(BarEvent::LiveMic(Some(true)));
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        assert!(state.mic_listening());
+        state.apply_event(SessionEvent::MicLevel(0.8));
+        assert!((state.mic_level - 0.8).abs() < 1e-6);
+        // Late wake levels while active are ignored without clobbering the live session level.
+        state.apply_bar_event(BarEvent::WakeMicLevel(0.2));
+        assert!((state.mic_level - 0.8).abs() < 1e-6);
+
+        // Muting live mic immediately clears mic_level and rejects further levels.
+        assert_eq!(state.toggle_mic(), Some(BarAction::SetMic(false)));
+        assert!(!state.mic_listening());
+        assert_eq!(state.mic_level, 0.0);
+        state.apply_event(SessionEvent::MicLevel(0.9));
+        assert_eq!(state.mic_level, 0.0);
+
+        // Unmuting restores level tracking; disconnecting clears it.
+        assert_eq!(state.toggle_mic(), Some(BarAction::SetMic(true)));
+        assert!(state.mic_listening());
+        state.apply_event(SessionEvent::MicLevel(0.5));
+        assert!((state.mic_level - 0.5).abs() < 1e-6);
+        state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+        assert_eq!(state.mic_level, 0.0);
+
+        // Turning wake-word off clears standby level immediately.
+        state.apply_bar_event(BarEvent::WakeMicLevel(0.6));
+        assert!((state.mic_level - 0.6).abs() < 1e-6);
+        let _ = state.toggle_wake_word(false);
+        assert_eq!(state.mic_level, 0.0);
+        assert!(!state.mic_listening());
+    }
+
+    #[test]
+    fn mic_level_smoother_is_zero_cost_at_rest_and_decays_cleanly() {
+        let mut smoother = MicLevelSmoother::default();
+        let mut now = Instant::now();
+
+        // Completely settled at 0.0 -> requests no repaint.
+        assert!(!smoother.step(0.0, now));
+        assert_eq!(smoother.value(), 0.0);
+
+        // Non-finite inputs sanitize to 0.0 without requesting animation.
+        assert!(!smoother.step(f32::NAN, now));
+        assert_eq!(smoother.value(), 0.0);
+
+        // Speech onset rises quickly and converges cleanly to the target.
+        assert!(smoother.step(0.8, now));
+        assert!(smoother.value() > 0.1 && smoother.value() < 0.8);
+        let mut settled = false;
+        for _ in 0..20 {
+            now += Duration::from_millis(33);
+            if !smoother.step(0.8, now) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "smoother should settle on steady target");
+        assert_eq!(smoother.value(), 0.8);
+
+        // Silence decays smoothly back to 0.0 and stops requesting frames.
+        let mut decayed = false;
+        for _ in 0..30 {
+            now += Duration::from_millis(33);
+            if !smoother.step(0.0, now) {
+                decayed = true;
+                break;
+            }
+        }
+        assert!(decayed, "smoother should settle back to 0.0");
+        assert_eq!(smoother.value(), 0.0);
+
+        // Immediate reset snaps to 0.0 with no further animation.
+        assert!(smoother.step(0.9, now));
+        smoother.reset();
+        assert_eq!(smoother.value(), 0.0);
+        assert!(!smoother.step(0.0, now + Duration::from_millis(33)));
     }
 }

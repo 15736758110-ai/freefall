@@ -33,6 +33,7 @@ const TRIGGER_COOLDOWN: Duration = Duration::from_millis(1_500);
 pub enum WakeEvent {
     Status(String),
     Listening,
+    MicLevel(f32),
     Triggered(Detection),
     Error(String),
 }
@@ -165,6 +166,7 @@ async fn run_listener(
         Ok(())
     });
 
+    let mut level_meter = audio::WakeLevelMeter::default();
     loop {
         tokio::select! {
             biased;
@@ -176,6 +178,10 @@ async fn run_listener(
                     }
                     break;
                 };
+                let standby = decode_phase(phase.load(Ordering::Relaxed)) == WakePhase::Standby;
+                if let Some(level) = level_meter.push(&chunk, !standby) {
+                    let _ = events.send(WakeEvent::MicLevel(level));
+                }
                 if pcm_tx.try_send(chunk).is_err() {
                     // Drop oldest/overflow chunks under heavy CPU load rather than stalling audio.
                 }
@@ -262,6 +268,7 @@ pub async fn run_headless(opts: Options) -> Result<()> {
                             wake_cfg.primary_start_phrase()
                         );
                     }
+                    WakeEvent::MicLevel(_) => {}
                     WakeEvent::Error(err) => {
                         break Err(anyhow::anyhow!("Wake-word listener failed: {err}"));
                     }
