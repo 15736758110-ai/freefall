@@ -148,7 +148,7 @@ pub struct Options {
     /// Check local tools, display session, and account access without starting a session.
     #[arg(long, visible_alias = "doctor")]
     pub probe: bool,
-    /// Sign in with Codex and verify credentials without starting a session.
+    /// Sign in with ChatGPT (browser OAuth or device code) and verify credentials without starting a session.
     #[arg(long, conflicts_with_all = ["probe", "demo", "bar", "install_gnome_extension"])]
     pub login: bool,
     /// Install the optional GNOME Shell click-through overlay extension.
