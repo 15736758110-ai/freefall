@@ -367,10 +367,7 @@ impl Backend {
                 return Ok(false);
             }
             "computer.confirm" => {
-                let title = cmd["title"]
-                    .as_str()
-                    .or_else(|| cmd["text"].as_str())
-                    .unwrap_or("Action confirmation requested");
+                let title = crate::session::confirm_title(cmd);
                 self.status(&format!("Confirm: {title}"), Tone::Warning)
                     .await;
                 bail!("Human confirmation required");

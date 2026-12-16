@@ -655,6 +655,12 @@ mod tests {
             "clearAudioBtn",
             "remoteAudio",
             "muteMicBtn",
+            "confirmBanner",
+            "confirmAllowBtn",
+            "confirmDenyBtn",
+            "confirm_request",
+            "confirm_response",
+            "confirm_clear",
         ] {
             assert!(html.contains(token), "{token}");
         }

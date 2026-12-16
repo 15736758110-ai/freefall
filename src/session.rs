@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
 use tokio::{
     sync::{mpsc, oneshot, watch},
@@ -37,10 +37,243 @@ pub enum ConnectionState {
     Demo,
 }
 
+pub const DEFAULT_CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfirmRequest {
+    pub command_id: String,
+    pub title: String,
+    pub detail: Option<String>,
+}
+
+fn clean_single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn clean_detail_text(text: &str) -> String {
+    text.lines()
+        .map(clean_single_line)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(crate) fn confirm_title(cmd: &Value) -> String {
+    const TITLE_KEYS: &[&str] = &[
+        "title",
+        "prompt",
+        "text",
+        "message",
+        "description",
+        "action",
+    ];
+    TITLE_KEYS
+        .iter()
+        .find_map(|key| cmd[*key].as_str().map(clean_single_line))
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "Action confirmation requested".to_owned())
+}
+
+fn confirm_detail(cmd: &Value, title: &str) -> Option<String> {
+    const DETAIL_KEYS: &[&str] = &[
+        "description",
+        "message",
+        "body",
+        "detail",
+        "reason",
+        "text",
+        "action",
+    ];
+    DETAIL_KEYS
+        .iter()
+        .find_map(|key| cmd[*key].as_str().map(clean_detail_text))
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case(title))
+}
+
+fn confirm_cancel_target(cmd: &Value) -> Option<String> {
+    ["target_command_id", "confirm_id", "command_id"]
+        .iter()
+        .find_map(|key| cmd[*key].as_str().map(str::trim))
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+impl ConfirmRequest {
+    pub fn from_command(command_id: &str, cmd: &Value) -> Self {
+        let title = confirm_title(cmd);
+        let detail = confirm_detail(cmd, &title);
+        Self {
+            command_id: command_id.to_owned(),
+            title,
+            detail,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfirmOutcome {
+    Approved,
+    Denied,
+    Canceled,
+    TimedOut,
+}
+
+impl ConfirmOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+            Self::Canceled => "canceled",
+            Self::TimedOut => "timed_out",
+        }
+    }
+}
+
+struct PendingConfirm {
+    command_id: String,
+    seq: (u64, usize),
+    responder: oneshot::Sender<ConfirmOutcome>,
+}
+
+#[derive(Default)]
+struct ConfirmHubState {
+    latest_cancel_seq: (u64, usize),
+    canceled_ids: HashSet<String>,
+    pending: Option<PendingConfirm>,
+}
+
+#[derive(Default)]
+struct ConfirmHub {
+    state: Mutex<ConfirmHubState>,
+}
+
+impl ConfirmHub {
+    fn register(
+        &self,
+        command_id: &str,
+        seq: (u64, usize),
+    ) -> Result<oneshot::Receiver<ConfirmOutcome>, ConfirmOutcome> {
+        let mut state = self.state.lock().unwrap();
+        if seq < state.latest_cancel_seq || state.canceled_ids.remove(command_id) {
+            return Err(ConfirmOutcome::Canceled);
+        }
+        let (tx, rx) = oneshot::channel();
+        if let Some(prev) = state.pending.replace(PendingConfirm {
+            command_id: command_id.to_owned(),
+            seq,
+            responder: tx,
+        }) {
+            let _ = prev.responder.send(ConfirmOutcome::Canceled);
+        }
+        Ok(rx)
+    }
+
+    fn resolve(&self, command_id: Option<&str>, approved: bool) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let matches = state
+            .pending
+            .as_ref()
+            .is_some_and(|pending| command_id.is_none_or(|id| pending.command_id == id));
+        if !matches {
+            return false;
+        }
+        if let Some(pending) = state.pending.take() {
+            let outcome = if approved {
+                ConfirmOutcome::Approved
+            } else {
+                ConfirmOutcome::Denied
+            };
+            let _ = pending.responder.send(outcome);
+            return true;
+        }
+        false
+    }
+
+    fn has_pending(&self) -> bool {
+        self.state.lock().unwrap().pending.is_some()
+    }
+
+    fn cancel(&self, seq: (u64, usize), target_id: Option<&str>) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(target_id) = target_id {
+            if state
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.command_id == target_id && pending.seq < seq)
+            {
+                if let Some(pending) = state.pending.take() {
+                    let _ = pending.responder.send(ConfirmOutcome::Canceled);
+                }
+            } else {
+                state.canceled_ids.insert(target_id.to_owned());
+            }
+            return;
+        }
+        if seq > state.latest_cancel_seq {
+            state.latest_cancel_seq = seq;
+        }
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.seq < seq)
+            && let Some(pending) = state.pending.take()
+        {
+            let _ = pending.responder.send(ConfirmOutcome::Canceled);
+        }
+    }
+
+    fn clear(&self, command_id: &str) {
+        let mut state = self.state.lock().unwrap();
+        if state
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.command_id == command_id)
+        {
+            state.pending = None;
+        }
+    }
+}
+
+struct ConfirmGuard<'a> {
+    confirm: &'a ConfirmHub,
+    command_id: String,
+    observer: Option<&'a mpsc::UnboundedSender<SessionEvent>>,
+    chrome_outgoing: Option<&'a mpsc::Sender<Packet>>,
+    active: bool,
+}
+
+impl ConfirmGuard<'_> {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for ConfirmGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.confirm.clear(&self.command_id);
+        if let Some(observer) = self.observer {
+            let _ = observer.send(SessionEvent::ConfirmPrompt(None));
+        }
+        if let Some(outgoing) = self.chrome_outgoing {
+            let _ = outgoing.try_send(Packet::Json(json!({
+                "kind": "confirm_clear",
+                "command_id": self.command_id,
+            })));
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlCommand {
     SubmitText(String),
     UpdateSessionContext(String),
+    ConfirmResponse {
+        command_id: String,
+        approved: bool,
+    },
     TestOverlay,
     #[cfg(target_os = "linux")]
     Typewriter(bool),
@@ -56,6 +289,7 @@ pub enum ControlCommand {
 pub enum SessionEvent {
     State(ConnectionState),
     Status { text: String, tone: Tone },
+    ConfirmPrompt(Option<ConfirmRequest>),
     Reply(String),
     Log(String),
     OverlayVisible(bool),
@@ -151,9 +385,18 @@ impl Incoming {
 enum Command {
     LocalClearOverlay,
     AudioClear,
-    Status { text: String, tone: Tone },
-    RemoteClear { ingress: Option<u64> },
-    RemoteBatch { event: Value, ingress: Option<u64> },
+    Status {
+        text: String,
+        tone: Tone,
+    },
+    RemoteClear {
+        ingress: Option<u64>,
+    },
+    RemoteBatch {
+        seq: u64,
+        event: Value,
+        ingress: Option<u64>,
+    },
 }
 
 pub enum Packet {
@@ -176,6 +419,8 @@ pub struct Session<'a> {
     freshness: Arc<Freshness>,
     // FIFO renderer replies can wake the command and local clear futures in either order.
     speech: tokio::sync::Mutex<Option<Readback>>,
+    confirm: ConfirmHub,
+    confirm_timeout: Duration,
     disconnected: AtomicBool,
     observer: Option<mpsc::UnboundedSender<SessionEvent>>,
     planner: Option<Box<Planner>>,
@@ -204,6 +449,8 @@ pub fn pair<'a>(
         ready,
         freshness: freshness.clone(),
         speech: tokio::sync::Mutex::new(None),
+        confirm: ConfirmHub::default(),
+        confirm_timeout: DEFAULT_CONFIRM_TIMEOUT,
         disconnected: AtomicBool::new(false),
         observer: None,
         planner: Planner::new(opts).map(Box::new),
@@ -253,6 +500,22 @@ impl Session<'_> {
     pub fn with_observer(mut self, observer: mpsc::UnboundedSender<SessionEvent>) -> Self {
         self.observer = Some(observer);
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_confirm_timeout(mut self, timeout: Duration) -> Self {
+        self.confirm_timeout = timeout;
+        self
+    }
+
+    fn interactive_confirm_enabled(&self, has_control: bool) -> bool {
+        self.opts.interactive
+            || (self.opts.bar && has_control)
+            || (self.opts.transport() == Transport::Chrome && self.opts.ui)
+    }
+
+    fn is_chrome_ui(&self) -> bool {
+        self.opts.transport() == Transport::Chrome && self.opts.ui
     }
 
     fn notify(&self, event: SessionEvent) {
@@ -365,6 +628,7 @@ impl Session<'_> {
         mut input: mpsc::Receiver<StampedPacket>,
         commands: mpsc::Sender<Command>,
     ) -> Result<()> {
+        let mut batch_seq: u64 = 0;
         while let Some(StampedPacket { packet, ingress }) = input.recv().await {
             match packet["kind"].as_str().unwrap_or_default() {
                 "stats" => stats(self.trace, &packet),
@@ -417,6 +681,13 @@ impl Session<'_> {
                         .try_send(Command::LocalClearOverlay)
                         .context("Input queue full")?;
                 }
+                "confirm_response" => {
+                    if let (Some(id), Some(approved)) =
+                        (packet["command_id"].as_str(), packet["approved"].as_bool())
+                    {
+                        self.confirm.resolve(Some(id), approved);
+                    }
+                }
                 "dc_recv" => {
                     let raw = packet["raw"].as_str().context("Missing channel payload")?;
                     let event: Value = serde_json::from_str(raw)?;
@@ -452,7 +723,34 @@ impl Session<'_> {
                             );
                             break;
                         }
-                        "computer.commands" => Command::RemoteBatch { event, ingress },
+                        "computer.commands" => {
+                            batch_seq += 1;
+                            if let Some(updates) = event["updates"].as_array() {
+                                for (idx, update) in updates.iter().enumerate() {
+                                    if update["op"] == "ready"
+                                        && update["command"]["type"].as_str()
+                                            == Some("computer.confirm.cancel")
+                                    {
+                                        let target = confirm_cancel_target(&update["command"]);
+                                        self.confirm.cancel((batch_seq, idx), target.as_deref());
+                                    }
+                                }
+                            }
+                            Command::RemoteBatch {
+                                seq: batch_seq,
+                                event,
+                                ingress,
+                            }
+                        }
+                        "computer.confirm.cancel" => {
+                            batch_seq += 1;
+                            let target = confirm_cancel_target(&event);
+                            self.confirm.cancel((batch_seq, 0), target.as_deref());
+                            Command::Status {
+                                text: String::new(),
+                                tone: Tone::Info,
+                            }
+                        }
                         "annotations.clear" => Command::RemoteClear { ingress },
                         "computer.label.updated" => {
                             let text = ["title", "text", "label"]
@@ -510,10 +808,95 @@ impl Session<'_> {
         Ok(())
     }
 
+    async fn confirm_command(
+        &self,
+        backend: &mut Backend,
+        id: &str,
+        seq: (u64, usize),
+        cmd: &Value,
+    ) -> Result<bool> {
+        let request = ConfirmRequest::from_command(id, cmd);
+        let rx = match self.confirm.register(id, seq) {
+            Ok(rx) => rx,
+            Err(_) => {
+                self.trace.record(
+                    "confirm_result",
+                    &json!({"command_id": id, "outcome": ConfirmOutcome::Canceled.as_str()}),
+                );
+                bail!("Confirmation canceled");
+            }
+        };
+        let mut guard = ConfirmGuard {
+            confirm: &self.confirm,
+            command_id: id.to_owned(),
+            observer: self.observer.as_ref(),
+            chrome_outgoing: self.is_chrome_ui().then_some(&self.outgoing),
+            active: true,
+        };
+        self.trace.record(
+            "confirm_prompt",
+            &json!({"command_id": id, "title": request.title, "detail": request.detail}),
+        );
+        backend
+            .status(&format!("Confirm: {}", request.title), Tone::Warning)
+            .await;
+        self.notify(SessionEvent::ConfirmPrompt(Some(request.clone())));
+        if self.opts.interactive {
+            println!("[CONFIRM] {}", marker_text(&request.title));
+            if let Some(detail) = &request.detail {
+                for line in detail.lines() {
+                    println!("[CONFIRM] {}", marker_text(line));
+                }
+            }
+            println!("[CONFIRM] Type /allow (or y) to allow, or /deny (or n) to deny.");
+        }
+        if self.is_chrome_ui() {
+            self.send(json!({
+                "kind": "confirm_request",
+                "command_id": request.command_id,
+                "title": request.title,
+                "detail": request.detail,
+            }))
+            .await?;
+        }
+        let outcome = match timeout(self.confirm_timeout, rx).await {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(_)) => ConfirmOutcome::Canceled,
+            Err(_) => ConfirmOutcome::TimedOut,
+        };
+        guard.disarm();
+        self.confirm.clear(id);
+        self.notify(SessionEvent::ConfirmPrompt(None));
+        if self.is_chrome_ui() {
+            let _ = self
+                .send(json!({"kind": "confirm_clear", "command_id": id}))
+                .await;
+        }
+        backend.status("", Tone::Info).await;
+        self.trace.record(
+            "confirm_result",
+            &json!({"command_id": id, "outcome": outcome.as_str()}),
+        );
+        match outcome {
+            ConfirmOutcome::Approved => {
+                let summary = format!("Allowed: {}", request.title);
+                if self.opts.transport() == Transport::Rust {
+                    println!("[CONFIRM] {}", marker_text(&summary));
+                }
+                self.notify(SessionEvent::Log(summary));
+                Ok(false)
+            }
+            ConfirmOutcome::Denied => bail!("Confirmation denied by user"),
+            ConfirmOutcome::Canceled => bail!("Confirmation canceled"),
+            ConfirmOutcome::TimedOut => bail!("Confirmation timed out"),
+        }
+    }
+
     async fn commands(
         &self,
         backend: &mut Backend,
         mut queue: mpsc::Receiver<Command>,
+        interactive_confirm: bool,
     ) -> Result<()> {
         let mut executed = HashSet::new();
         let mut steered = false;
@@ -546,13 +929,22 @@ impl Session<'_> {
                     let mut speech = self.speech.lock().await;
                     self.cancel_speech(&mut speech);
                 }
-                Command::RemoteBatch { event, ingress } => {
+                Command::RemoteBatch {
+                    seq,
+                    event,
+                    ingress,
+                } => {
                     let mut results = Vec::new();
                     let mut stop = false;
+                    let mut batch_denied = false;
                     let updates = event["updates"]
                         .as_array()
                         .context("Missing command updates")?;
-                    for update in updates.iter().filter(|u| u["op"] == "ready") {
+                    for (idx, update) in updates
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, u)| u["op"] == "ready")
+                    {
                         let id = update["command_id"]
                             .as_str()
                             .context("Missing command id")?;
@@ -573,11 +965,30 @@ impl Session<'_> {
                             backend.discard_pending_gesture();
                         }
                         let action = backend.action_request(cmd);
-                        let result = if authorized.is_ok()
-                            || matches!(
-                                kind,
-                                "computer.release" | "computer.hangup" | "computer.stop"
-                            ) {
+                        let always_allowed = matches!(
+                            kind,
+                            "computer.release"
+                                | "computer.hangup"
+                                | "computer.stop"
+                                | "computer.confirm.cancel"
+                        );
+                        let result = if batch_denied && !always_allowed {
+                            Err(anyhow!("Skipped after unapproved confirmation"))
+                        } else if kind == "computer.confirm" {
+                            let res = if authorized.is_ok() {
+                                if interactive_confirm {
+                                    self.confirm_command(backend, id, (seq, idx), cmd).await
+                                } else {
+                                    backend.execute_command(cmd).await
+                                }
+                            } else {
+                                authorized.map(|_| false)
+                            };
+                            if res.is_err() {
+                                batch_denied = true;
+                            }
+                            res
+                        } else if authorized.is_ok() || always_allowed {
                             backend.execute_command(cmd).await
                         } else {
                             authorized.map(|_| false)
@@ -712,7 +1123,7 @@ impl Session<'_> {
     async fn terminal(&self, renderer: Option<Renderer>) -> Result<()> {
         self.ready.subscribe().wait_for(|ready| *ready).await?;
         println!(
-            "[READY] Enter an instruction, /overlay off or /overlay on to hide or show overlay ink, /clear to erase drawings, or /quit to disconnect."
+            "[READY] Enter an instruction, /allow or /deny for confirmations, /overlay off or /overlay on to hide or show overlay ink, /clear to erase drawings, or /quit to disconnect."
         );
         // A blocking Tokio stdin read would hold runtime shutdown open on SIGINT.
         let (tx, lines) = mpsc::channel(16);
@@ -737,8 +1148,28 @@ impl Session<'_> {
             match line?.trim() {
                 "/quit" => break,
                 "/clear" => self.clear_overlay(renderer.as_ref()).await?,
+                "/allow" | "/yes" => {
+                    if !self.confirm.resolve(None, true) {
+                        println!("[CONFIRM] No pending confirmation.");
+                    }
+                }
+                "/deny" | "/no" => {
+                    if !self.confirm.resolve(None, false) {
+                        println!("[CONFIRM] No pending confirmation.");
+                    }
+                }
                 "" => {}
                 text => {
+                    if self.confirm.has_pending() {
+                        if text.eq_ignore_ascii_case("y") || text.eq_ignore_ascii_case("yes") {
+                            self.confirm.resolve(None, true);
+                            continue;
+                        }
+                        if text.eq_ignore_ascii_case("n") || text.eq_ignore_ascii_case("no") {
+                            self.confirm.resolve(None, false);
+                            continue;
+                        }
+                    }
                     let mut parts = text.split_whitespace();
                     if parts.next() == Some("/overlay") {
                         match (parts.next(), parts.next()) {
@@ -851,6 +1282,12 @@ impl Session<'_> {
                     };
                     self.notify(SessionEvent::Log(summary));
                 }
+                ControlCommand::ConfirmResponse {
+                    command_id,
+                    approved,
+                } => {
+                    self.confirm.resolve(Some(&command_id), approved);
+                }
             }
         }
         Ok(())
@@ -903,6 +1340,7 @@ impl Session<'_> {
         let screen = backend.screen;
         let has_control = control.is_some();
         let planning = self.planner.as_ref().map(|p| Box::pin(p.run(&self)));
+        let interactive_confirm = self.interactive_confirm_enabled(has_control);
         let control_fut = async {
             match control {
                 Some(rx) => self.control(rx, control_renderer, screen).await,
@@ -911,7 +1349,7 @@ impl Session<'_> {
         };
         tokio::select! {
             result = self.receive(input, send) => result,
-            result = self.commands(backend,commands) => result,
+            result = self.commands(backend, commands, interactive_confirm) => result,
             result = self.frames() => result,
             Some(result) = futures_util::future::OptionFuture::from(planning) => result,
             result = self.startup(), if self.opts.transport()==Transport::Rust => result,
@@ -1143,7 +1581,7 @@ mod tests {
             let (tx, rx) = mpsc::channel(3);
             tx.send(Command::LocalClearOverlay).await?;
             tx.send(Command::AudioClear).await?;
-            tx.send(Command::RemoteBatch { ingress: Some(0), event: json!({"type":"computer.commands","updates":[
+            tx.send(Command::RemoteBatch { seq: 1, ingress: Some(0), event: json!({"type":"computer.commands","updates":[
                 {"op":"ready","command_id":"invalid","command":{"type":"computer.ink","tool":"eraser","points":[]}},
                 {"op":"ready","command_id":"pen","command":{"type":"computer.ink","tool":"pen","points":[[300,300],[360,300]]}},
                 {"op":"ready","command_id":"erase-pen","command":{"type":"computer.ink","tool":"eraser","size":20,"points":[[300,300],[360,300]]}},
@@ -1157,11 +1595,12 @@ mod tests {
                 {"op":"ready","command_id":"hangup","command":{"type":"computer.hangup"}}
             ]}) }).await?;
             drop(tx);
-            session.commands(&mut backend, rx).await?;
+            session.commands(&mut backend, rx, false).await?;
             backend.reset().await?;
             let (stop_session, _, _stop_peer) = pair(&opts, &trace, &backend.capture);
             let (tx, rx) = mpsc::channel(1);
             tx.send(Command::RemoteBatch {
+                seq: 1,
                 ingress: Some(0),
                 event: json!({"type":"computer.commands","updates":[
                     {"op":"ready","command_id":"stop","command":{"type":"computer.stop"}}
@@ -1169,7 +1608,7 @@ mod tests {
             })
             .await?;
             drop(tx);
-            stop_session.commands(&mut backend, rx).await?;
+            stop_session.commands(&mut backend, rx, false).await?;
             let (closed, requests) = Renderer::channel();
             drop(requests);
             let (tx, rx) = mpsc::channel(2);
@@ -1200,11 +1639,11 @@ mod tests {
         session.freshness.record_delivery(0);
         {
             let (tx, rx) = mpsc::channel(1);
-            tx.send(Command::RemoteBatch { ingress: Some(0), event: json!({"type":"computer.commands","updates":[
+            tx.send(Command::RemoteBatch { seq: 1, ingress: Some(0), event: json!({"type":"computer.commands","updates":[
                 {"op":"ready","command_id":"queued","command":{"type":"computer.ink","tool":"text1","points":[[64,32]],"text":"queued"}}
             ]}) }).await?;
             drop(tx);
-            let mut commands = std::pin::pin!(session.commands(backend, rx));
+            let mut commands = std::pin::pin!(session.commands(backend, rx, false));
             assert!(futures_util::poll!(&mut commands).is_pending());
             let Request::Apply(text, applied) = requests.try_recv()? else {
                 panic!()
@@ -1238,11 +1677,11 @@ mod tests {
         };
         assert_eq!(cmd["type"], "annotations.clear");
         let (tx, rx) = mpsc::channel(1);
-        tx.send(Command::RemoteBatch { ingress: Some(0), event: json!({"type":"computer.commands","updates":[
+        tx.send(Command::RemoteBatch { seq: 2, ingress: Some(0), event: json!({"type":"computer.commands","updates":[
             {"op":"ready","command_id":"after","command":{"type":"computer.ink","tool":"text1","points":[[64,32]],"text":"after clear"}}
         ]}) }).await?;
         drop(tx);
-        let mut commands = std::pin::pin!(session.commands(backend, rx));
+        let mut commands = std::pin::pin!(session.commands(backend, rx, false));
         assert!(futures_util::poll!(&mut commands).is_pending());
         assert!(requests.try_recv().is_err());
         clear_applied
@@ -1454,7 +1893,7 @@ mod tests {
             peer.incoming.send(json!({"kind":"dc_closed"})).await?;
             Ok::<_, anyhow::Error>(())
         };
-        tokio::try_join!(biased; session.receive(events, tx), session.commands(&mut backend,rx), drive)?;
+        tokio::try_join!(biased; session.receive(events, tx), session.commands(&mut backend, rx, false), drive)?;
         let mut clears = 0;
         let mut ignored = 0;
         while let Ok(event) = observed.try_recv() {
@@ -1526,7 +1965,7 @@ mod tests {
             }
             let (tx, rx) = mpsc::channel(1);
             session.receive(events, tx).await?;
-            session.commands(&mut backend, rx).await?;
+            session.commands(&mut backend, rx, false).await?;
             assert!(
                 sandbox.jpeg().await? == expected,
                 "clear from epoch {epoch}"
@@ -1557,7 +1996,7 @@ mod tests {
         peer.incoming.send(json!({"kind":"dc_closed"})).await?;
         let (tx, rx) = mpsc::channel(1);
         session.receive(events, tx).await?;
-        session.commands(&mut backend, rx).await?;
+        session.commands(&mut backend, rx, false).await?;
         assert!(
             sandbox.jpeg().await? == blank,
             "clear left ink on the display"
@@ -2254,6 +2693,653 @@ mod tests {
         assert_eq!(levels[2], 0.0);
         assert_eq!(levels[3], 0.0);
         assert_eq!(std::fs::read_to_string(&trace_path)?, "");
+        Ok(())
+    }
+
+    async fn next_command_results(peer: &mut Peer) -> Result<Vec<Value>> {
+        loop {
+            match peer
+                .outgoing
+                .recv()
+                .await
+                .context("Peer closed before command results")?
+            {
+                Packet::Frame(_, sent) => {
+                    sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+                }
+                Packet::Json(msg) if msg["event"]["type"] == "computer.command.results" => {
+                    return Ok(msg["event"]["results"]
+                        .as_array()
+                        .context("Missing results array")?
+                        .clone());
+                }
+                Packet::Json(_) => {}
+            }
+        }
+    }
+
+    async fn next_confirm_prompt(
+        obs_rx: &mut mpsc::UnboundedReceiver<SessionEvent>,
+    ) -> Result<Option<ConfirmRequest>> {
+        loop {
+            if let SessionEvent::ConfirmPrompt(prompt) =
+                obs_rx.recv().await.context("Observer closed")?
+            {
+                return Ok(prompt);
+            }
+        }
+    }
+
+    #[test]
+    fn confirm_request_parses_fields_fallbacks_and_deduplicates() {
+        let full = ConfirmRequest::from_command(
+            "c1",
+            &json!({
+                "type": "computer.confirm",
+                "title": "  Delete   file?\n",
+                "description": "Remove /tmp/demo.txt\n\nCannot be undone.",
+                "action": "rm"
+            }),
+        );
+        assert_eq!(full.command_id, "c1");
+        assert_eq!(full.title, "Delete file?");
+        assert_eq!(
+            full.detail.as_deref(),
+            Some("Remove /tmp/demo.txt\nCannot be undone.")
+        );
+
+        let message_fallback = ConfirmRequest::from_command(
+            "c2",
+            &json!({"type": "computer.confirm", "message": "Submit order?"}),
+        );
+        assert_eq!(message_fallback.title, "Submit order?");
+        assert_eq!(message_fallback.detail, None);
+
+        let dedup = ConfirmRequest::from_command(
+            "c3",
+            &json!({
+                "type": "computer.confirm",
+                "title": "Continue?",
+                "text": "continue?",
+                "reason": "Requires user consent"
+            }),
+        );
+        assert_eq!(dedup.title, "Continue?");
+        assert_eq!(dedup.detail.as_deref(), Some("Requires user consent"));
+
+        let empty = ConfirmRequest::from_command("c4", &json!({"type": "computer.confirm"}));
+        assert_eq!(empty.title, "Action confirmation requested");
+        assert_eq!(empty.detail, None);
+
+        assert_eq!(
+            confirm_cancel_target(&json!({"type": "computer.confirm.cancel"})),
+            None
+        );
+        assert_eq!(
+            confirm_cancel_target(&json!({
+                "type": "computer.confirm.cancel",
+                "target_command_id": " c1 "
+            }))
+            .as_deref(),
+            Some("c1")
+        );
+    }
+
+    #[tokio::test]
+    async fn interactive_bar_confirm_approve_and_deny_flows() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--bar"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(16);
+        let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
+        let session = session.with_observer(obs_tx);
+
+        let driver = async {
+            receive(&peer, json!({"type":"session.created"})).await?;
+            let Packet::Frame(_, sent) = peer.outgoing.recv().await.unwrap() else {
+                panic!("expected initial frame")
+            };
+            sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+
+            // 1. Approve flow: frames keep flowing while waiting, wrong id is ignored,
+            //    and approval lets the confirm command + subsequent click succeed.
+            receive(
+                &peer,
+                json!({"type":"computer.commands","updates":[
+                    {"op":"ready","command_id":"c_approve","command":{
+                        "type":"computer.confirm",
+                        "title":"Click green button?",
+                        "description":"Proceed to step 2"
+                    }},
+                    {"op":"ready","command_id":"click_ok","command":{
+                        "type":"computer.click","x":310,"y":360
+                    }}
+                ]}),
+            )
+            .await?;
+
+            let prompt = timeout(Duration::from_secs(2), next_confirm_prompt(&mut obs_rx))
+                .await??
+                .context("expected approve prompt")?;
+            assert_eq!(prompt.command_id, "c_approve");
+            assert_eq!(prompt.title, "Click green button?");
+            assert_eq!(prompt.detail.as_deref(), Some("Proceed to step 2"));
+
+            // Frames keep arriving while confirmation is pending.
+            let Packet::Frame(_, sent) = timeout(Duration::from_secs(2), peer.outgoing.recv())
+                .await?
+                .context("expected frame while pending")?
+            else {
+                panic!("expected frame while waiting for confirm");
+            };
+            sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+
+            // Wrong command_id must not resolve the prompt.
+            ctrl_tx
+                .send(ControlCommand::ConfirmResponse {
+                    command_id: "wrong_id".into(),
+                    approved: false,
+                })
+                .await?;
+            ctrl_tx
+                .send(ControlCommand::ConfirmResponse {
+                    command_id: "c_approve".into(),
+                    approved: true,
+                })
+                .await?;
+
+            let results =
+                timeout(Duration::from_secs(2), next_command_results(&mut peer)).await??;
+            assert_eq!(results.len(), 2);
+            assert_eq!(results[0]["command_id"], "c_approve");
+            assert_eq!(results[0]["status"], "succeeded");
+            assert!(results[0].get("code").is_none());
+            assert!(results[0]["timestamp"].is_u64());
+            assert_eq!(results[1]["command_id"], "click_ok");
+            assert_eq!(results[1]["status"], "succeeded");
+
+            let cleared =
+                timeout(Duration::from_secs(2), next_confirm_prompt(&mut obs_rx)).await??;
+            assert_eq!(cleared, None);
+
+            // 2. Deny flow: confirm fails closed AND blocks trailing click in same batch.
+            receive(
+                &peer,
+                json!({"type":"computer.commands","updates":[
+                    {"op":"ready","command_id":"c_deny","command":{
+                        "type":"computer.confirm",
+                        "title":"Click blue button?"
+                    }},
+                    {"op":"ready","command_id":"click_blocked","command":{
+                        "type":"computer.click","x":970,"y":360
+                    }}
+                ]}),
+            )
+            .await?;
+
+            let prompt = timeout(Duration::from_secs(2), next_confirm_prompt(&mut obs_rx))
+                .await??
+                .context("expected deny prompt")?;
+            assert_eq!(prompt.command_id, "c_deny");
+            ctrl_tx
+                .send(ControlCommand::ConfirmResponse {
+                    command_id: "c_deny".into(),
+                    approved: false,
+                })
+                .await?;
+
+            let results =
+                timeout(Duration::from_secs(2), next_command_results(&mut peer)).await??;
+            assert_eq!(results.len(), 2);
+            assert_eq!(results[0]["command_id"], "c_deny");
+            assert_eq!(results[0]["status"], "failed");
+            assert_eq!(results[0]["code"], "execution_failed");
+            assert_eq!(results[1]["command_id"], "click_blocked");
+            assert_eq!(results[1]["status"], "failed");
+            assert_eq!(results[1]["code"], "execution_failed");
+
+            let cleared =
+                timeout(Duration::from_secs(2), next_confirm_prompt(&mut obs_rx)).await??;
+            assert_eq!(cleared, None);
+
+            ctrl_tx.send(ControlCommand::Disconnect).await?;
+            Ok::<(), anyhow::Error>(())
+        };
+
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                session.run_with_control(&mut backend, events, Some(ctrl_rx)),
+                driver
+            )
+        })
+        .await??;
+        assert_eq!(
+            backend.step, 2,
+            "approved click advanced to step 2, denied click did not advance to step 3"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn confirm_cancel_in_later_and_same_batch_never_deadlocks() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--bar"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(16);
+        let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
+        let session = session.with_observer(obs_tx);
+
+        let driver = async {
+            receive(&peer, json!({"type":"session.created"})).await?;
+            let Packet::Frame(_, sent) = peer.outgoing.recv().await.unwrap() else {
+                panic!("expected initial frame")
+            };
+            sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+
+            // 1. Later batch computer.confirm.cancel cancels an in-flight confirm without deadlock.
+            receive(
+                &peer,
+                json!({"type":"computer.commands","updates":[
+                    {"op":"ready","command_id":"c1","command":{
+                        "type":"computer.confirm",
+                        "title":"Pending action"
+                    }}
+                ]}),
+            )
+            .await?;
+            let prompt = timeout(Duration::from_secs(2), next_confirm_prompt(&mut obs_rx))
+                .await??
+                .context("expected c1 prompt")?;
+            assert_eq!(prompt.command_id, "c1");
+
+            // Unrelated targeted cancel must NOT cancel c1.
+            receive(
+                &peer,
+                json!({"type":"computer.commands","updates":[
+                    {"op":"ready","command_id":"cancel_other","command":{
+                        "type":"computer.confirm.cancel",
+                        "target_command_id":"someone_else"
+                    }}
+                ]}),
+            )
+            .await?;
+            // Untargeted cancel in a subsequent batch MUST immediately cancel c1.
+            receive(
+                &peer,
+                json!({"type":"computer.commands","updates":[
+                    {"op":"ready","command_id":"cancel_c1","command":{
+                        "type":"computer.confirm.cancel"
+                    }}
+                ]}),
+            )
+            .await?;
+
+            let batch1 = timeout(Duration::from_secs(2), next_command_results(&mut peer)).await??;
+            assert_eq!(batch1[0]["command_id"], "c1");
+            assert_eq!(batch1[0]["status"], "failed");
+            assert_eq!(batch1[0]["code"], "execution_failed");
+
+            let cleared =
+                timeout(Duration::from_secs(2), next_confirm_prompt(&mut obs_rx)).await??;
+            assert_eq!(cleared, None);
+
+            let batch2 = timeout(Duration::from_secs(2), next_command_results(&mut peer)).await??;
+            assert_eq!(batch2[0]["command_id"], "cancel_other");
+            assert_eq!(batch2[0]["status"], "succeeded");
+
+            let batch3 = timeout(Duration::from_secs(2), next_command_results(&mut peer)).await??;
+            assert_eq!(batch3[0]["command_id"], "cancel_c1");
+            assert_eq!(batch3[0]["status"], "succeeded");
+
+            // 2. Same-batch [confirm, confirm.cancel] resolves immediately without blocking.
+            receive(
+                &peer,
+                json!({"type":"computer.commands","updates":[
+                    {"op":"ready","command_id":"c_same","command":{
+                        "type":"computer.confirm","title":"Canceled in same batch"
+                    }},
+                    {"op":"ready","command_id":"cancel_same","command":{
+                        "type":"computer.confirm.cancel"
+                    }}
+                ]}),
+            )
+            .await?;
+            let same_batch =
+                timeout(Duration::from_secs(2), next_command_results(&mut peer)).await??;
+            assert_eq!(same_batch.len(), 2);
+            assert_eq!(same_batch[0]["command_id"], "c_same");
+            assert_eq!(same_batch[0]["status"], "failed");
+            assert_eq!(same_batch[1]["command_id"], "cancel_same");
+            assert_eq!(same_batch[1]["status"], "succeeded");
+
+            // 3. Same-batch [confirm.cancel, confirm] still prompts for the later confirm,
+            //    and top-level computer.confirm.cancel cancels it cleanly.
+            receive(
+                &peer,
+                json!({"type":"computer.commands","updates":[
+                    {"op":"ready","command_id":"cancel_prior","command":{
+                        "type":"computer.confirm.cancel"
+                    }},
+                    {"op":"ready","command_id":"c_after","command":{
+                        "type":"computer.confirm","title":"Follow-up prompt"
+                    }}
+                ]}),
+            )
+            .await?;
+            let prompt = timeout(Duration::from_secs(2), next_confirm_prompt(&mut obs_rx))
+                .await??
+                .context("expected c_after prompt")?;
+            assert_eq!(prompt.command_id, "c_after");
+
+            receive(&peer, json!({"type":"computer.confirm.cancel"})).await?;
+            let after_batch =
+                timeout(Duration::from_secs(2), next_command_results(&mut peer)).await??;
+            assert_eq!(after_batch.len(), 2);
+            assert_eq!(after_batch[0]["command_id"], "cancel_prior");
+            assert_eq!(after_batch[0]["status"], "succeeded");
+            assert_eq!(after_batch[1]["command_id"], "c_after");
+            assert_eq!(after_batch[1]["status"], "failed");
+            let cleared =
+                timeout(Duration::from_secs(2), next_confirm_prompt(&mut obs_rx)).await??;
+            assert_eq!(cleared, None);
+
+            ctrl_tx.send(ControlCommand::Disconnect).await?;
+            Ok::<(), anyhow::Error>(())
+        };
+
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                session.run_with_control(&mut backend, events, Some(ctrl_rx)),
+                driver
+            )
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn confirm_timeout_disconnect_and_non_interactive_modes_fail_closed() -> Result<()> {
+        // 1. Timeout fails closed cleanly and clears the prompt.
+        {
+            let opts = Options::parse_from(["freefall", "--bar"]);
+            let trace = Trace::default();
+            let mut backend = Backend::open(&opts).await?;
+            let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+            let (ctrl_tx, ctrl_rx) = mpsc::channel(8);
+            let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
+            let session = session
+                .with_observer(obs_tx)
+                .with_confirm_timeout(Duration::from_millis(60));
+
+            let driver = async {
+                receive(&peer, json!({"type":"session.created"})).await?;
+                let Packet::Frame(_, sent) = peer.outgoing.recv().await.unwrap() else {
+                    panic!()
+                };
+                sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+                receive(
+                    &peer,
+                    json!({"type":"computer.commands","updates":[
+                        {"op":"ready","command_id":"c_timeout","command":{
+                            "type":"computer.confirm","title":"Will time out"
+                        }}
+                    ]}),
+                )
+                .await?;
+                assert!(
+                    timeout(Duration::from_secs(2), next_confirm_prompt(&mut obs_rx))
+                        .await??
+                        .is_some()
+                );
+                let results =
+                    timeout(Duration::from_secs(2), next_command_results(&mut peer)).await??;
+                assert_eq!(results[0]["command_id"], "c_timeout");
+                assert_eq!(results[0]["status"], "failed");
+                assert_eq!(results[0]["code"], "execution_failed");
+                assert_eq!(
+                    timeout(Duration::from_secs(2), next_confirm_prompt(&mut obs_rx)).await??,
+                    None
+                );
+                ctrl_tx.send(ControlCommand::Disconnect).await?;
+                Ok::<(), anyhow::Error>(())
+            };
+            timeout(Duration::from_secs(5), async {
+                tokio::try_join!(
+                    session.run_with_control(&mut backend, events, Some(ctrl_rx)),
+                    driver
+                )
+            })
+            .await??;
+        }
+
+        // 2. Disconnect / emergency stop while pending exits promptly and clears prompt via drop guard.
+        for use_dc_closed in [false, true] {
+            let opts = Options::parse_from(["freefall", "--bar"]);
+            let trace = Trace::default();
+            let mut backend = Backend::open(&opts).await?;
+            let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+            let (ctrl_tx, ctrl_rx) = mpsc::channel(8);
+            let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
+            let session = session.with_observer(obs_tx);
+
+            let driver = async {
+                receive(&peer, json!({"type":"session.created"})).await?;
+                let Packet::Frame(_, sent) = peer.outgoing.recv().await.unwrap() else {
+                    panic!()
+                };
+                sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+                receive(
+                    &peer,
+                    json!({"type":"computer.commands","updates":[
+                        {"op":"ready","command_id":"c_disc","command":{
+                            "type":"computer.confirm","title":"Disconnect while waiting"
+                        }}
+                    ]}),
+                )
+                .await?;
+                assert!(
+                    timeout(Duration::from_secs(2), next_confirm_prompt(&mut obs_rx))
+                        .await??
+                        .is_some()
+                );
+                if use_dc_closed {
+                    peer.incoming.send(json!({"kind":"dc_closed"})).await?;
+                } else {
+                    ctrl_tx.send(ControlCommand::Disconnect).await?;
+                }
+                Ok::<(), anyhow::Error>(())
+            };
+            timeout(Duration::from_secs(2), async {
+                tokio::try_join!(
+                    session.run_with_control(&mut backend, events, Some(ctrl_rx)),
+                    driver
+                )
+            })
+            .await??;
+
+            let cleared =
+                timeout(Duration::from_secs(1), next_confirm_prompt(&mut obs_rx)).await??;
+            assert_eq!(cleared, None);
+        }
+
+        // 3. Non-interactive modes (default headless, wake-headless with control channel, headless chrome)
+        //    must fail closed immediately without prompting or hanging.
+        for (args, attach_control) in [
+            (&["freefall"][..], false),
+            (&["freefall"][..], true),
+            (&["freefall", "--transport", "chrome"][..], false),
+        ] {
+            let opts = Options::parse_from(args);
+            let trace = Trace::default();
+            let mut backend = Backend::open(&opts).await?;
+            let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+            let (ctrl_tx, ctrl_rx) = mpsc::channel(4);
+            let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
+            let session = session.with_observer(obs_tx);
+            let control = attach_control.then_some(ctrl_rx);
+            let driver = async {
+                receive(&peer, json!({"type":"session.created"})).await?;
+                let Packet::Frame(_, sent) = peer.outgoing.recv().await.unwrap() else {
+                    panic!()
+                };
+                sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+                receive(
+                    &peer,
+                    json!({"type":"computer.commands","updates":[
+                        {"op":"ready","command_id":"c_headless","command":{
+                            "type":"computer.confirm","title":"Should fail immediately"
+                        }}
+                    ]}),
+                )
+                .await?;
+                let results =
+                    timeout(Duration::from_secs(2), next_command_results(&mut peer)).await??;
+                assert_eq!(results[0]["command_id"], "c_headless");
+                assert_eq!(results[0]["status"], "failed");
+                assert_eq!(results[0]["code"], "execution_failed");
+                if attach_control {
+                    ctrl_tx.send(ControlCommand::Disconnect).await?;
+                } else {
+                    peer.incoming.send(json!({"kind":"dc_closed"})).await?;
+                }
+                Ok::<(), anyhow::Error>(())
+            };
+            timeout(Duration::from_secs(3), async {
+                tokio::try_join!(
+                    session.run_with_control(&mut backend, events, control),
+                    driver
+                )
+            })
+            .await??;
+            while let Ok(ev) = obs_rx.try_recv() {
+                assert!(
+                    !matches!(ev, SessionEvent::ConfirmPrompt(Some(_))),
+                    "non-interactive mode {args:?} must not prompt"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interactive_terminal_handles_allow_deny_and_yn_only_while_pending() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--interactive"]);
+        let trace = Trace::default();
+        let backend = Backend::open(&opts).await?;
+        let (session, _, mut peer) = pair(&opts, &trace, &backend.capture);
+
+        // When no confirmation is pending, /allow and /deny do not emit text, while "yes" does.
+        {
+            let (tx, lines) = mpsc::channel(8);
+            for line in ["/allow", "/deny", "yes", "/quit"] {
+                tx.send(Ok(line.to_owned())).await?;
+            }
+            session.terminal_lines(None, lines).await?;
+            let Packet::Json(msg) = peer.outgoing.try_recv()? else {
+                panic!("expected input.text.append for plain yes");
+            };
+            assert_eq!(msg["event"]["type"], "input.text.append");
+            assert_eq!(msg["event"]["text"], "yes");
+            assert!(peer.outgoing.try_recv().is_err());
+        }
+
+        // When a confirmation IS pending, y / n / /allow / /deny resolve it without sending chat text.
+        for (input, expected) in [
+            ("y", ConfirmOutcome::Approved),
+            ("n", ConfirmOutcome::Denied),
+            ("/allow", ConfirmOutcome::Approved),
+            ("/deny", ConfirmOutcome::Denied),
+        ] {
+            let rx = session.confirm.register("term_cmd", (1, 0)).unwrap();
+            let (tx, lines) = mpsc::channel(4);
+            tx.send(Ok(input.to_owned())).await?;
+            tx.send(Ok("/quit".to_owned())).await?;
+            session.terminal_lines(None, lines).await?;
+            assert_eq!(rx.await?, expected);
+            assert!(peer.outgoing.try_recv().is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chrome_ui_confirm_round_trip() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--ui", "--transport", "chrome"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let (session, events, mut peer) = pair(&opts, &trace, &backend.capture);
+
+        let driver = async {
+            receive(&peer, json!({"type":"session.created"})).await?;
+            let Packet::Frame(_, sent) = peer.outgoing.recv().await.unwrap() else {
+                panic!()
+            };
+            sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+            receive(
+                &peer,
+                json!({"type":"computer.commands","updates":[
+                    {"op":"ready","command_id":"ui_c1","command":{
+                        "type":"computer.confirm",
+                        "title":"Open bank site?",
+                        "message":"Navigate to example.com"
+                    }}
+                ]}),
+            )
+            .await?;
+
+            // Wait for confirm_request over the browser WebSocket channel.
+            loop {
+                match peer.outgoing.recv().await.context("No confirm_request")? {
+                    Packet::Frame(_, sent) => {
+                        sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+                    }
+                    Packet::Json(msg) if msg["kind"] == "confirm_request" => {
+                        assert_eq!(msg["command_id"], "ui_c1");
+                        assert_eq!(msg["title"], "Open bank site?");
+                        assert_eq!(msg["detail"], "Navigate to example.com");
+                        break;
+                    }
+                    Packet::Json(_) => {}
+                }
+            }
+
+            peer.incoming
+                .send(json!({
+                    "kind": "confirm_response",
+                    "command_id": "ui_c1",
+                    "approved": true
+                }))
+                .await?;
+
+            let mut saw_clear = false;
+            loop {
+                match peer.outgoing.recv().await.context("No ack")? {
+                    Packet::Frame(_, sent) => {
+                        sent.transmit(async { Ok::<_, anyhow::Error>(()) }).await?;
+                    }
+                    Packet::Json(msg) if msg["kind"] == "confirm_clear" => {
+                        assert_eq!(msg["command_id"], "ui_c1");
+                        saw_clear = true;
+                    }
+                    Packet::Json(msg) if msg["event"]["type"] == "computer.command.results" => {
+                        let results = msg["event"]["results"].as_array().unwrap();
+                        assert_eq!(results[0]["command_id"], "ui_c1");
+                        assert_eq!(results[0]["status"], "succeeded");
+                        break;
+                    }
+                    Packet::Json(_) => {}
+                }
+            }
+            assert!(saw_clear);
+            peer.incoming.send(json!({"kind":"dc_closed"})).await?;
+            Ok::<(), anyhow::Error>(())
+        };
+
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(session.run(&mut backend, events), driver)
+        })
+        .await??;
         Ok(())
     }
 }
