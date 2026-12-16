@@ -401,9 +401,14 @@ mod linux {
                 "Unexpected socket"
             );
             ensure!(
-                ["DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE", "WAYLAND_SOCKET"]
-                    .into_iter()
-                    .all(|key| env::var_os(key).is_none()),
+                [
+                    "DISPLAY",
+                    "HYPRLAND_INSTANCE_SIGNATURE",
+                    "NIRI_SOCKET",
+                    "WAYLAND_SOCKET"
+                ]
+                .into_iter()
+                .all(|key| env::var_os(key).is_none()),
                 "Host display detected"
             );
             ensure!(
@@ -798,8 +803,8 @@ mod linux {
     }
 
     fn read_line(frame: &RgbImage) -> Result<String> {
-        // The Mousepad document begins just below its menu bar.
-        let cropped = crop_rgb(frame, 5, 57, 178, 76);
+        // Exclude the blinking caret at either end of the fixture's first line.
+        let cropped = crop_rgb(frame, 6, 57, 176, 76);
         let line = GrayImage::from_fn(cropped.width(), cropped.height(), |x, y| {
             let b = cropped.get_pixel(x, y).0[2];
             Luma([if b < 128 { 0 } else { 255 }])
@@ -2025,6 +2030,7 @@ mod linux {
             "WAYLAND_DISPLAY",
             "WAYLAND_SOCKET",
             "HYPRLAND_INSTANCE_SIGNATURE",
+            "NIRI_SOCKET",
             "SWAYSOCK",
             "DBUS_SESSION_BUS_ADDRESS",
             "CODEX_HOME",

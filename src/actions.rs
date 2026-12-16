@@ -74,11 +74,15 @@ impl Actions {
         }
     }
 
-    pub async fn run(&self, name: &str, renderer: &Renderer) -> Result<()> {
-        let result = match self.0.get(name) {
-            Some(action) => action.run().await,
-            None => Err(anyhow::anyhow!("Unknown Freefall action")),
-        };
+    pub fn run(&self, name: &str) -> Option<impl Future<Output = Result<String>> + '_> {
+        Some(self.0.get(name)?.run())
+    }
+
+    pub async fn show_result(
+        name: &str,
+        result: Result<String>,
+        renderer: &Renderer,
+    ) -> Result<()> {
         let text = match &result {
             Ok(output) => format!("@ff {name}   •   {output}"),
             Err(e) => format!("@ff   •   {e}"),
@@ -198,6 +202,7 @@ impl Action {
             "DISPLAY",
             "SWAYSOCK",
             "HYPRLAND_INSTANCE_SIGNATURE",
+            "NIRI_SOCKET",
             "DBUS_SESSION_BUS_ADDRESS",
         ];
         #[cfg(windows)]

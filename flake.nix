@@ -78,6 +78,9 @@
           ];
           buildInputs = buildDeps ++ uiLibs;
           FONTCONFIG_FILE = pkgs.makeFontsConf {fontDirectories = [pkgs.dejavu_fonts];};
+          preCheck = ''
+            export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath [pkgs.wayland]}"
+          '';
           postInstall = ''
             install -Dm644 packaging/freefall.desktop "$out/share/applications/freefall.desktop"
             install -Dm644 packaging/freefall.svg "$out/share/icons/hicolor/scalable/apps/freefall.svg"

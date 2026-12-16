@@ -17,8 +17,8 @@ depends=(
 )
 optdepends=(
   'pipewire-pulse: microphone and audio playback via pacat'
-  'grim: Wayland screen capture on Hyprland and Sway'
-  'wtype: Wayland text typing on Hyprland and Sway'
+  'grim: Wayland screen capture on Hyprland, Sway and Niri'
+  'wtype: Wayland text typing on Hyprland, Sway and Niri'
   'ydotool: fallback input injection on generic Wayland compositors'
   'espeak-ng: optional local speech readback (--speak-labels)'
 )
