@@ -9,7 +9,7 @@
 
 > **Disclaimer:** This is an unofficial client for an undocumented service. You need a signed-in Codex account with Skydive access. Live sessions stream screen video to the service, can interact with windows and signed-in apps, and consume account usage. Close sensitive windows before connecting.
 
-[Watch two spoken requests](https://drive.google.com/file/d/11KsSPFSgt5A0PW3ROkW3tcYDNkO2HjT8/view) · [See the browser, editor, and drawing demos](https://drive.google.com/drive/folders/1OHyPtXl04xBm7VXD9hBJHuG6OQ30b1xZ)
+[Watch the Android demo](https://drive.google.com/file/d/1I0YKMxVEWUll_I3lxqzXhACfKHETfMcG/view) · [Watch two spoken requests (desktop)](https://drive.google.com/file/d/11KsSPFSgt5A0PW3ROkW3tcYDNkO2HjT8/view) · [See all demos](https://drive.google.com/drive/folders/1OHyPtXl04xBm7VXD9hBJHuG6OQ30b1xZ)
 
 [**Download Freefall for Linux or Windows**](https://github.com/colonelpanic8/freefall/releases/latest)
 
