@@ -401,9 +401,14 @@ mod linux {
                 "Unexpected socket"
             );
             ensure!(
-                ["DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE", "WAYLAND_SOCKET"]
-                    .into_iter()
-                    .all(|key| env::var_os(key).is_none()),
+                [
+                    "DISPLAY",
+                    "HYPRLAND_INSTANCE_SIGNATURE",
+                    "NIRI_SOCKET",
+                    "WAYLAND_SOCKET"
+                ]
+                .into_iter()
+                .all(|key| env::var_os(key).is_none()),
                 "Host display detected"
             );
             ensure!(
@@ -2025,6 +2030,7 @@ mod linux {
             "WAYLAND_DISPLAY",
             "WAYLAND_SOCKET",
             "HYPRLAND_INSTANCE_SIGNATURE",
+            "NIRI_SOCKET",
             "SWAYSOCK",
             "DBUS_SESSION_BUS_ADDRESS",
             "CODEX_HOME",

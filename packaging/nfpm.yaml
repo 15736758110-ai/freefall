@@ -9,7 +9,7 @@ maintainer: "Ivan Malison <IvanMalison@gmail.com>"
 description: |
   Native Rust Linux client for OpenAI Skydive
   Streams H.264 video and Opus audio over WebRTC, supports GNOME/KDE Plasma
-  Wayland portals (ScreenCast + RemoteDesktop/libei), Hyprland, Sway, X11,
+  Wayland portals (ScreenCast + RemoteDesktop/libei), Hyprland, Sway, Niri, X11,
   and Android, and renders click-through desktop ink overlays.
 homepage: "https://github.com/colonelpanic8/freefall"
 license: "MIT"

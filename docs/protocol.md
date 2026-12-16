@@ -65,7 +65,9 @@ When the client advertises drawing, `session.created` has returned `style_profil
 ]
 ```
 
-`computer.text` types into the focused app. `computer.ink` with `tool: "text1"` draws a label at an image-pixel position. The renderer uses cosmic-text and tiny-skia. On X11 the renderer aligns a click-through window with the same monitor used for capture. The X11 input region is empty and the bounding mask follows the drawn pixels. The Wayland window is also click-through. The sandbox composites the same ink onto the next frame. Eraser strokes clear pixels in that layer only. `annotations.clear`, the terminal's `/clear` and the browser's **Clear Overlay** remove all ink. Disconnect also clears the status and releases held input.
+`computer.text` types into the focused app. `computer.ink` with `tool: "text1"` draws a reply at an image-pixel position. Consecutive lines can share a rounded card. Pen strokes can cover any part of a reply, and erasing a stroke through a card also clears the part of the card underneath. Labels attached to shapes are separate from erasable ink.
+
+The renderer uses cosmic-text and tiny-skia. On X11 the renderer aligns a click-through window with the same monitor used for capture. The X11 input region is empty and the bounding mask follows the drawn pixels. The Wayland window is also click-through. The sandbox composites the same ink onto the next frame. Eraser strokes clear pixels in that layer only. `annotations.clear`, the terminal's `/clear` and the browser's **Clear Overlay** remove all ink. Disconnect also clears the status and releases held input.
 
 ## Command delivery
 
@@ -96,4 +98,4 @@ freefall logs failure details locally. The service rejected unsupported result f
 
 With a desktop overlay and [configured actions](../examples/hyprland.json), the client lists the available `@ff` phrases and descriptions in `session.context`. The wire protocol stays the same. For example, Skydive can send `{"type":"computer.text","text":"@ff roll"}`. Freefall looks up the exact name locally and runs the configured argument vector directly. Unknown names and extra arguments fail without typing into the focused app. The usual frame freshness, ready-state and command ID checks apply.
 
-The acknowledgment carries the usual success or failure status. Freefall renders a short result in a replaceable overlay label. Skydive sees it in subsequent video frames. In a live test the model read a freshly generated six-digit ticket from the label and wrote the correct number with `text1`. No additional user message or tool extension was needed.
+The acknowledgment carries the usual success or failure status. Freefall logs the action name locally and draws non-empty stdout or errors directly into outgoing video frames as screen data without modifying the desktop overlay. A silent action, a non-action command other than wait or sleep, a clear, or a reset removes it. In a live test the model read a freshly generated six-digit ticket from the label and wrote the correct number with `text1`. No additional user message or tool extension was needed.

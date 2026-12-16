@@ -281,6 +281,8 @@ async function connect(s) {
     } else if (msg.kind === 'failed') {
       status(msg.message, 'error');
       uiLog('[COMMAND FAILED] ' + msg.message);
+    } else if (msg.kind === 'log' && msg.message) {
+      uiLog(msg.message);
     }
   };
   const mic = await audioInput(s);

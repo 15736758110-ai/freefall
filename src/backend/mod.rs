@@ -27,8 +27,8 @@ use crate::{
     sandbox,
 };
 use android::Android;
-pub use capture::Capture;
-use capture::{Compositor, Monitor, current_compositor};
+pub use capture::{Capture, OutputTransform};
+use capture::{Compositor, Monitor, Source, current_compositor};
 use linux::Linux;
 use windows::Windows;
 
@@ -120,7 +120,7 @@ impl Backend {
                 let renderer = Renderer::sandbox(opts.demo() || !opts.steer_on_step2.is_empty())?;
                 (
                     sandbox::SCREEN,
-                    Capture::Sandbox(renderer.clone()),
+                    Capture::new(Source::Sandbox(renderer.clone())),
                     Some(renderer),
                     Input::Sandbox,
                 )
@@ -134,24 +134,17 @@ impl Backend {
                         let monitor = Monitor::from_portal(compositor, &opened);
                         (monitor, opened.input)
                     } else {
-                        (Monitor::detect().await?, None)
+                        (Monitor::detect(compositor).await?, None)
                     };
                 #[cfg(not(target_os = "linux"))]
-                let monitor = {
-                    let _ = compositor;
-                    Monitor::detect().await?
-                };
+                let (monitor, portal_input) = (Monitor::detect(compositor).await?, None);
                 let renderer = if !opts.no_overlay {
                     open_linux_overlay(&monitor, opts.demo).await?
                 } else {
                     None
                 };
-                let capture = Capture::Linux(monitor.clone());
                 let screen = monitor.screen;
-                #[cfg(target_os = "linux")]
-                let linux = Linux::with_portal(monitor, portal_input);
-                #[cfg(not(target_os = "linux"))]
-                let linux = Linux::new(monitor);
+                let (linux, capture) = Linux::new(monitor, portal_input);
                 let input = Input::Linux(Box::new(linux));
                 (screen, capture, renderer, input)
             }
@@ -172,7 +165,7 @@ impl Backend {
                 } else {
                     None
                 };
-                let capture = Capture::Windows(monitor.clone());
+                let capture = Capture::new(Source::Windows(monitor.clone()));
                 let screen = monitor.screen;
                 let input = Input::Windows(Box::new(Windows::new(monitor)));
                 (screen, capture, renderer, input)
@@ -180,7 +173,7 @@ impl Backend {
             Mode::Android => {
                 let dimensions = Arc::new(RwLock::new((0, 0)));
                 let screen = android::SCREEN;
-                let capture = Capture::Android(screen, dimensions.clone());
+                let capture = Capture::new(Source::Android(screen, dimensions.clone()));
                 let input = Input::Android(Android::new(dimensions));
                 (screen, capture, None, input)
             }
@@ -201,6 +194,21 @@ impl Backend {
         })
     }
 
+    pub(crate) fn check_input(&self) -> Result<()> {
+        if let Input::Linux(linux) = &self.input {
+            linux.check_input()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn restore_display(&mut self) -> Result<()> {
+        self.check_input()?;
+        if let Input::Linux(linux) = &mut self.input {
+            linux.restore_display(&mut self.renderer).await?;
+        }
+        Ok(())
+    }
+
     pub fn modifiers(&self) -> &[String] {
         match &self.input {
             Input::Linux(linux) => &linux.modifiers,
@@ -217,8 +225,46 @@ impl Backend {
         }
     }
 
+    pub(crate) fn action_request<'a>(&self, cmd: &'a Value) -> Option<&'a str> {
+        (matches!(self.input, Input::Linux(_) | Input::Windows(_))
+            && cmd["type"].as_str() == Some("computer.text"))
+        .then(|| cmd["text"].as_str().and_then(|t| self.actions.request(t)))
+        .flatten()
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn use_desktop_input_for_tests(&mut self) {
+        self.input = Input::Windows(Box::new(Windows::new(Monitor::default_for(
+            Compositor::Windows,
+        ))));
+    }
+
     pub async fn execute(&mut self, cmd: &Value) -> Result<()> {
+        self.check_input()?;
         let kind = cmd["type"].as_str().context("Missing command type")?;
+        if let Some(name) = self.action_request(cmd) {
+            let renderer = self
+                .renderer
+                .as_ref()
+                .context("Local actions require an overlay")?;
+            let revision = self.capture.clear_banner();
+            let result = if let Some(action) = self.actions.run(name) {
+                if let Input::Linux(linux) = &mut self.input {
+                    linux.prepare_action().await?;
+                }
+                let result = action.await;
+                if let Input::Linux(linux) = &mut self.input {
+                    linux.sync_niri_monitor(renderer).await?;
+                }
+                result
+            } else {
+                Err(anyhow::anyhow!("Unknown Freefall action"))
+            };
+            return Actions::show_result(name, result, &self.capture, revision);
+        }
+        if !matches!(kind, "computer.wait" | "computer.sleep") && self.capture.has_banner() {
+            self.capture.clear_banner();
+        }
         if is_drawing(kind) {
             self.renderer
                 .as_ref()
@@ -267,34 +313,8 @@ impl Backend {
                     .apply(cmd)
                     .await?
             }
-            Input::Linux(linux) => {
-                if kind == "computer.text"
-                    && let Some(text) = cmd["text"].as_str()
-                    && let Some(name) = self.actions.request(text)
-                {
-                    let renderer = self
-                        .renderer
-                        .as_ref()
-                        .context("Local actions require an overlay")?;
-                    self.actions.run(name, renderer).await?;
-                } else {
-                    linux.execute(kind, cmd).await?;
-                }
-            }
-            Input::Windows(windows) => {
-                if kind == "computer.text"
-                    && let Some(text) = cmd["text"].as_str()
-                    && let Some(name) = self.actions.request(text)
-                {
-                    let renderer = self
-                        .renderer
-                        .as_ref()
-                        .context("Local actions require an overlay")?;
-                    self.actions.run(name, renderer).await?;
-                } else {
-                    windows.execute(kind, cmd).await?;
-                }
-            }
+            Input::Linux(linux) => linux.execute(kind, cmd).await?,
+            Input::Windows(windows) => windows.execute(kind, cmd).await?,
             Input::Android(android) => android.execute(kind, cmd).await?,
         }
         Ok(())
@@ -306,19 +326,24 @@ impl Backend {
         }
     }
 
-    pub async fn reset(&mut self) {
+    pub async fn reset(&mut self) -> Result<()> {
+        self.capture.clear_banner();
         self.discard_pending_gesture();
-        match &mut self.input {
+        let input = match &mut self.input {
             Input::Linux(linux) => linux.reset().await,
-            Input::Windows(windows) => windows.reset().await,
-            _ => {}
-        }
+            Input::Windows(windows) => {
+                windows.reset().await;
+                Ok(())
+            }
+            _ => Ok(()),
+        };
         self.step = 1;
         if let Some(renderer) = &self.renderer
             && let Err(e) = renderer.reset().await
         {
             eprintln!("[OVERLAY] Reset failed: {e:#}");
         }
+        input
     }
 }
 
@@ -341,7 +366,7 @@ mod tests {
             .await?;
         desktop.status("Old reply", Tone::Info).await;
         assert!(desktop.capture.jpeg().await? != initial);
-        desktop.reset().await;
+        desktop.reset().await?;
         assert_eq!(desktop.step, 1);
         assert!(desktop.capture.jpeg().await? == initial);
         Ok(())
@@ -365,7 +390,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        desktop.reset().await;
+        desktop.reset().await?;
         Ok(())
     }
 
@@ -393,16 +418,39 @@ mod tests {
             capture::Compositor::GenericWayland,
         ] {
             let monitor = Monitor::default_for(compositor);
+            let screen = monitor.screen;
+            let (linux, capture) = Linux::new(monitor, None);
             let backend = Backend {
-                screen: monitor.screen,
-                capture: Capture::Linux(monitor.clone()),
+                screen,
+                capture,
                 renderer: None,
-                input: Input::Linux(Box::new(Linux::new(monitor))),
+                input: Input::Linux(Box::new(linux)),
                 actions: Actions::default(),
                 step: 1,
             };
             assert!(backend.modifiers().is_empty());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reset_succeeds_when_overlay_channel_is_closed() -> Result<()> {
+        let monitor = Monitor::default_for(capture::Compositor::Niri);
+        let screen = monitor.screen;
+        let (linux, capture) = Linux::new(monitor, None);
+        let (renderer, requests) = Renderer::channel();
+        drop(requests);
+        assert!(renderer.is_closed());
+        let mut backend = Backend {
+            screen,
+            capture,
+            renderer: Some(renderer),
+            input: Input::Linux(Box::new(linux)),
+            actions: Actions::default(),
+            step: 3,
+        };
+        backend.reset().await?;
+        assert_eq!(backend.step, 1);
         Ok(())
     }
 }
