@@ -41,6 +41,8 @@ use crate::{
     protocol::{ProbeReport, ProbeSeverity, Screen, Trace},
     renderer::Renderer,
     session::{ConfirmRequest, ConnectionState, ControlCommand, SessionEvent},
+    single_instance::{self, AcquireOutcome},
+    tray::{TrayCommand, TrayHandle, TrayState},
     wake::{Chime, WakeEvent, WakeHandle, WakeKind, WakePhase, play_chime},
 };
 
@@ -614,6 +616,7 @@ pub struct SettingsEditor {
     base_config: ConfigFile,
     pub tab: SettingsTab,
     pub bar_theme: BarTheme,
+    pub close_to_tray: bool,
     pub reasoning_effort: String,
     pub fps: f64,
     pub timeout_text: String,
@@ -670,6 +673,7 @@ impl SettingsEditor {
             loaded_from: source,
             base_config: cfg.clone(),
             bar_theme: cfg.bar_theme.unwrap_or_default(),
+            close_to_tray: cfg.close_to_tray.unwrap_or(false),
             reasoning_effort: cfg
                 .reasoning_effort
                 .clone()
@@ -777,6 +781,7 @@ impl SettingsEditor {
         };
         let cfg = ConfigFile {
             bar_theme: merge_setting(base.bar_theme, self.bar_theme, BarTheme::default()),
+            close_to_tray: merge_setting(base.close_to_tray, self.close_to_tray, false),
             mic: merge_setting(base.mic, self.mic, crate::config::DEFAULT_MIC),
             mic_device,
             system_audio: merge_setting(base.system_audio, self.system_audio, false),
@@ -1094,6 +1099,31 @@ fn monitor_selection_matches(monitors: &Monitors, info: &WindowsMonitorInfo) -> 
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseBehavior {
+    HideToTray,
+    Quit,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrayCommandEffect {
+    pub visibility: Option<bool>,
+    pub focus: bool,
+    pub action: Option<BarAction>,
+    pub quit: bool,
+}
+
+impl TrayCommandEffect {
+    fn none() -> Self {
+        Self {
+            visibility: None,
+            focus: false,
+            action: None,
+            quit: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum BarEvent {
     Session(SessionEvent),
@@ -1117,6 +1147,10 @@ enum BarEvent {
     SignInSucceeded(AccountSummary),
     SignInFailed(String),
     SignInCancelled,
+    /// Another `freefall --bar` launch asked this instance to show and focus its window.
+    Activate,
+    /// Action triggered from the desktop system tray icon or menu.
+    Tray(TrayCommand),
     #[cfg(target_os = "linux")]
     LayerShellSupport(bool),
 }
@@ -1130,6 +1164,8 @@ pub struct BarState {
     pub connection: ConnectionState,
     pub auth_status: AuthStatus,
     pub sign_in: SignInUiState,
+    pub bar_visible: bool,
+    pub close_to_tray: bool,
     pub prompt_draft: String,
     pub mic: bool,
     pub live_mic: Option<bool>,
@@ -1175,6 +1211,7 @@ impl BarState {
         let hyprland_bindings = opts.share_hyprland_bindings();
         let monitors = opts.monitors();
         let prompt_draft = opts.prompt().to_owned();
+        let close_to_tray = opts.close_to_tray();
         let layer_shell_available = typewriter_supported_for(opts.mode, compositor);
         let settings = SettingsEditor::from_options(&opts);
         let status_line = if wake_word {
@@ -1189,6 +1226,8 @@ impl BarState {
             connection: ConnectionState::Disconnected,
             auth_status: AuthStatus::Unknown,
             sign_in: SignInUiState::Idle,
+            bar_visible: true,
+            close_to_tray,
             prompt_draft,
             mic,
             live_mic: None,
@@ -1236,6 +1275,7 @@ impl BarState {
         let prev_mic_device = self.base_opts.mic_device();
 
         self.base_opts.apply_config(cfg);
+        self.close_to_tray = self.base_opts.close_to_tray();
 
         let new_mic = self.base_opts.mic();
         let new_system_audio = self.base_opts.system_audio();
@@ -1971,7 +2011,74 @@ impl BarState {
         }
     }
 
-    fn apply_bar_event(&mut self, event: BarEvent) {
+    pub fn close_behavior(&self, tray_available: bool) -> CloseBehavior {
+        if self.close_to_tray && tray_available {
+            CloseBehavior::HideToTray
+        } else {
+            CloseBehavior::Quit
+        }
+    }
+
+    pub fn tray_state(&self) -> TrayState {
+        TrayState {
+            bar_visible: self.bar_visible,
+            connection: self.connection,
+            wake_word: self.wake_word,
+            wake_ready: self.wake_ready,
+        }
+    }
+
+    pub fn handle_activate(&mut self) -> TrayCommandEffect {
+        self.bar_visible = true;
+        TrayCommandEffect {
+            visibility: Some(true),
+            focus: true,
+            action: None,
+            quit: false,
+        }
+    }
+
+    pub fn handle_tray_command(&mut self, cmd: TrayCommand) -> TrayCommandEffect {
+        match cmd {
+            TrayCommand::ToggleVisible => {
+                if self.bar_visible {
+                    self.bar_visible = false;
+                    TrayCommandEffect {
+                        visibility: Some(false),
+                        ..TrayCommandEffect::none()
+                    }
+                } else {
+                    self.handle_activate()
+                }
+            }
+            TrayCommand::ShowBar => self.handle_activate(),
+            TrayCommand::HideBar => {
+                self.bar_visible = false;
+                TrayCommandEffect {
+                    visibility: Some(false),
+                    ..TrayCommandEffect::none()
+                }
+            }
+            TrayCommand::ToggleSession => TrayCommandEffect {
+                action: self.session_action(),
+                ..TrayCommandEffect::none()
+            },
+            TrayCommand::ToggleWakeWord => {
+                let next = !self.wake_word;
+                TrayCommandEffect {
+                    action: Some(self.toggle_wake_word(next)),
+                    ..TrayCommandEffect::none()
+                }
+            }
+            TrayCommand::Quit => TrayCommandEffect {
+                action: Some(BarAction::Shutdown),
+                quit: true,
+                ..TrayCommandEffect::none()
+            },
+        }
+    }
+
+    fn apply_bar_event(&mut self, event: BarEvent) -> Option<TrayCommandEffect> {
         match event {
             BarEvent::Session(ev) => self.apply_event(ev),
             BarEvent::WakeStatus { listening, text } => {
@@ -2120,11 +2227,14 @@ impl BarState {
                     self.status_tone = Tone::Info;
                 }
             }
+            BarEvent::Activate => return Some(self.handle_activate()),
+            BarEvent::Tray(cmd) => return Some(self.handle_tray_command(cmd)),
             #[cfg(target_os = "linux")]
             BarEvent::LayerShellSupport(available) => {
                 self.layer_shell_available = available;
             }
         }
+        None
     }
 }
 
@@ -3085,6 +3195,9 @@ struct BarApp {
     events: mpsc::UnboundedReceiver<BarEvent>,
     repaint: Arc<Mutex<Option<egui::Context>>>,
     position_tracker: PositionTracker,
+    tray: TrayHandle,
+    last_tray_state: Option<TrayState>,
+    quitting: bool,
     requested_size: Vec2,
     prompt_open: bool,
     mic_smoother: MicLevelSmoother,
@@ -3104,6 +3217,7 @@ impl BarApp {
         repaint: Arc<Mutex<Option<egui::Context>>>,
         state_path: Option<PathBuf>,
         initial_position: Option<BarPosition>,
+        tray: TrayHandle,
     ) -> Self {
         let palette = Palette::for_theme(opts.bar_theme());
         let mut state = BarState::new(opts);
@@ -3112,6 +3226,8 @@ impl BarApp {
         if let Some(action) = state.initial_action() {
             let _ = actions.send(action);
         }
+        let initial_tray = state.tray_state();
+        tray.update(initial_tray);
         Self {
             palette,
             state,
@@ -3122,6 +3238,9 @@ impl BarApp {
             events,
             repaint,
             position_tracker: PositionTracker::new(state_path, initial_position),
+            tray,
+            last_tray_state: Some(initial_tray),
+            quitting: false,
             requested_size: Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL),
             prompt_open: false,
             mic_smoother: MicLevelSmoother::default(),
@@ -3165,9 +3284,59 @@ impl BarApp {
         let _ = self.actions.send(action);
     }
 
-    fn drain_events(&mut self) {
+    fn quit_app(&mut self, ctx: &egui::Context) {
+        self.quitting = true;
+        self.flush_settings(ctx);
+        self.position_tracker.flush_now();
+        self.dispatch(BarAction::Shutdown);
+        ctx.send_viewport_cmd(ViewportCommand::Close);
+        // Ensure a hidden window runs one more logic pass to process ViewportCommand::Close.
+        ctx.request_repaint();
+    }
+
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        self.flush_settings(ctx);
+        self.state.bar_visible = false;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        self.sync_tray();
+    }
+
+    fn apply_effect(&mut self, ctx: &egui::Context, effect: TrayCommandEffect) {
+        if effect.quit {
+            self.quit_app(ctx);
+            return;
+        }
+        if let Some(action) = effect.action {
+            self.dispatch(action);
+        }
+        if let Some(visible) = effect.visibility {
+            if !visible {
+                self.flush_settings(ctx);
+            }
+            ctx.send_viewport_cmd(ViewportCommand::Visible(visible));
+            if visible {
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            }
+        }
+        if effect.focus {
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+        ctx.request_repaint();
+    }
+
+    fn sync_tray(&mut self) {
+        let current = self.state.tray_state();
+        if self.last_tray_state != Some(current) {
+            self.tray.update(current);
+            self.last_tray_state = Some(current);
+        }
+    }
+
+    fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.events.try_recv() {
-            self.state.apply_bar_event(event);
+            if let Some(effect) = self.state.apply_bar_event(event) {
+                self.apply_effect(ctx, effect);
+            }
         }
     }
 
@@ -3200,12 +3369,22 @@ impl BarApp {
     fn window_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) -> f32 {
         let p = self.palette;
         ui.spacing_mut().item_spacing.x = 6.0;
+        let hide_on_close =
+            self.state.close_behavior(self.tray.is_available()) == CloseBehavior::HideToTray;
         let close = button(ui, "×", p.ghost_tint(), Lead::None, true, ButtonSpec::CLOSE);
-        if close.on_hover_text("Close control bar").clicked() {
-            self.flush_settings(ctx);
-            self.position_tracker.flush_now();
-            self.dispatch(BarAction::Shutdown);
-            ctx.send_viewport_cmd(ViewportCommand::Close);
+        if close
+            .on_hover_text(if hide_on_close {
+                "Hide to system tray"
+            } else {
+                "Close control bar"
+            })
+            .clicked()
+        {
+            if hide_on_close {
+                self.hide_to_tray(ctx);
+            } else {
+                self.quit_app(ctx);
+            }
         }
 
         let expanded = self.state.expanded;
@@ -4692,7 +4871,7 @@ impl BarApp {
         });
 
         // Defaults row
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Defaults").size(12.0).color(p.muted));
             if toggle_chip(ui, p, &mut s.auto_connect, "Auto-connect", true, false)
                 .on_hover_text("Connect immediately when the control bar opens")
@@ -4702,6 +4881,14 @@ impl BarApp {
             }
             if toggle_chip(ui, p, &mut s.overlay, "Overlay", true, false)
                 .on_hover_text("Enable click-through desktop ink overlay by default")
+                .clicked()
+            {
+                *save_immediate = true;
+            }
+            if toggle_chip(ui, p, &mut s.close_to_tray, "Close to tray", true, false)
+                .on_hover_text(
+                    "Hide the bar to the system tray instead of quitting when closing (useful with wake-word listening)",
+                )
                 .clicked()
             {
                 *save_immediate = true;
@@ -6579,13 +6766,28 @@ impl eframe::App for BarApp {
                 *slot = Some(ctx.clone());
             }
         }
-        self.drain_events();
+        self.drain_events(ctx);
+
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+            match self.state.close_behavior(self.tray.is_available()) {
+                CloseBehavior::HideToTray => {
+                    ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                    self.hide_to_tray(ctx);
+                }
+                CloseBehavior::Quit => {
+                    self.quitting = true;
+                    self.flush_settings(ctx);
+                    self.dispatch(BarAction::Shutdown);
+                }
+            }
+        }
+        self.sync_tray();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let p = self.palette;
-        self.drain_events();
+        self.drain_events(&ctx);
 
         let now = Instant::now();
         self.position_tracker
@@ -6691,6 +6893,7 @@ impl eframe::App for BarApp {
             BAR_WIDTH_COMPACT
         };
         self.fit_size(&ctx, width, content_height + chrome_height);
+        self.sync_tray();
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -6698,6 +6901,7 @@ impl eframe::App for BarApp {
             let _ = self.state.settings.save_now();
         }
         self.position_tracker.flush_now();
+        self.tray.shutdown();
         self.dispatch(BarAction::Shutdown);
     }
 }
@@ -6718,6 +6922,18 @@ fn load_png(png: &[u8]) -> Result<egui::ColorImage> {
 }
 
 pub fn run(opts: Options, runtime: Handle) -> Result<()> {
+    let mut instance_guard = if opts.allow_multiple {
+        None
+    } else {
+        match single_instance::acquire_bar(&opts, &runtime)? {
+            AcquireOutcome::Primary(guard) => Some(guard),
+            AcquireOutcome::ActivatedExisting => {
+                eprintln!("freefall: control bar is already running; focusing existing window");
+                return Ok(());
+            }
+        }
+    };
+
     let icon = eframe::icon_data::from_png_bytes(brand::ICON)?;
     let wordmark_light = load_wordmark(BarTheme::Light)?;
     let wordmark_dark = load_wordmark(BarTheme::Dark)?;
@@ -6726,6 +6942,35 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
     let (action_tx, action_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let repaint: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
+
+    if let Some(guard) = instance_guard.as_mut() {
+        let activate_tx = event_tx.clone();
+        let activate_repaint = repaint.clone();
+        if let Err(err) = guard.start_listener(
+            &runtime,
+            Arc::new(move || {
+                emit(&activate_tx, &activate_repaint, BarEvent::Activate);
+            }),
+        ) {
+            eprintln!("freefall: warning: single-instance listener unavailable: {err:#}");
+        }
+    }
+
+    let initial_tray = TrayState {
+        bar_visible: true,
+        connection: ConnectionState::Disconnected,
+        wake_word: opts.wake_word_enabled(),
+        wake_ready: false,
+    };
+    let tray_tx = event_tx.clone();
+    let tray_repaint = repaint.clone();
+    let tray = TrayHandle::start(
+        &runtime,
+        initial_tray,
+        Arc::new(move |cmd| {
+            emit(&tray_tx, &tray_repaint, BarEvent::Tray(cmd));
+        }),
+    );
 
     let driver = spawn_driver(
         &runtime,
@@ -6803,6 +7048,7 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
                 repaint,
                 state_path,
                 initial_position,
+                tray,
             )))
         }),
     );
@@ -6811,6 +7057,7 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
     runtime.block_on(async {
         let _ = tokio::time::timeout(Duration::from_secs(5), driver).await;
     });
+    drop(instance_guard);
 
     ui_result.map_err(|e| anyhow::anyhow!("Native control bar failed: {e}"))
 }
@@ -9178,5 +9425,75 @@ mod tests {
         state.apply_bar_event(BarEvent::AuthStatus(AuthStatus::SignedOut { reason: None }));
         assert!(state.needs_sign_in());
         assert_eq!(state.status_line, "Sign in with ChatGPT to connect");
+    }
+
+    #[test]
+    fn tray_commands_activate_and_close_to_tray_behavior() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut opts = Options::parse_from(["freefall", "--mode", "sandbox", "--bar"]);
+        opts.load_session_config_in(Some(dir.path()))?;
+        let mut state = BarState::new(opts);
+
+        // Close-to-tray defaults to off, so closing quits even with a tray host.
+        assert!(!state.close_to_tray);
+        assert_eq!(state.close_behavior(true), CloseBehavior::Quit);
+        assert_eq!(state.close_behavior(false), CloseBehavior::Quit);
+
+        // Enabling close_to_tray in Settings persists to config.toml and updates BarState.
+        state.settings.close_to_tray = true;
+        let saved = state.settings.save_now().expect("save close_to_tray");
+        assert_eq!(saved.close_to_tray, Some(true));
+        state.apply_saved_config(&saved);
+        assert!(state.close_to_tray);
+
+        // Close-to-tray hides ONLY when a tray host is available; otherwise quits safely.
+        assert_eq!(state.close_behavior(true), CloseBehavior::HideToTray);
+        assert_eq!(state.close_behavior(false), CloseBehavior::Quit);
+
+        // Tray ToggleVisible hides a visible bar and shows+focuses a hidden bar.
+        assert!(state.bar_visible);
+        let hide = state.handle_tray_command(TrayCommand::ToggleVisible);
+        assert_eq!(hide.visibility, Some(false));
+        assert!(!hide.focus);
+        assert!(!state.bar_visible);
+
+        // Single-instance activation unhides and focuses the existing bar.
+        let activate = state.handle_activate();
+        assert_eq!(activate.visibility, Some(true));
+        assert!(activate.focus);
+        assert!(state.bar_visible);
+
+        // Explicit HideBar / ShowBar commands.
+        assert_eq!(
+            state.handle_tray_command(TrayCommand::HideBar).visibility,
+            Some(false)
+        );
+        assert!(!state.bar_visible);
+        let show = state.handle_tray_command(TrayCommand::ShowBar);
+        assert_eq!(show.visibility, Some(true));
+        assert!(show.focus);
+        assert!(state.bar_visible);
+
+        // Tray ToggleSession connects when disconnected and stops when active.
+        let connect = state.handle_tray_command(TrayCommand::ToggleSession);
+        assert!(matches!(connect.action, Some(BarAction::Connect { .. })));
+        assert_eq!(state.connection, ConnectionState::Connecting);
+        let stop = state.handle_tray_command(TrayCommand::ToggleSession);
+        assert_eq!(stop.action, Some(BarAction::Disconnect));
+        assert_eq!(state.connection, ConnectionState::Disconnected);
+
+        // Tray ToggleWakeWord toggles wake-word listening on and off.
+        let wake_on = state.handle_tray_command(TrayCommand::ToggleWakeWord);
+        assert_eq!(wake_on.action, Some(BarAction::SetWakeWord(true)));
+        assert!(state.wake_word);
+        let wake_off = state.handle_tray_command(TrayCommand::ToggleWakeWord);
+        assert_eq!(wake_off.action, Some(BarAction::SetWakeWord(false)));
+        assert!(!state.wake_word);
+
+        // Tray Quit always quits regardless of close_to_tray.
+        let quit = state.handle_tray_command(TrayCommand::Quit);
+        assert!(quit.quit);
+        assert_eq!(quit.action, Some(BarAction::Shutdown));
+        Ok(())
     }
 }

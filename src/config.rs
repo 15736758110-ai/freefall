@@ -149,6 +149,8 @@ pub struct ConfigFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bar_theme: Option<BarTheme>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub close_to_tray: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub mic: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mic_device: Option<String>,
@@ -521,6 +523,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let mut cfg = ConfigFile {
             bar_theme: Some(BarTheme::Dark),
+            close_to_tray: Some(true),
             mic: Some(true),
             mic_device: Some("alsa_input.usb-Blue_Yeti-00.mono-fallback".into()),
             system_audio: Some(true),
@@ -694,6 +697,25 @@ mod tests {
         let parsed = ConfigFile::load_from_path(&json_no_ext)?;
         assert_eq!(parsed.bar_theme, Some(BarTheme::Dark));
         assert_eq!(parsed.fps, Some(15.0));
+        Ok(())
+    }
+
+    #[test]
+    fn close_to_tray_round_trips_in_toml_and_json() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let toml_path = dir.path().join("config.toml");
+        let cfg = ConfigFile {
+            close_to_tray: Some(true),
+            ..ConfigFile::default()
+        };
+        cfg.save_to_path(&toml_path)?;
+        let reloaded = ConfigFile::load_from_path(&toml_path)?;
+        assert_eq!(reloaded.close_to_tray, Some(true));
+
+        let json_path = dir.path().join("session.json");
+        std::fs::write(&json_path, r#"{"close_to_tray":false}"#)?;
+        let parsed = ConfigFile::load_from_path(&json_path)?;
+        assert_eq!(parsed.close_to_tray, Some(false));
         Ok(())
     }
 }

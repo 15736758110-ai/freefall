@@ -27,6 +27,8 @@ mod readback;
 mod renderer;
 mod sandbox;
 pub mod session;
+pub mod single_instance;
+pub mod tray;
 pub mod wake;
 #[cfg(target_os = "linux")]
 mod x11_overlay;
