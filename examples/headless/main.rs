@@ -797,7 +797,7 @@ mod linux {
             (x - 5).max(0),
             y.max(0),
             (x + size * (expected.len() as i32 + 1)).min(mask.width() as i32),
-            (y + (1.2 * size as f64).round() as i32).min(mask.height() as i32),
+            (y + 2 * size).min(mask.height() as i32),
         );
         check_text_pixels(&region, expected)
     }
@@ -895,7 +895,7 @@ mod linux {
             "tool": "text1",
             "color": "cyan",
             "size": 28,
-            "points": ["160,250"],
+            "points": ["160,210"],
             "text": "Hello World",
         });
 
@@ -1054,7 +1054,7 @@ mod linux {
             sleep(Duration::from_millis(150)).await;
             let diff = difference_rgb(&desktop.capture()?, &before);
             ensure!(
-                bbox_rgb(&crop_rgb(&diff, 130, 240, 500, 460)).is_none(),
+                bbox_rgb(&crop_rgb(&diff, 130, 200, 500, 460)).is_none(),
                 "Clear left marks"
             );
             replay.close().await?;

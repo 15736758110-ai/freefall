@@ -746,7 +746,7 @@ impl ActionBanner {
                 28.0,
                 self.0.color,
             ) {
-                Ok(chip) => chip,
+                Ok(chip) => Some(chip),
                 Err(e) => {
                     eprintln!("[ACTION] Could not render action banner: {e:#}");
                     None

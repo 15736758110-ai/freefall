@@ -70,7 +70,7 @@ mod linux {
 
     use super::OutputTarget;
     use crate::{
-        ink::{Ink, pixmap_to_bgra},
+        ink::{Ink, pixmap_to_bgra_in_place},
         protocol::Screen,
         renderer::Request,
     };
@@ -461,13 +461,14 @@ mod linux {
             let mut pixmap =
                 Pixmap::new(buf_w, buf_h).context("Failed to allocate overlay buffer")?;
             self.ink.paint(&mut pixmap, w, h)?;
-            let data = pixmap_to_bgra(&pixmap);
+            pixmap_to_bgra_in_place(&mut pixmap);
+            let data = pixmap.data();
             let stride = w * 4;
             let mut file = match env::var_os("XDG_RUNTIME_DIR") {
                 Some(dir) => tempfile::tempfile_in(dir)?,
                 None => tempfile::tempfile()?,
             };
-            file.write_all(&data)?;
+            file.write_all(data)?;
             let q = self.queue.handle();
             let pool = self
                 .shm
@@ -525,6 +526,8 @@ mod linux {
                     ready = socket.readable() => {
                         let mut ready = ready?;
                         match read.read() {
+                            // libwayland can report success on EAGAIN or consume only internal events.
+                            Ok(0) if rustix::io::ioctl_fionread(socket.get_ref())? == 0 => ready.clear_ready(),
                             Ok(_) => {}
                             Err(WaylandError::Io(e)) if e.kind()==ErrorKind::WouldBlock => ready.clear_ready(),
                             Err(e) => return Err(e.into()),
@@ -657,7 +660,7 @@ mod windows_overlay {
     };
 
     use crate::{
-        ink::{Ink, pixmap_to_bgra},
+        ink::{Ink, pixmap_to_bgra_in_place},
         protocol::Screen,
         renderer::Request,
     };
@@ -776,7 +779,8 @@ mod windows_overlay {
             let mut pixmap =
                 Pixmap::new(width, height).context("Failed to allocate overlay buffer")?;
             self.ink.paint(&mut pixmap, w, h)?;
-            let bgra = pixmap_to_bgra(&pixmap);
+            pixmap_to_bgra_in_place(&mut pixmap);
+            let bgra = pixmap.data();
 
             unsafe {
                 let screen_dc = GetDC(ptr::null_mut());

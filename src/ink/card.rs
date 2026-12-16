@@ -1,0 +1,334 @@
+use super::*;
+
+const DESKTOP_WIDTH: i32 = 900;
+
+pub(super) struct Card {
+    anchor: Point,
+    last_input_y: f64,
+    size: f32,
+    pad_y: f32,
+    color: Color,
+    lines: Vec<ShapedLine>,
+    width: f32,
+    placement: Transform,
+    above: Vec<Rect>,
+    erasers: Vec<EraserStroke>,
+}
+
+impl Card {
+    fn pad_x(&self) -> f32 {
+        (self.size * 0.76).round()
+    }
+
+    fn line_height(&self) -> f32 {
+        (self.size * 1.36).ceil().max(self.size + 1.0)
+    }
+
+    fn height(&self, count: usize) -> f32 {
+        self.line_height() * count as f32 + 2.0 * self.pad_y
+    }
+
+    fn total_width(&self) -> f32 {
+        self.width + 2.0 * self.pad_x()
+    }
+
+    fn place(&mut self, w: f32, h: f32) {
+        let width = self.total_width();
+        let height = self.height(self.lines.len()) + shadow_depth(self.size);
+        let room = if self.lines.len() == 1 {
+            (h - self.anchor.1 as f32).max(20.0).min(h)
+        } else {
+            h
+        };
+        let scale = 1.0_f32.min(room / height).min(w / width);
+        let x = (self.anchor.0.round() as f32 - self.pad_x() * scale)
+            .min(w - width * scale)
+            .max(0.0);
+        let y = (self.anchor.1.round() as f32)
+            .min(h - height * scale)
+            .max(0.0);
+        self.placement = Transform::from_translate(x, y).pre_scale(scale, scale);
+    }
+
+    pub(super) fn bounds(&self) -> Rect {
+        let bottom = self.placement.ty
+            + (self.height(self.lines.len()) + shadow_depth(self.size)) * self.placement.sy;
+        let left = self.placement.tx.floor();
+        let top = self.placement.ty.floor();
+        let right = self.right().ceil().max(left + 1.0);
+        let bottom = bottom.ceil().max(top + 1.0);
+        Rect::from_ltrb(left, top, right, bottom).expect("non-empty card bounds")
+    }
+
+    pub(super) fn text_bottom(&self) -> f32 {
+        // Bottom edge of the line box, excluding bottom padding.
+        self.placement.ty + (self.height(self.lines.len()) - self.pad_y) * self.placement.sy
+    }
+
+    fn grazes(&self, bottom: f32) -> bool {
+        let y = self.placement.ty;
+        y < bottom && y + self.pad_y * self.placement.sy >= bottom
+    }
+
+    fn accepts(&self, other: &Self) -> bool {
+        let bottom = self.placement.ty + self.height(self.lines.len()) * self.placement.sy;
+        let next = self.last_input_y + 1.8 * f64::from(self.line_height());
+        self.color == other.color
+            && (self.size - other.size).abs() <= self.size * 0.25
+            && other.anchor.1 > self.last_input_y
+            && other.anchor.1 <= f64::from(bottom).max(next)
+            && self.placement.tx < other.right()
+            && other.placement.tx < self.right()
+    }
+
+    fn right(&self) -> f32 {
+        self.placement.tx + self.total_width() * self.placement.sx
+    }
+
+    pub(super) fn eraser_count(&self) -> usize {
+        self.erasers.len()
+    }
+
+    fn shape(&mut self, text: &str, w: i32, h: i32) -> Result<()> {
+        let available = (w - 2 * self.pad_x() as i32).max(1);
+        let compact_wrap = if w >= DESKTOP_WIDTH {
+            available.min((w as f32 * 0.42) as i32).max(1)
+        } else {
+            available
+        };
+        let mut shaped = shape_lines(
+            text,
+            f64::from(self.size),
+            compact_wrap,
+            Weight::MEDIUM,
+            1.36,
+        )?;
+        // Widen very long standalone replies instead of crushing them into a narrow column.
+        if self.lines.is_empty()
+            && compact_wrap < available
+            && self.height(shaped.lines.len()) + shadow_depth(self.size) > h as f32
+        {
+            shaped = shape_lines(text, f64::from(self.size), available, Weight::MEDIUM, 1.36)?;
+        }
+        self.width = self.width.max(shaped.width);
+        self.lines.extend(shaped.lines);
+        self.place(w as f32, h as f32);
+        Ok(())
+    }
+
+    fn paint_background_only(&self, pixmap: &mut Pixmap, transform: Transform) {
+        let placed = transform.pre_concat(self.placement);
+        let width = self.total_width();
+        let height = self.height(self.lines.len());
+        draw_background(
+            pixmap,
+            placed,
+            width,
+            height,
+            self.size * 1.04,
+            shadow_depth(self.size),
+            self.color.label_background(),
+        );
+        if !self.above.is_empty() {
+            let canvas =
+                Rect::from_xywh(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32).unwrap();
+            let clear = Paint {
+                blend_mode: BlendMode::Clear,
+                anti_alias: false,
+                ..Paint::default()
+            };
+            for above in &self.above {
+                if self.grazes(above.bottom())
+                    && let Some(rect) = above
+                        .transform(transform)
+                        .and_then(|r| r.intersect(&canvas))
+                        .and_then(|r| r.round_out())
+                    && let Some(rect) = Rect::from_xywh(
+                        rect.left() as f32,
+                        rect.top() as f32,
+                        rect.width() as f32,
+                        rect.height() as f32,
+                    )
+                {
+                    pixmap.fill_rect(rect, &clear, Transform::identity(), None);
+                }
+            }
+        }
+    }
+
+    fn paint_inner(&self, pixmap: &mut Pixmap, transform: Transform) -> Result<()> {
+        let placed = transform.pre_concat(self.placement);
+        let width = self.total_width();
+        let height = self.height(self.lines.len());
+        self.paint_background_only(pixmap, transform);
+        draw_shaped_lines(
+            pixmap,
+            placed,
+            &TextLayout {
+                lines: &self.lines,
+                pad_x: self.pad_x(),
+                pad_y: self.pad_y,
+                line_height: self.line_height(),
+                box_w: width,
+                box_h: height,
+                color: self.color,
+            },
+        )?;
+        for eraser in &self.erasers {
+            eraser.apply(pixmap, transform);
+        }
+        Ok(())
+    }
+
+    pub(super) fn paint(&self, pixmap: &mut Pixmap, transform: Transform) -> Result<()> {
+        if self.above.is_empty() && self.erasers.is_empty() {
+            return self.paint_inner(pixmap, transform);
+        }
+        let canvas =
+            Rect::from_xywh(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32).unwrap();
+        let Some(out_bounds) = self
+            .bounds()
+            .transform(transform)
+            .and_then(|r| r.intersect(&canvas))
+            .and_then(|r| r.round_out())
+        else {
+            return Ok(());
+        };
+        let mut scratch = Pixmap::new(out_bounds.width(), out_bounds.height())
+            .context("Failed to allocate card buffer")?;
+        let local = transform.post_translate(-out_bounds.left() as f32, -out_bounds.top() as f32);
+        self.paint_inner(&mut scratch, local)?;
+        pixmap.draw_pixmap(
+            out_bounds.left(),
+            out_bounds.top(),
+            scratch.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
+        Ok(())
+    }
+
+    pub(super) fn erase(&mut self, points: &[Point], eraser: &Eraser) -> Result<EraseOutcome> {
+        let bounds = self.bounds();
+        let radius = eraser.stroke.width / 2.0 + 1.0;
+        let target = bounds
+            .outset(radius, radius)
+            .context("Invalid eraser bounds")?;
+        if !intersects(points, target) {
+            return Ok(EraseOutcome::Missed);
+        }
+        let Some(mut check) = Pixmap::new(bounds.width() as u32, bounds.height() as u32) else {
+            return Ok(EraseOutcome::Missed);
+        };
+        let offset = Transform::from_translate(-bounds.left(), -bounds.top());
+        // The rounded card background encloses all padded glyphs, so alpha coverage matches
+        // without locking the font engine or re-rasterizing text during eraser hit-tests.
+        self.paint_background_only(&mut check, offset);
+        for existing in &self.erasers {
+            existing.apply(&mut check, offset);
+        }
+        if !eraser.erase_region(&mut check, offset) {
+            return Ok(EraseOutcome::Missed);
+        }
+        self.erasers.push(eraser.to_stroke());
+        if empty(&check) {
+            Ok(EraseOutcome::Cleared)
+        } else {
+            Ok(EraseOutcome::Partial)
+        }
+    }
+}
+
+pub(super) fn intersects(points: &[Point], rect: Rect) -> bool {
+    let segment = |(x, y): Point, (u, v): Point| {
+        let (mut enter, mut exit) = (0.0_f64, 1.0_f64);
+        for (start, delta, low, high) in [
+            (x, u - x, rect.left(), rect.right()),
+            (y, v - y, rect.top(), rect.bottom()),
+        ] {
+            let (lo, hi) = (f64::from(low) - start, f64::from(high) - start);
+            if delta == 0.0 {
+                if lo > 0.0 || hi < 0.0 {
+                    return false;
+                }
+            } else {
+                let (a, b) = (lo / delta, hi / delta);
+                enter = enter.max(a.min(b));
+                exit = exit.min(a.max(b));
+            }
+        }
+        enter <= exit
+    };
+    match points {
+        [point] => segment(*point, *point),
+        _ => points.windows(2).any(|p| segment(p[0], p[1])),
+    }
+}
+
+impl Ink {
+    pub(super) fn add_card(
+        &mut self,
+        anchor: Point,
+        size: f64,
+        color: Color,
+        text: &str,
+    ) -> Result<()> {
+        ensure!(!text.trim().is_empty(), "Empty ink text");
+        // Desktop ink uses 720p coordinates for a 1080p reference display.
+        let (size, padding) = if self.width >= DESKTOP_WIDTH {
+            (size * (2.0 / 3.0), 0.5)
+        } else {
+            (size, 0.43)
+        };
+        let size = (size as f32)
+            .min(self.width.min(self.height) as f32 / 2.0)
+            .max(1.0);
+        let mut new = Card {
+            anchor,
+            last_input_y: anchor.1,
+            size,
+            pad_y: (size * padding).round(),
+            color,
+            lines: vec![],
+            width: 0.0,
+            placement: Transform::identity(),
+            above: Vec::new(),
+            erasers: Vec::new(),
+        };
+        new.shape(text, self.width, self.height)?;
+        if self.can_stack
+            && let Some(InkItem::Card(card)) = self.items.last_mut()
+            && card.erasers.is_empty()
+            && card.accepts(&new)
+        {
+            if card.size != size {
+                card.shape(text, self.width, self.height)?;
+            } else {
+                card.width = card.width.max(new.width);
+                card.lines.append(&mut new.lines);
+                card.place(self.width as f32, self.height as f32);
+            }
+            card.last_input_y = anchor.1;
+        } else {
+            for item in &self.items {
+                if let InkItem::Card(card) = item {
+                    let bottom = card.text_bottom();
+                    if new.grazes(bottom) {
+                        let bounds = card.bounds();
+                        if new.placement.tx < bounds.right()
+                            && bounds.left() < new.right()
+                            && let Some(area) =
+                                Rect::from_ltrb(bounds.left(), bounds.top(), bounds.right(), bottom)
+                            && !new.above.contains(&area)
+                        {
+                            new.above.push(area);
+                        }
+                    }
+                }
+            }
+            self.items.push(InkItem::Card(new));
+        }
+        Ok(())
+    }
+}
