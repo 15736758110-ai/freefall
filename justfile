@@ -65,3 +65,19 @@ run-linux-ui port="0": build-native
 # Run a brief Wayland session with input disabled
 run-linux-dry: build-native
     target/release/freefall --mode linux --fps 5 --timeout 15 --prompt "Move the mouse to the center of the screen, do not click anything, then stop."
+
+# Format Android Kotlin code
+android-fmt:
+    nix develop .#android --command bash -c 'cd android && ./gradlew ktlintFormat'
+
+# Run Android formatting, lint, JVM unit tests, and debug APK assembly
+android-check:
+    nix develop .#android --command bash -c 'cd android && ./gradlew ktlintCheck lintDebug testDebugUnitTest assembleDebug'
+
+# Build Android debug APK
+android-build:
+    nix develop .#android --command bash -c 'cd android && ./gradlew assembleDebug'
+
+# Install Android debug APK to a connected ADB device
+android-install *args:
+    nix develop .#android --command bash -c 'cd android && ./gradlew assembleDebug && adb {{args}} install -r app/build/outputs/apk/debug/app-debug.apk'

@@ -10,6 +10,7 @@ Unofficial Linux and Android client for Skydive.
 - `src/backend/` owns capture and input. `src/renderer.rs` keeps Cairo and Pango on a rendering thread. `src/ink.rs` draws on the sandbox or the transparent Wayland layer in `src/overlay.rs`.
 - `docs/protocol.md` records observed service behavior. The Rust acceptance drivers under `examples/` (`headless`, `ui_lifecycle`, `voice` and `replay`) exercise the compiled binaries on private Wayland, Chrome and audio sessions. `examples/replay.rs` is restricted to private headless Sway.
 - `flake.nix`, `justfile` and `.envrc` provide the Nix development shell, package and test recipes. Enter the shell at the checkout root to prepare the patched SCTP crate before calling Cargo.
+- `android/` contains the standalone on-device Kotlin/Compose Android client (`io.github.colonelpanic8.freefall`) using Android WebRTC, Shizuku `UserService` / Portal screen control, ChatGPT device-code login, and a two-window click-through ink + draggable HUD overlay. Run `just android-check` (via `nix develop .#android`) for formatting, fatal Android lint, JVM unit tests, and debug APK assembly.
 
 ## Invariants
 

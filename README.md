@@ -26,7 +26,8 @@
 | **Linux — GNOME** *(Wayland)* | XDG Desktop Portal `ScreenCast` + PipeWire (`restore_token`) | Optional GNOME Shell 45–51 extension (`freefall --install-gnome-extension`) | Combined `RemoteDesktop` + `libei` (EIS) with D-Bus fallback; GNOME Overview & workspace hotkeys | PulseAudio / PipeWire-Pulse (`pacat`) |
 | **Linux — X11** | `xcap` (primary monitor) | X SHAPE 1.1 with a transparent, input-free window | XTest (`enigo`) | PulseAudio / PipeWire-Pulse (`pacat`) |
 | **Windows** *(x86_64)* | `xcap` (primary monitor) | Native Win32 layered window (`WS_EX_LAYERED \| WS_EX_TRANSPARENT`) | `enigo` (SendInput) | Native WASAPI (`cpal`) |
-| **Android** *(ADB)* | `adb exec-out screencap` (540×1200 portrait) | Not available | `adb shell input` (taps, swipes, ASCII text, nav keys) | — |
+| **Android** *(on-device app, [`android/`](android/))* | Shizuku `UserService` (~100 ms) or Portal fallback (~400 ms) | Two-window native overlay: click-through ink, leader callouts & tap ripples + draggable HUD pill & controls card | Shizuku `UiAutomation` / Portal touch, swipe, typing & nav keys | Native Android WebRTC (`microphone` FGS) + dictation |
+| **Android** *(PC via ADB)* | `adb exec-out screencap` (540×1200 portrait) | Not available | `adb shell input` (taps, swipes, ASCII text, nav keys) | — |
 | **Sandbox** *(default)* | Built-in synthetic two-button desktop (pure Rust) | Rendered directly into the sandbox stream | Virtual pointer, keyboard, and buttons | Optional |
 
 ### Platform notes
@@ -37,7 +38,8 @@
 - **KDE Plasma & GNOME permissions:** Portal sessions save a single-use `restore_token` under `$XDG_STATE_HOME/freefall/` (mode `0600`) so subsequent connections skip repeating the share dialog.
 - **KDE Plasma & GNOME input transport:** Input prefers `libei` (EIS). Because `ConnectToEIS` makes a portal session EIS-only, freefall reopens the session for RemoteDesktop D-Bus input when EIS cannot provide the granted devices. Freefall only uses pointer and keyboard capabilities you grant. A view-only session can still show ink. Denied input never falls back to `ydotool`, `wtype`, or desktop shortcuts. Pass `--portal-input dbus`, set `portal_input = "dbus"` in `config.toml` (or **Settings → General → Portal input** in `--bar`; legacy `session.json` also works) to skip EIS, or `--portal-input eis` to fail instead of falling back.
 - **Linux modifiers:** Skydive's `cmd` maps to `Super` on Linux, while `Ctrl` remains the application shortcut modifier.
-- **Android:** Verified on a fresh Android 16 emulator (Settings search, scrolling, drag gestures); physical devices remain untested. Set `ANDROID_SERIAL` to the intended device from `adb devices` before running:
+- **Android (on-device app):** A standalone Kotlin/Compose Android app lives under [`android/`](android/) (`io.github.colonelpanic8.freefall`), published to the self-hosted F-Droid repository at `https://colonelpanic8.github.io/freefall/fdroid/repo` and attached to GitHub Releases as `freefall.apk`. Build and test locally with `just android-check`, or install via `just android-install`. Sign in with ChatGPT device-code login, allow Shizuku (or configure local Portal), and grant "Display over other apps" for the click-through ink overlay and draggable Freefall HUD pill (long-press the bead or pill for live controls).
+- **Android (PC via ADB):** Verified on a fresh Android 16 emulator (Settings search, scrolling, drag gestures); physical devices remain untested. Set `ANDROID_SERIAL` to the intended device from `adb devices` before running:
   ```sh
   ANDROID_SERIAL=emulator-5554 freefall --mode android --interactive --timeout 60
   ```

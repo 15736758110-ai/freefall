@@ -1,0 +1,3 @@
+Freefall connects your Android phone directly to OpenAI Skydive over WebRTC.
+
+Share your screen and live microphone from any app using Shizuku or local Portal. View click-through ink drawings, edge-avoiding callout cards, and animated tap/swipe feedback, and control reasoning effort, mute, drawing visibility, and session stop from a compact draggable floating HUD pill.

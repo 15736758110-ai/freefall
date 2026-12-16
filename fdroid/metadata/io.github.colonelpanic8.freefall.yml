@@ -1,0 +1,14 @@
+Categories:
+  - System
+License: MIT
+AuthorName: Ivan Malison
+SourceCode: https://github.com/colonelpanic8/freefall
+IssueTracker: https://github.com/colonelpanic8/freefall/issues
+
+AutoName: Freefall
+Summary: Lightweight Android WebRTC client for OpenAI Skydive
+Description: |-
+  Freefall connects your Android phone directly to OpenAI Skydive over WebRTC.
+  Stream your screen and microphone over any app, see click-through ink
+  annotations, smart callout cards, and animated tap/swipe feedback, and
+  control the session from a draggable floating HUD pill.
