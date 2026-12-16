@@ -10,7 +10,6 @@ Categories=Utility;
 Keywords=skydive;webrtc;overlay;screen;assistant;
 StartupNotify=true
 StartupWMClass=freefall-bar
-SingleMainWindow=true
 Actions=demo;
 
 [Desktop Action demo]

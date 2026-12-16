@@ -5,7 +5,7 @@
 //! independently. When a second matching `--bar` process launches, it signals the
 //! existing bar to show and focus its window and exits cleanly.
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -149,7 +149,7 @@ fn paths_equal(a: &Path, b: &Path) -> bool {
 /// Resolve the Linux/Unix runtime directory for single-instance lock & socket files.
 /// Prefers `$XDG_RUNTIME_DIR/freefall` when `XDG_RUNTIME_DIR` is set and absolute,
 /// falling back to `<temp_dir>/freefall-<uid>`.
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 pub(crate) fn unix_runtime_dir_from(
     xdg_runtime_dir: Option<&OsStr>,
     temp_dir: &Path,
@@ -469,7 +469,7 @@ mod unix_impl {
 #[cfg(windows)]
 mod windows_impl {
     use std::fs::OpenOptions;
-    use std::io::{Read, Write};
+    use std::io::{ErrorKind, Read, Write};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -555,6 +555,7 @@ mod windows_impl {
                         )
                         .await;
                         let _ = pipe.flush().await;
+                        drop(pipe);
                         on_activate();
                     });
                 }
@@ -631,11 +632,41 @@ mod windows_impl {
         }
 
         let _entered = runtime.enter();
-        let initial_pipe = ServerOptions::new()
-            .first_pipe_instance(true)
-            .reject_remote_clients(true)
-            .create(&pipe_name)
-            .with_context(|| format!("Creating single-instance activation pipe {pipe_name}"))?;
+        let initial_pipe = {
+            let mut last_err = None;
+            let mut created = None;
+            for attempt in 0..20 {
+                match ServerOptions::new()
+                    .first_pipe_instance(true)
+                    .reject_remote_clients(true)
+                    .create(&pipe_name)
+                {
+                    Ok(pipe) => {
+                        created = Some(pipe);
+                        break;
+                    }
+                    Err(e) if e.kind() == ErrorKind::PermissionDenied && attempt + 1 < 20 => {
+                        last_err = Some(e);
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            match created {
+                Some(pipe) => pipe,
+                None => {
+                    return Err(last_err.unwrap_or_else(|| {
+                        std::io::Error::new(ErrorKind::PermissionDenied, "pipe creation failed")
+                    }))
+                    .with_context(|| {
+                        format!("Creating single-instance activation pipe {pipe_name}")
+                    });
+                }
+            }
+        };
 
         Ok(AcquireOutcome::Primary(InstanceGuard {
             inner: WindowsGuard {
@@ -697,6 +728,7 @@ mod tests {
         assert_eq!(key_a, key_a_rel);
     }
 
+    #[cfg(unix)]
     #[test]
     fn unix_runtime_dir_prefers_absolute_xdg_and_falls_back() {
         let tmp = Path::new("/tmp");
@@ -811,6 +843,8 @@ mod tests {
         assert_eq!(activations.load(Ordering::SeqCst), 1);
 
         drop(guard);
+        // Let the aborted listener task drop its NamedPipeServer on this single-threaded runtime.
+        tokio::time::sleep(Duration::from_millis(20)).await;
         let reacquired = windows_impl::acquire_with_key(&key, &runtime)?;
         assert!(matches!(reacquired, AcquireOutcome::Primary(_)));
         Ok(())
