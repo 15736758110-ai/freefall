@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.8.1" date="2026-12-16">
+      <description>
+        <p>Fixed Hyprland cursor warping and virtual-pointer click alignment across hyprlang, Lua-config, and multi-monitor setups.</p>
+      </description>
+    </release>
     <release version="0.8.0" date="2026-12-16">
       <description>
         <p>Added named desktop account profiles for native ChatGPT sign-in on Linux and Windows (--account and Settings → Account) and opt-in inactivity auto-disconnect for native bar sessions (--idle-timeout).</p>

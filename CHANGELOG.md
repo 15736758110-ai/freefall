@@ -2,6 +2,11 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.8.1]
+
+### Fixed
+- Fixed Hyprland pointer clicks on hyprlang and Lua configs: detect `hyprctl dispatch` success strictly on `"ok"` (falling back to `movecursor` on hyprlang while preserving Lua `hl.dsp.*` dispatchers and diagnostics) and sync output-scoped `zwlr_virtual_pointer_v1` motion with seat cursor warps across single- and multi-monitor setups.
+
 ## [0.8.0]
 
 ### Added
