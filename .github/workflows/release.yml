@@ -83,6 +83,9 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -139,8 +142,8 @@ jobs:
         env:
           PIPEWIRE_VERSION: "1.0.5"
           PIPEWIRE_SHA256: c5a5de26d684a1a84060ad7b6131654fb2835e03fccad85059be92f8e3ffe993
-          PREFIX: ${{ runner.temp }}/pipewire
         run: |
+          PREFIX="${RUNNER_TEMP}/pipewire"
           if [[ ! -f "${PREFIX}/lib/pkgconfig/libpipewire-0.3.pc" ]]; then
             SRC="${RUNNER_TEMP}/pipewire-src"
             mkdir -p "${SRC}"
@@ -443,21 +446,6 @@ jobs:
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6.3.0
-
-      - name: Cache Android SDK 37
-        id: android-sdk-cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            /usr/local/lib/android/sdk/platforms/android-37*
-            /usr/local/lib/android/sdk/build-tools/37.0.0
-            /usr/local/lib/android/sdk/licenses
-          key: android-sdk-${{ runner.os }}-37.1-37.0.0
-
-      - name: Accept Android SDK licenses
-        if: steps.android-sdk-cache.outputs.cache-hit != 'true'
-        run: |
-          { yes || true; } | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
 
       - name: Configure release signing
         env:

@@ -263,21 +263,6 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6.3.0
 
-      - name: Cache Android SDK 37
-        id: android-sdk-cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            /usr/local/lib/android/sdk/platforms/android-37*
-            /usr/local/lib/android/sdk/build-tools/37.0.0
-            /usr/local/lib/android/sdk/licenses
-          key: android-sdk-${{ runner.os }}-37.1-37.0.0
-
-      - name: Accept Android SDK licenses
-        if: steps.android-sdk-cache.outputs.cache-hit != 'true'
-        run: |
-          { yes || true; } | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
-
       - name: Format check, lint, unit tests, and debug APK
         working-directory: android
         run: ./gradlew --no-daemon ktlintCheck lintDebug testDebugUnitTest assembleDebug
