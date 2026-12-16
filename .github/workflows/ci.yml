@@ -15,18 +15,108 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Detect changes & fast checks
+    runs-on: ubuntu-24.04
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      android: ${{ steps.filter.outputs.android }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed paths
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          BASE=""
+          if [[ "${EVENT_NAME}" == "pull_request" && -n "${PR_BASE_SHA}" ]]; then
+            if git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              BASE="${PR_BASE_SHA}"
+            fi
+          elif [[ "${EVENT_NAME}" == "push" && -n "${PUSH_BEFORE_SHA}" && "${PUSH_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]]; then
+            if git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+              BASE="${PUSH_BEFORE_SHA}"
+            fi
+          fi
+
+          if [[ -z "${BASE}" ]]; then
+            echo "No valid base commit; running all jobs."
+            {
+              echo "rust=true"
+              echo "android=true"
+            } >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+            FILES="$(git diff --name-only "${BASE}...${HEAD_SHA}")"
+          else
+            FILES="$(git diff --name-only "${BASE}..${HEAD_SHA}")"
+          fi
+
+          echo "Changed files:"
+          printf '%s\n' "${FILES}"
+
+          RUST=false
+          ANDROID=false
+          while IFS= read -r path; do
+            [[ -z "${path}" ]] && continue
+            if [[ "${path}" =~ ^(android/|scripts/android/|\.github/workflows/ci\.yml$) ]]; then
+              ANDROID=true
+            fi
+            if [[ ! "${path}" =~ ^(android/|fastlane/|fdroid/|docs/|scripts/android/|scripts/fdroid/|CHANGELOG\.md$|README\.md$|LICENSE$|\.github/workflows/(fdroid-repo|release)\.yml$) ]]; then
+              RUST=true
+            fi
+          done <<< "${FILES}"
+
+          {
+            echo "rust=${RUST}"
+            echo "android=${ANDROID}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Check fastlane changelogs, landing page, and packaging scripts
+        run: |
+          python3 scripts/fdroid/changelogs.py --check
+          python3 scripts/fdroid/test_landing_page.py
+          bash -n packaging/build-appimage.sh packaging/aur/render-pkgbuild.sh scripts/prepare-deps.sh scripts/android/build-release.sh
+          python3 -m py_compile scripts/check-windows-imports.py packaging/windows/render-manifests.py
+          TMP="$(mktemp -d)"
+          trap 'rm -rf "${TMP}"' EXIT
+          ./packaging/aur/render-pkgbuild.sh v0.3.1 "$(printf '0%.0s' {1..64})" "${TMP}/aur"
+          python3 packaging/windows/render-manifests.py \
+            --tag v0.3.1 \
+            --zip-sha256 "$(printf '0%.0s' {1..64})" \
+            --installer-sha256 "$(printf '1%.0s' {1..64})" \
+            --scoop-out "${TMP}/freefall.json" \
+            --winget-dir "${TMP}/winget"
+          python3 -c 'import json, pathlib, sys; json.loads(pathlib.Path(sys.argv[1]).read_text())' "${TMP}/freefall.json"
+
   rust:
     name: Rust check, test & build (Linux)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install system dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+          NEEDRESTART_SUSPEND: "1"
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/microsoft*.sources
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            -o Dpkg::Options::=--force-unsafe-io \
             build-essential \
             nasm \
             patch \
@@ -54,42 +144,39 @@ jobs:
           components: rustfmt, clippy
 
       - name: Prepare patched webrtc-sctp dependency
-        run: ./scripts/prepare-deps.sh
+        run: |
+          SCTP_DIR="${HOME}/.cache/freefall-deps/webrtc-sctp"
+          ./scripts/prepare-deps.sh --dest "${SCTP_DIR}"
+          CARGO_CFG_DIR="${CARGO_HOME:-${HOME}/.cargo}"
+          mkdir -p "${CARGO_CFG_DIR}"
+          printf '[patch.crates-io]\nwebrtc-sctp = { path = "%s" }\n' "${SCTP_DIR}" > "${CARGO_CFG_DIR}/config.toml"
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-ubuntu24-release-${{ hashFiles('reserve-stream-zero.patch') }}
 
       - name: Check formatting
         run: cargo fmt --all --check
 
       - name: Run clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
+        run: cargo clippy --release --locked --all-targets -- -D warnings
 
       - name: Run tests
-        run: cargo test --locked
+        run: cargo test --release --locked
 
       - name: Build release binaries
         run: cargo build --release --locked --bins
 
-      - name: Validate packaging metadata and scripts
+      - name: Validate desktop and AppStream metadata
         run: |
           desktop-file-validate packaging/freefall.desktop
           appstreamcli validate --no-net packaging/io.github.colonelpanic8.freefall.appdata.xml
-          bash -n packaging/build-appimage.sh packaging/aur/render-pkgbuild.sh
-          python3 -m py_compile scripts/check-windows-imports.py packaging/windows/render-manifests.py
-          TMP="$(mktemp -d)"
-          trap 'rm -rf "${TMP}"' EXIT
-          ./packaging/aur/render-pkgbuild.sh v0.3.1 "$(printf '0%.0s' {1..64})" "${TMP}/aur"
-          python3 packaging/windows/render-manifests.py \
-            --tag v0.3.1 \
-            --zip-sha256 "$(printf '0%.0s' {1..64})" \
-            --installer-sha256 "$(printf '1%.0s' {1..64})" \
-            --scoop-out "${TMP}/freefall.json" \
-            --winget-dir "${TMP}/winget"
-          python3 -c 'import json, pathlib, sys; json.loads(pathlib.Path(sys.argv[1]).read_text())' "${TMP}/freefall.json"
 
   rust-windows:
     name: Rust check, test & build (Windows)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
     env:
       CMAKE_POLICY_VERSION_MINIMUM: "3.5"
@@ -111,14 +198,22 @@ jobs:
 
       - name: Prepare patched webrtc-sctp dependency
         shell: pwsh
-        run: pwsh -File scripts/prepare-deps.ps1
+        run: |
+          $sctpDir = Join-Path $env:USERPROFILE ".cache\freefall-deps\webrtc-sctp"
+          pwsh -File scripts/prepare-deps.ps1 -Dest $sctpDir
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          New-Item -ItemType Directory -Force $cargoHome | Out-Null
+          $cfg = "[patch.crates-io]`nwebrtc-sctp = { path = '$sctpDir' }`n"
+          [System.IO.File]::WriteAllText((Join-Path $cargoHome "config.toml"), $cfg, [System.Text.UTF8Encoding]::new($false))
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release-${{ hashFiles('reserve-stream-zero.patch') }}
 
       - name: Run clippy
         shell: pwsh
-        run: cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+        run: cargo clippy --release --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
 
       - name: Run tests
         shell: pwsh
@@ -151,32 +246,37 @@ jobs:
 
   android:
     name: Android format, lint, test & debug build
+    needs: changes
+    if: needs.changes.outputs.android == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Validate Gradle wrapper
-        uses: gradle/actions/wrapper-validation@v6.3.0
-
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
-          cache: gradle
-          cache-dependency-path: android/gradle/libs.versions.toml
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6.3.0
+
+      - name: Cache Android SDK 37
+        id: android-sdk-cache
+        uses: actions/cache@v4
         with:
-          packages: ""
+          path: |
+            /usr/local/lib/android/sdk/platforms/android-37*
+            /usr/local/lib/android/sdk/build-tools/37.0.0
+            /usr/local/lib/android/sdk/licenses
+          key: android-sdk-${{ runner.os }}-37.1-37.0.0
 
-      - name: Check fastlane changelogs and download page
+      - name: Accept Android SDK licenses
+        if: steps.android-sdk-cache.outputs.cache-hit != 'true'
         run: |
-          python3 scripts/fdroid/changelogs.py --check
-          python3 scripts/fdroid/test_landing_page.py
+          { yes || true; } | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
 
       - name: Format check, lint, unit tests, and debug APK
         working-directory: android

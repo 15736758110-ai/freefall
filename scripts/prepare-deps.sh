@@ -11,22 +11,23 @@ readonly CRATE_URL="https://static.crates.io/crates/${CRATE_NAME}/${CRATE_NAME}-
 readonly CRATE_SHA256="63663ed573f60ef26e6cf9e6ccf0f1350daba1ec0e9fc13f9b552159ceec8f9a"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DEPS_DIR="${ROOT_DIR}/.deps"
-DEST_DIR="${DEPS_DIR}/${CRATE_NAME}"
+DEST_DIR="${ROOT_DIR}/.deps/${CRATE_NAME}"
 PATCH_FILE="${ROOT_DIR}/reserve-stream-zero.patch"
 
 FORCE=0
 
 usage() {
   cat <<EOF
-Usage: $(basename "$0") [--force]
+Usage: $(basename "$0") [--force] [--dest <dir>]
 
 Download ${CRATE_NAME} ${CRATE_VERSION}, verify its SHA-256 checksum, extract it
-into .deps/${CRATE_NAME}, and apply reserve-stream-zero.patch.
+into .deps/${CRATE_NAME} (or --dest), apply reserve-stream-zero.patch, and
+normalize file timestamps deterministically for Cargo caching.
 
 Options:
-  -f, --force   Recreate .deps/${CRATE_NAME} even if it is already patched.
-  -h, --help    Show this help message.
+  -f, --force       Recreate the destination even if it is already patched.
+  -d, --dest <dir>  Write the patched crate into <dir> instead of .deps/${CRATE_NAME}.
+  -h, --help        Show this help message.
 EOF
 }
 
@@ -35,6 +36,15 @@ while [[ $# -gt 0 ]]; do
     -f|--force)
       FORCE=1
       shift
+      ;;
+    -d|--dest)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "error: --dest requires a directory path" >&2
+        usage >&2
+        exit 2
+      fi
+      DEST_DIR="$2"
+      shift 2
       ;;
     -h|--help)
       usage
@@ -63,6 +73,37 @@ sha256_file() {
   else
     echo "error: neither sha256sum nor shasum is installed" >&2
     exit 1
+  fi
+}
+
+sha256_string() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    printf '%s' "$1" | sha256sum | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    printf '%s' "$1" | shasum -a 256 | awk '{print $1}'
+  else
+    echo "error: neither sha256sum nor shasum is installed" >&2
+    exit 1
+  fi
+}
+
+deterministic_epoch() {
+  local patch_sha combined_sha hex_prefix
+  patch_sha="$(sha256_file "${PATCH_FILE}")"
+  combined_sha="$(sha256_string "${CRATE_SHA256}:${patch_sha}")"
+  hex_prefix="${combined_sha:0:6}"
+  printf '%d\n' $((1700000000 + (16#${hex_prefix} % 10000000)))
+}
+
+normalize_mtimes() {
+  local target_dir="$1"
+  local epoch="$2"
+  if touch -d "@${epoch}" "${target_dir}" 2>/dev/null; then
+    find "${target_dir}" -exec touch -d "@${epoch}" {} +
+  else
+    local stamp
+    stamp="$(TZ=UTC date -r "${epoch}" +%Y%m%d%H%M.%S)"
+    find "${target_dir}" -exec touch -t "${stamp}" {} +
   fi
 }
 
@@ -118,8 +159,9 @@ fi
 echo "Applying $(basename "${PATCH_FILE}")..."
 patch -d "${EXTRACTED_DIR}" -p1 --batch < "${PATCH_FILE}"
 
-mkdir -p "${DEPS_DIR}"
+mkdir -p "$(dirname "${DEST_DIR}")"
 rm -rf "${DEST_DIR}"
 mv "${EXTRACTED_DIR}" "${DEST_DIR}"
+normalize_mtimes "${DEST_DIR}" "$(deterministic_epoch)"
 
 echo "Prepared ${DEST_DIR} (${CRATE_NAME} ${CRATE_VERSION})."

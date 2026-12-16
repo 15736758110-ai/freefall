@@ -78,20 +78,32 @@ jobs:
     name: Build and package Linux x86_64
     needs: metadata
     if: needs.metadata.outputs.build == 'true'
-    # The oldest supported runner keeps the required glibc low for every package.
-    runs-on: ubuntu-22.04
+    # Build inside an Ubuntu 22.04 container on ubuntu-24.04 so binaries stay
+    # compatible with glibc 2.35 without waiting on deprecated ubuntu-22.04 VMs.
+    runs-on: ubuntu-24.04
+    container:
+      image: ubuntu:22.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install system dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            -o Dpkg::Options::=--force-unsafe-io \
             build-essential \
+            ca-certificates \
+            curl \
+            file \
             nasm \
             patch \
             pkg-config \
+            python3 \
+            xz-utils \
+            zstd \
             libclang-dev \
             libopus-dev \
             libdbus-1-dev \
@@ -114,6 +126,12 @@ jobs:
             appstream \
             rpm
 
+      - name: Cache PipeWire headers and library
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/pipewire
+          key: pipewire-1.0.5-ubuntu-22.04
+
       # The pipewire crates need newer headers than Ubuntu 22.04 ships. Freefall
       # only calls functions that 0.3.48 already provides, so the binaries still
       # run against older host libraries.
@@ -123,18 +141,20 @@ jobs:
           PIPEWIRE_SHA256: c5a5de26d684a1a84060ad7b6131654fb2835e03fccad85059be92f8e3ffe993
           PREFIX: ${{ runner.temp }}/pipewire
         run: |
-          SRC="${RUNNER_TEMP}/pipewire-src"
-          mkdir -p "${SRC}"
-          curl -fsSL -o "${SRC}.tar.gz" \
-            "https://gitlab.freedesktop.org/pipewire/pipewire/-/archive/${PIPEWIRE_VERSION}/pipewire-${PIPEWIRE_VERSION}.tar.gz"
-          echo "${PIPEWIRE_SHA256}  ${SRC}.tar.gz" | sha256sum -c -
-          tar -C "${SRC}" --strip-components=1 -xzf "${SRC}.tar.gz"
-          meson setup "${SRC}/build" "${SRC}" --prefix="${PREFIX}" --libdir=lib \
-            --auto-features=disabled -Dsession-managers=[] \
-            -Dexamples=disabled -Dtests=disabled -Dinstalled_tests=disabled \
-            -Dflatpak=disabled -Dpipewire-jack=disabled -Dpipewire-v4l2=disabled \
-            -Dsystemd-user-service=disabled
-          ninja -C "${SRC}/build" install
+          if [[ ! -f "${PREFIX}/lib/pkgconfig/libpipewire-0.3.pc" ]]; then
+            SRC="${RUNNER_TEMP}/pipewire-src"
+            mkdir -p "${SRC}"
+            curl -fsSL -o "${SRC}.tar.gz" \
+              "https://gitlab.freedesktop.org/pipewire/pipewire/-/archive/${PIPEWIRE_VERSION}/pipewire-${PIPEWIRE_VERSION}.tar.gz"
+            echo "${PIPEWIRE_SHA256}  ${SRC}.tar.gz" | sha256sum -c -
+            tar -C "${SRC}" --strip-components=1 -xzf "${SRC}.tar.gz"
+            meson setup "${SRC}/build" "${SRC}" --prefix="${PREFIX}" --libdir=lib \
+              --auto-features=disabled -Dsession-managers=[] \
+              -Dexamples=disabled -Dtests=disabled -Dinstalled_tests=disabled \
+              -Dflatpak=disabled -Dpipewire-jack=disabled -Dpipewire-v4l2=disabled \
+              -Dsystemd-user-service=disabled
+            ninja -C "${SRC}/build" install
+          fi
           echo "PKG_CONFIG_PATH=${PREFIX}/lib/pkgconfig" >> "${GITHUB_ENV}"
           echo "LD_LIBRARY_PATH=${PREFIX}/lib" >> "${GITHUB_ENV}"
 
@@ -147,14 +167,22 @@ jobs:
         run: |
           NFPM_VERSION="2.49.2"
           curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz" \
-            | sudo tar -C /usr/local/bin -xz nfpm
+            | tar -C /usr/local/bin -xz nfpm
           nfpm --version
 
       - name: Prepare patched webrtc-sctp dependency
-        run: ./scripts/prepare-deps.sh
+        run: |
+          SCTP_DIR="${HOME}/.cache/freefall-deps/webrtc-sctp"
+          ./scripts/prepare-deps.sh --dest "${SCTP_DIR}"
+          CARGO_CFG_DIR="${CARGO_HOME:-${HOME}/.cargo}"
+          mkdir -p "${CARGO_CFG_DIR}"
+          printf '[patch.crates-io]\nwebrtc-sctp = { path = "%s" }\n' "${SCTP_DIR}" > "${CARGO_CFG_DIR}/config.toml"
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-ubuntu22-release-${{ hashFiles('reserve-stream-zero.patch') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build release binaries
         run: cargo build --release --locked --bins --target x86_64-unknown-linux-gnu
@@ -257,10 +285,19 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - name: Prepare patched webrtc-sctp dependency
-        run: pwsh -File scripts/prepare-deps.ps1
+        run: |
+          $sctpDir = Join-Path $env:USERPROFILE ".cache\freefall-deps\webrtc-sctp"
+          pwsh -File scripts/prepare-deps.ps1 -Dest $sctpDir
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+          New-Item -ItemType Directory -Force $cargoHome | Out-Null
+          $cfg = "[patch.crates-io]`nwebrtc-sctp = { path = '$sctpDir' }`n"
+          [System.IO.File]::WriteAllText((Join-Path $cargoHome "config.toml"), $cfg, [System.Text.UTF8Encoding]::new($false))
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release-${{ hashFiles('reserve-stream-zero.patch') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build release binaries
         run: cargo build --release --locked --target x86_64-pc-windows-msvc --bin freefall --bin freefall-rtc
@@ -398,21 +435,29 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Validate Gradle wrapper
-        uses: gradle/actions/wrapper-validation@v6.3.0
-
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
-          cache: gradle
-          cache-dependency-path: android/gradle/libs.versions.toml
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6.3.0
+
+      - name: Cache Android SDK 37
+        id: android-sdk-cache
+        uses: actions/cache@v4
         with:
-          packages: ""
+          path: |
+            /usr/local/lib/android/sdk/platforms/android-37*
+            /usr/local/lib/android/sdk/build-tools/37.0.0
+            /usr/local/lib/android/sdk/licenses
+          key: android-sdk-${{ runner.os }}-37.1-37.0.0
+
+      - name: Accept Android SDK licenses
+        if: steps.android-sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          { yes || true; } | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
 
       - name: Configure release signing
         env:

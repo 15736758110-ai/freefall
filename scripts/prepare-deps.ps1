@@ -4,7 +4,8 @@
 Download and patch .deps/webrtc-sctp for Cargo builds on Windows.
 #>
 param(
-    [switch]$Force
+    [switch]$Force,
+    [string]$Dest
 )
 
 $ErrorActionPreference = 'Stop'
@@ -16,8 +17,8 @@ $CrateUrl = "https://static.crates.io/crates/$CrateName/$CrateName-$CrateVersion
 $CrateSha256 = '63663ed573f60ef26e6cf9e6ccf0f1350daba1ec0e9fc13f9b552159ceec8f9a'
 
 $RootDir = Split-Path -Parent $PSScriptRoot
-$DepsDir = Join-Path $RootDir '.deps'
-$DestDir = Join-Path $DepsDir $CrateName
+$DestDir = if ($Dest) { $Dest } else { Join-Path (Join-Path $RootDir '.deps') $CrateName }
+$DepsDir = Split-Path -Parent $DestDir
 $PatchFile = Join-Path $RootDir 'reserve-stream-zero.patch'
 
 if (-not (Test-Path $PatchFile)) {
@@ -61,6 +62,32 @@ function Write-NormalizedPatch([string]$SourcePath, [string]$DestPath) {
     }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($DestPath, ($out -join "`n") + "`n", $utf8NoBom)
+}
+
+function Get-DeterministicTimestampUtc([string]$CrateSha, [string]$PatchPath) {
+    $patchSha = (Get-FileHash -Algorithm SHA256 -Path $PatchPath).Hash.ToLowerInvariant()
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes("${CrateSha}:${patchSha}")
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hashBytes = $sha.ComputeHash($bytes)
+    } finally {
+        $sha.Dispose()
+    }
+    $combinedHex = -join ($hashBytes | ForEach-Object { $_.ToString('x2') })
+    $offset = [Convert]::ToInt64($combinedHex.Substring(0, 6), 16) % 10000000
+    $epoch = 1700000000 + $offset
+    return [DateTimeOffset]::FromUnixTimeSeconds($epoch).UtcDateTime
+}
+
+function Set-DeterministicMtimes([string]$TargetDir, [DateTime]$StampUtc) {
+    Get-ChildItem -LiteralPath $TargetDir -Recurse -Force | ForEach-Object {
+        if ($_.PSIsContainer) {
+            [System.IO.Directory]::SetLastWriteTimeUtc($_.FullName, $StampUtc)
+        } else {
+            [System.IO.File]::SetLastWriteTimeUtc($_.FullName, $StampUtc)
+        }
+    }
+    [System.IO.Directory]::SetLastWriteTimeUtc($TargetDir, $StampUtc)
 }
 
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("freefall-prepare-deps-" + [System.Guid]::NewGuid().ToString('N'))
@@ -127,6 +154,8 @@ try {
         Remove-Item -Recurse -Force $DestDir
     }
     Move-Item -Path $ExtractedDir -Destination $DestDir
+    $StampUtc = Get-DeterministicTimestampUtc -CrateSha $CrateSha256 -PatchPath $NormalizedPatch
+    Set-DeterministicMtimes -TargetDir $DestDir -StampUtc $StampUtc
     Write-Host "Prepared $DestDir ($CrateName $CrateVersion)."
 } finally {
     if (Test-Path $TmpDir) {
