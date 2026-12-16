@@ -130,6 +130,31 @@ class SkydiveAgentTest {
             assertEquals("Tap the gear icon", (peer.drawn.single() as SkydiveInk.Mark).label)
         }
 
+    @Test
+    fun `local @ff zoom executes pinch, requires fresh frame, and rejects malformed @ff without typing`() =
+        runTest {
+            peer.supportsPinch = true
+            peer.execute = { peer.frameAfterInput = false }
+            peer.batch(
+                ready("z1", """"type":"computer.text","text":"@ff zoom in 250,500""""),
+                ready("z2", """"type":"computer.text","text":"@ff zoom in""""),
+            )
+            peer.batch(ready("z3", """"type":"computer.text","text":"@ff zoom out""""))
+            val result = async { agent.run("Zoom in on the map") {} }
+            runCurrent()
+            assertEquals(1, peer.inputs.size)
+            assertEquals("pinch", peer.inputs.single().method)
+            assertTrue(peer.visuals.single() is InputVisual.Pinch)
+            peer.frameAfterInput = true
+            peer.batch(ready("bad", """"type":"computer.text","text":"@ff bogus""""))
+            peer.batch(done)
+            val ended = result.await()
+            assertEquals(SessionOutcome.COMPLETED, ended.outcome)
+            assertEquals(listOf("succeeded", "failed", "failed", "failed", "succeeded"), peer.statuses())
+            assertEquals(1, peer.inputs.size)
+            assertEquals("pinch", ended.steps.first().kind)
+        }
+
     private fun ready(
         id: String,
         command: String,
@@ -138,6 +163,7 @@ class SkydiveAgentTest {
 
     private class FakePeer : SkydiveSession {
         override val backend = "fixture"
+        override var supportsPinch = false
         override var streamProblem: String? = null
         override var visibleSinceMillis: Long? = 0L
         override var frameAfterInput = true

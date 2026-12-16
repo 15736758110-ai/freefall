@@ -52,6 +52,20 @@ class SkydiveSignalingTest {
                 .contains("\"ink\""),
         )
         assertTrue(session.str("context").orEmpty().contains(SkydivePrompts.LIVE_IN_APP))
+        assertFalse(session.str("context").orEmpty().contains("@ff zoom in"))
+    }
+
+    @Test
+    fun `pinch-capable routes advertise @ff zoom commands without contradicting computer text`() {
+        val access = SubscriptionAccess { error("No network") }
+        val signaling = SkydiveSignaling(access, "low", replies = SkydiveSignaling.Replies.OVERLAY)
+        val session =
+            signaling.payload("offer", "", SkydiveDisplay(640, 1152, 1080, 1920), supportsPinch = true).getValue("session").jsonObject
+        val context = session.str("context").orEmpty()
+        assertTrue(context.contains("@ff zoom in"))
+        assertTrue(context.contains("@ff zoom out"))
+        assertTrue(context.contains("Use computer.text only for typing into an app or sending a @ff command."))
+        assertFalse(context.contains("Use computer.text only for typing into an app."))
     }
 
     @Test
@@ -84,8 +98,8 @@ class SkydiveSignalingTest {
                     }.build()
             val signaling = SkydiveSignaling(SubscriptionAccess(tokens), "low", client)
             val display = SkydiveDisplay(640, 1152, 1080, 1920)
-            assertEquals("answer", signaling.answer("offer", "Open Clock", display))
-            val problem = runCatching { signaling.answer("another", "Stop", display) }.exceptionOrNull()
+            assertEquals("answer", signaling.answer("offer", "Open Clock", display, supportsPinch = false))
+            val problem = runCatching { signaling.answer("another", "Stop", display, supportsPinch = false) }.exceptionOrNull()
             assertTrue(problem is SkydiveFailure && problem.message.orEmpty().contains("403"))
             assertFalse(problem.toString().contains("secret"))
             assertEquals(2, bodies.size)

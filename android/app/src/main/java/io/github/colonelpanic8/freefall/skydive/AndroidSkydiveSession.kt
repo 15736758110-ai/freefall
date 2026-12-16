@@ -50,6 +50,7 @@ internal class ScreenRoute(
         val png = transport.screenshot()
         ScreenFrame.scaled(checkNotNull(BitmapFactory.decodeByteArray(png, 0, png.size)))
     },
+    val supportsPinch: Boolean = false,
 )
 
 internal class AndroidSkydiveSession(
@@ -89,6 +90,7 @@ internal class AndroidSkydiveSession(
     @Volatile override var streamProblem: String? = null
         private set
     override val backend get() = route.name
+    override val supportsPinch get() = ::route.isInitialized && route.supportsPinch
 
     @Volatile private var silent: String? = null
     override val microphoneProblem
@@ -205,7 +207,7 @@ internal class AndroidSkydiveSession(
             silent = microphone()
             if (goal.isBlank()) silent?.let { throw SkydiveFailure("$it Type a request to start Freefall.") }
             peer = SkydivePeer(if (silent == null) factory.listeningScreenFactory else factory.screenFactory)
-            peer.connect(signaler, goal, display)
+            peer.connect(signaler, goal, display, route.supportsPinch)
             announceListening = goal.isBlank()
             display
         }
@@ -402,6 +404,8 @@ internal class AndroidSkydiveSession(
                 if (distPx > 24.0 * density) {
                     inkOverlay?.fadeAndClearMarks()
                 }
+            } else if (visual is InputVisual.Pinch) {
+                inkOverlay?.fadeAndClearMarks()
             }
             if (settings.current.tapFeedback) {
                 ensureInkOverlay()?.showInput(visual)
@@ -417,6 +421,13 @@ internal class AndroidSkydiveSession(
                     is InputVisual.Swipe -> {
                         "Swipe (${visual.start.x}, ${visual.start.y}) -> (${visual.end.x}, ${visual.end.y})"
                     }
+
+                    is InputVisual.Pinch -> {
+                        val verb = if (visual.zoomIn) "Zoom in" else "Zoom out"
+                        val cx = (visual.startA.x + visual.startB.x) / 2
+                        val cy = (visual.startA.y + visual.startB.y) / 2
+                        "$verb ($cx, $cy)"
+                    }
                 }
             updateHud(
                 tone = HudTone.ACTING,
@@ -424,6 +435,7 @@ internal class AndroidSkydiveSession(
                     when (visual) {
                         is InputVisual.Tap -> if (visual.longPress) "Long pressing" else "Tapping"
                         is InputVisual.Swipe -> "Swiping"
+                        is InputVisual.Pinch -> if (visual.zoomIn) "Zooming in" else "Zooming out"
                     },
             )
         }

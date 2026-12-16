@@ -12,7 +12,9 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 internal sealed interface ScreenCommand {
     data class Draw(
@@ -24,6 +26,7 @@ internal sealed interface ScreenCommand {
         val detail: String,
         val count: Int = 1,
         val visual: InputVisual? = null,
+        val kind: String? = null,
     ) : ScreenCommand
 
     data class Wait(
@@ -46,6 +49,7 @@ internal sealed interface ScreenCommand {
  */
 internal class SkydiveCommands(
     private val display: SkydiveDisplay,
+    private val supportsPinch: Boolean = false,
 ) {
     private val ink = SkydiveInkDecoder(display)
     private var cursor = ScreenPoint(display.width / 2, display.height / 2)
@@ -61,6 +65,12 @@ internal class SkydiveCommands(
 
     fun discardDrag() {
         dragStart = null
+    }
+
+    fun isLocalGesture(command: JsonObject): Boolean {
+        if (!supportsPinch || command.str("type") != "computer.text") return false
+        val value = command.str("text") ?: return false
+        return isLocalActionRequest(value)
     }
 
     fun parse(command: JsonObject): ScreenCommand =
@@ -161,7 +171,12 @@ internal class SkydiveCommands(
                 }
 
                 "computer.text" -> {
-                    text(str("text") ?: invalid())
+                    val value = str("text") ?: invalid()
+                    if (supportsPinch && isLocalActionRequest(value)) {
+                        localAction(value)
+                    } else {
+                        text(value)
+                    }
                 }
 
                 "computer.press" -> {
@@ -209,6 +224,175 @@ internal class SkydiveCommands(
                 }
             }
         }
+
+    private fun isLocalActionRequest(value: String): Boolean {
+        val trimmed = value.trimStart()
+        if (!trimmed.startsWith("@ff", ignoreCase = true)) return false
+        return trimmed.length == 3 || trimmed[3].isWhitespace()
+    }
+
+    private fun localAction(raw: String): ScreenCommand.Input {
+        val body =
+            raw
+                .trim()
+                .drop(3)
+                .trim()
+                .lowercase()
+        val (zoomIn, rest) =
+            when {
+                body == "zoom in" || body.startsWith("zoom in ") -> true to body.removePrefix("zoom in").trim()
+                body == "zoom-in" || body.startsWith("zoom-in ") -> true to body.removePrefix("zoom-in").trim()
+                body == "zoom out" || body.startsWith("zoom out ") -> false to body.removePrefix("zoom out").trim()
+                body == "zoom-out" || body.startsWith("zoom-out ") -> false to body.removePrefix("zoom-out").trim()
+                else -> throw SkydiveRejected("unknown @ff command")
+            }
+        val tokens =
+            rest
+                .replace(',', ' ')
+                .replace('(', ' ')
+                .replace(')', ' ')
+                .split(Regex("\\s+"))
+                .filter { it.isNotEmpty() }
+        val numbers = mutableListOf<Double>()
+        var scale: PinchScale? = null
+        for (token in tokens) {
+            when (token) {
+                "small" -> {
+                    if (scale != null) throw SkydiveRejected("duplicate @ff zoom size")
+                    scale = PinchScale.SMALL
+                }
+
+                "medium" -> {
+                    if (scale != null) throw SkydiveRejected("duplicate @ff zoom size")
+                    scale = PinchScale.MEDIUM
+                }
+
+                "large" -> {
+                    if (scale != null) throw SkydiveRejected("duplicate @ff zoom size")
+                    scale = PinchScale.LARGE
+                }
+
+                else -> {
+                    val number = token.toDoubleOrNull()?.takeIf { it.isFinite() } ?: throw SkydiveRejected("unsupported @ff zoom argument")
+                    numbers += number
+                }
+            }
+        }
+        val centerImage =
+            when (numbers.size) {
+                0 -> {
+                    ScreenPoint(display.width / 2, display.height / 2)
+                }
+
+                2 -> {
+                    val ix = numbers[0]
+                    val iy = numbers[1]
+                    if (ix < 0.0 || ix >= display.width || iy < 0.0 || iy >= display.height) {
+                        throw SkydiveRejected("off-screen @ff zoom center")
+                    }
+                    ScreenPoint(
+                        ix.roundToInt().coerceAtMost(display.width - 1),
+                        iy.roundToInt().coerceAtMost(display.height - 1),
+                    )
+                }
+
+                else -> {
+                    throw SkydiveRejected("invalid @ff zoom coordinates")
+                }
+            }
+        return pinch(zoomIn, centerImage, scale ?: PinchScale.MEDIUM)
+    }
+
+    private fun pinch(
+        zoomIn: Boolean,
+        centerImage: ScreenPoint,
+        scale: PinchScale,
+    ): ScreenCommand.Input {
+        discardDrag()
+        cursor = centerImage
+        val rawCenter = screen(centerImage)
+        val marginX = (display.screenWidth * 0.06).roundToInt().coerceAtLeast(24).coerceAtMost(display.screenWidth / 4)
+        val marginY = (display.screenHeight * 0.06).roundToInt().coerceAtLeast(24).coerceAtMost(display.screenHeight / 4)
+        val safeLeft = marginX
+        val safeRight = (display.screenWidth - marginX).coerceAtLeast(safeLeft + 1)
+        val safeTop = marginY
+        val safeBottom = (display.screenHeight - marginY).coerceAtLeast(safeTop + 1)
+        val safeW = (safeRight - safeLeft).toDouble()
+        val safeH = (safeBottom - safeTop).toDouble()
+        val base = minOf(display.screenWidth, display.screenHeight).toDouble()
+        val maxDiag = hypot(safeW, safeH)
+        val outerSpan = (base * scale.outerFraction).coerceAtMost(maxDiag * 0.95)
+        val innerSpan = (base * INNER_SPAN_FRACTION).coerceAtMost(outerSpan * 0.5)
+        val halfOuter = outerSpan / 2.0
+        val halfInner = innerSpan / 2.0
+
+        var cx = rawCenter.x.coerceIn(safeLeft, safeRight)
+        var cy = rawCenter.y.coerceIn(safeTop, safeBottom)
+        val availX = minOf(cx - safeLeft, safeRight - cx).toDouble()
+        val availY = minOf(cy - safeTop, safeBottom - cy).toDouble()
+
+        val (ux, uy) =
+            when {
+                availX >= halfOuter * SQRT_HALF && availY >= halfOuter * SQRT_HALF -> {
+                    SQRT_HALF to -SQRT_HALF
+                }
+
+                hypot(availX, availY) >= halfOuter -> {
+                    val len = hypot(availX, availY)
+                    (availX / len) to (-availY / len)
+                }
+
+                safeH / 2.0 >= halfOuter && availX < availY -> {
+                    0.0 to -1.0
+                }
+
+                safeW / 2.0 >= halfOuter && availY < availX -> {
+                    1.0 to 0.0
+                }
+
+                else -> {
+                    (safeW / maxDiag) to (-safeH / maxDiag)
+                }
+            }
+
+        val extX = (halfOuter * abs(ux)).roundToInt()
+        val extY = (halfOuter * abs(uy)).roundToInt()
+        cx = if (safeLeft + extX <= safeRight - extX) cx.coerceIn(safeLeft + extX, safeRight - extX) else (safeLeft + safeRight) / 2
+        cy = if (safeTop + extY <= safeBottom - extY) cy.coerceIn(safeTop + extY, safeBottom - extY) else (safeTop + safeBottom) / 2
+
+        val innerA =
+            ScreenPoint(
+                (cx - halfInner * ux).roundToInt().coerceIn(safeLeft, safeRight),
+                (cy - halfInner * uy).roundToInt().coerceIn(safeTop, safeBottom),
+            )
+        val innerB =
+            ScreenPoint(
+                (cx + halfInner * ux).roundToInt().coerceIn(safeLeft, safeRight),
+                (cy + halfInner * uy).roundToInt().coerceIn(safeTop, safeBottom),
+            )
+        val outerA =
+            ScreenPoint(
+                (cx - halfOuter * ux).roundToInt().coerceIn(safeLeft, safeRight),
+                (cy - halfOuter * uy).roundToInt().coerceIn(safeTop, safeBottom),
+            )
+        val outerB =
+            ScreenPoint(
+                (cx + halfOuter * ux).roundToInt().coerceIn(safeLeft, safeRight),
+                (cy + halfOuter * uy).roundToInt().coerceIn(safeTop, safeBottom),
+            )
+
+        val startA = if (zoomIn) innerA else outerA
+        val endA = if (zoomIn) outerA else innerA
+        val startB = if (zoomIn) innerB else outerB
+        val endB = if (zoomIn) outerB else innerB
+        val label = if (zoomIn) "Zoom in" else "Zoom out"
+        return ScreenCommand.Input(
+            command = ScreenPrimitives.pinch(startA, endA, startB, endB, scale.durationMs),
+            detail = "$label ($cx, $cy)",
+            visual = InputVisual.Pinch(startA, endA, startB, endB, scale.durationMs, zoomIn),
+            kind = "pinch",
+        )
+    }
 
     private fun text(value: String): ScreenCommand.Input {
         require(value.isNotEmpty())
@@ -306,7 +490,18 @@ internal class SkydiveCommands(
 
     private fun invalid(): Nothing = throw IllegalArgumentException("Unsupported or incomplete Skydive gesture")
 
+    private enum class PinchScale(
+        val outerFraction: Double,
+        val durationMs: Int,
+    ) {
+        SMALL(0.34, 300),
+        MEDIUM(0.48, 350),
+        LARGE(0.64, 400),
+    }
+
     private companion object {
+        const val INNER_SPAN_FRACTION = 0.14
+        val SQRT_HALF = sqrt(0.5)
         val OTHER_BUTTONS = setOf("right", "middle")
         val CHORDED = setOf("computer.drag", "computer.scroll", "computer.text", "computer.press", "computer.hotkey")
     }

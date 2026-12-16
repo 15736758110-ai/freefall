@@ -3,10 +3,14 @@ package io.github.colonelpanic8.freefall.skydive
 import io.github.colonelpanic8.freefall.control.ScreenPoint
 import io.github.colonelpanic8.freefall.control.ScreenPrimitives
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.hypot
 
 class SkydiveCommandsTest {
     private val commands = SkydiveCommands(SkydiveDisplay(640, 1152, 1080, 1920))
@@ -154,5 +158,81 @@ class SkydiveCommandsTest {
         )) {
             assertTrue(json, runCatching { parse(json) }.isFailure)
         }
+    }
+
+    @Test
+    fun `local @ff zoom commands become symmetric pinch gestures inside safe bounds`() {
+        val pinchCommands = SkydiveCommands(SkydiveDisplay(640, 1152, 1080, 1920), supportsPinch = true)
+
+        fun parsePinch(body: String) = pinchCommands.parse(Json.parseToJsonElement(body).jsonObject) as ScreenCommand.Input
+
+        val zoomIn = parsePinch("""{"type":"computer.text","text":"@ff zoom in"}""")
+        assertEquals("pinch", zoomIn.command.method)
+        assertEquals("pinch", zoomIn.kind)
+        val inVisual = zoomIn.visual as InputVisual.Pinch
+        assertTrue(inVisual.zoomIn)
+        val inStartSpan = hypot((inVisual.startB.x - inVisual.startA.x).toDouble(), (inVisual.startB.y - inVisual.startA.y).toDouble())
+        val inEndSpan = hypot((inVisual.endB.x - inVisual.endA.x).toDouble(), (inVisual.endB.y - inVisual.endA.y).toDouble())
+        assertTrue("zoom in should spread fingers apart", inEndSpan > inStartSpan * 3.0)
+        assertEquals(540, (inVisual.startA.x + inVisual.startB.x) / 2)
+        assertEquals(960, (inVisual.startA.y + inVisual.startB.y) / 2)
+
+        val zoomOut = parsePinch("""{"type":"computer.text","text":"@ff zoom out 160,288 large"}""")
+        val outVisual = zoomOut.visual as InputVisual.Pinch
+        assertFalse(outVisual.zoomIn)
+        assertEquals(160, pinchCommands.x)
+        assertEquals(288, pinchCommands.y)
+        val outStartSpan = hypot((outVisual.startB.x - outVisual.startA.x).toDouble(), (outVisual.startB.y - outVisual.startA.y).toDouble())
+        val outEndSpan = hypot((outVisual.endB.x - outVisual.endA.x).toDouble(), (outVisual.endB.y - outVisual.endA.y).toDouble())
+        assertTrue("zoom out should bring fingers together", outStartSpan > outEndSpan * 4.0)
+        assertEquals(
+            400,
+            zoomOut.command.params
+                .getValue("duration")
+                .jsonPrimitive.int,
+        )
+        for (point in listOf(outVisual.startA, outVisual.endA, outVisual.startB, outVisual.endB)) {
+            assertTrue("x=${point.x} stays inside safe margin", point.x in 65..1015)
+            assertTrue("y=${point.y} stays inside safe margin", point.y in 115..1805)
+        }
+
+        val edgeZoom = parsePinch("""{"type":"computer.text","text":"@ff zoom in 40 576 small"}""")
+        val edgeVisual = edgeZoom.visual as InputVisual.Pinch
+        assertEquals(
+            300,
+            edgeZoom.command.params
+                .getValue("duration")
+                .jsonPrimitive.int,
+        )
+        for (point in listOf(edgeVisual.startA, edgeVisual.endA, edgeVisual.startB, edgeVisual.endB)) {
+            assertTrue("x=${point.x} stays inside safe margin", point.x in 65..1015)
+            assertTrue("y=${point.y} stays inside safe margin", point.y in 115..1805)
+        }
+    }
+
+    @Test
+    fun `malformed @ff requests fail locally without typing while normal text still types`() {
+        val pinchCommands = SkydiveCommands(SkydiveDisplay(640, 1152, 1080, 1920), supportsPinch = true)
+        for (bad in listOf(
+            "@ff",
+            "@ff unknown",
+            "@ff zoom",
+            "@ff zoom in 100",
+            "@ff zoom in 999,500",
+            "@ff zoom in 100,200 extra",
+            "@ff zoom in small large",
+        )) {
+            val json = Json.parseToJsonElement("""{"type":"computer.text","text":"$bad"}""").jsonObject
+            assertTrue(bad, pinchCommands.isLocalGesture(json))
+            assertTrue(bad, runCatching { pinchCommands.parse(json) }.exceptionOrNull() is SkydiveRejected)
+        }
+        val handle = Json.parseToJsonElement("""{"type":"computer.text","text":"@ffuser"}""").jsonObject
+        assertFalse(pinchCommands.isLocalGesture(handle))
+        assertEquals(ScreenPrimitives.inputCommand("@ffuser", false), (pinchCommands.parse(handle) as ScreenCommand.Input).command)
+
+        // When pinch is disabled (e.g. Portal route), @ff is not intercepted.
+        val literal = Json.parseToJsonElement("""{"type":"computer.text","text":"@ff zoom in"}""").jsonObject
+        assertFalse(commands.isLocalGesture(literal))
+        assertEquals(ScreenPrimitives.inputCommand("@ff zoom in", false), (commands.parse(literal) as ScreenCommand.Input).command)
     }
 }

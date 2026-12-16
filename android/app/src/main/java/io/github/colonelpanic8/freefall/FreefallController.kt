@@ -279,7 +279,7 @@ class FreefallController(
                     ScreenRoute(name, portalClient(), ::portalProblem, report)
                 } else {
                     val host = shizukuHost ?: return@mapNotNull null
-                    ScreenRoute(name, host.asTransport(), host::unavailableReason, report, host::videoFrame)
+                    ScreenRoute(name, host.asTransport(), host::unavailableReason, report, host::videoFrame, supportsPinch = true)
                 }
             }
         val signaling =
