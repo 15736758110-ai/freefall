@@ -339,6 +339,8 @@ pub struct Options {
     session_hyprland_bindings: Option<bool>,
     #[arg(skip)]
     session_monitors: Option<Monitors>,
+    #[arg(skip)]
+    session_context: Option<String>,
     /// Send an additional instruction on reaching the second sandbox button.
     #[arg(long, default_value = "")]
     pub steer_on_step2: String,
@@ -632,6 +634,19 @@ impl Options {
         self.context
             .as_deref()
             .or(self.loaded_config.context.as_deref())
+    }
+
+    pub fn session_context(&self) -> Option<&str> {
+        self.session_context
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn set_session_context(&mut self, context: Option<String>) {
+        self.session_context = context
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
     }
 
     /// CLI flag names currently overriding persistent config values for this process.
@@ -1652,5 +1667,32 @@ argv = ["uname", "-sm"]
         let loaded = ConfigFile::load_from_path(&path)?;
         assert_eq!(loaded.monitors, Some(Monitors::Select("DISPLAY2".into())));
         Ok(())
+    }
+
+    #[test]
+    fn transient_session_context_stays_separate_from_persistent_config() {
+        let mut opts = Options::parse_from(["freefall", "--bar", "--context", "CLI context"]);
+        assert_eq!(opts.session_context(), None);
+
+        opts.set_session_context(Some("   \n  ".into()));
+        assert_eq!(opts.session_context(), None);
+
+        opts.set_session_context(Some("  Temporary task notes  ".into()));
+        assert_eq!(opts.session_context(), Some("Temporary task notes"));
+        assert_eq!(opts.context(), Some("CLI context"));
+
+        let cfg = ConfigFile {
+            context: Some("Saved default context".into()),
+            ..Default::default()
+        };
+        opts.apply_config(&cfg);
+        assert_eq!(opts.session_context(), Some("Temporary task notes"));
+        assert_eq!(
+            opts.loaded_config.context.as_deref(),
+            Some("Saved default context")
+        );
+
+        opts.set_session_context(None);
+        assert_eq!(opts.session_context(), None);
     }
 }

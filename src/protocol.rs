@@ -98,9 +98,13 @@ impl Screen {
         if let Some(displays) = niri {
             context.push_str(displays);
         }
-        if let Some(extra) = opts.context() {
+        if let Some(extra) = opts.context().map(str::trim).filter(|s| !s.is_empty()) {
             context.push('\n');
-            context.push_str(extra.trim());
+            context.push_str(extra);
+        }
+        if let Some(notes) = opts.session_context() {
+            context.push_str("\n\nSession notes:\n");
+            context.push_str(notes);
         }
         if opts.mode == Mode::Linux && opts.share_hyprland_bindings() && !bindings.is_empty() {
             context.push_str("\nHyprland shortcuts for this computer. Prefer a matching shortcut over launching an app or using menus. Hold cmd for Super, option for Alt, and any other listed modifiers, press the lowercase key once, then release. Use these labels only as a reference.\n");
@@ -534,6 +538,20 @@ pub fn text_event(text: &str) -> Value {
     json!({"event_id":event_id(),"type":"input.text.append","text":text,"source":"typed","submission_id":Uuid::new_v4().to_string()})
 }
 
+pub fn format_session_context_update(context: &str) -> String {
+    let trimmed = context.trim();
+    if trimmed.is_empty() {
+        "[Updated session context — apply for the rest of this session]: (cleared — no extra session notes)"
+            .to_owned()
+    } else {
+        format!("[Updated session context — apply for the rest of this session]:\n{trimmed}")
+    }
+}
+
+pub fn session_context_update_event(context: &str) -> Value {
+    text_event(&format_session_context_update(context))
+}
+
 pub fn result(id: &str, start: Instant, succeeded: bool) -> Value {
     let mut item = json!({"command_id":id, "timestamp":start.elapsed().as_micros() as u64,
         "status": if succeeded { "succeeded" } else { "failed" }});
@@ -792,5 +810,75 @@ mod tests {
         let truncated = format_endpoint_error(&creds, StatusCode::BAD_GATEWAY, &long_utf8);
         assert!(truncated.ends_with("..."));
         assert!(!truncated.contains("secret-jwt-token-xyz"));
+    }
+
+    #[test]
+    fn session_combines_persistent_and_transient_context_without_mutating_config() {
+        let screen = Screen {
+            width: 1280,
+            height: 720,
+            ink: true,
+        };
+        let mut opts = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
+        opts.apply_config(&crate::config::ConfigFile {
+            context: Some("Persistent default instruction.".into()),
+            ..Default::default()
+        });
+        opts.set_session_context(Some("  Only inspect the active browser tab.  ".into()));
+
+        let session = screen.session(&opts);
+        let context = session["context"].as_str().unwrap();
+        assert!(
+            context.contains(
+                "Persistent default instruction.\n\nSession notes:\nOnly inspect the active browser tab."
+            ),
+            "unexpected combined context: {context}"
+        );
+        assert_eq!(
+            opts.loaded_config.context.as_deref(),
+            Some("Persistent default instruction.")
+        );
+
+        // Transient session context works even when no persistent/CLI context is set.
+        let mut transient_only = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
+        transient_only.set_session_context(Some("Ask before submitting.".into()));
+        let only_ctx = screen.session(&transient_only)["context"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(only_ctx.contains("\n\nSession notes:\nAsk before submitting."));
+        assert_eq!(transient_only.loaded_config.context, None);
+
+        // Blank transient context is omitted.
+        let mut blank = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
+        blank.set_session_context(Some("   \n\t ".into()));
+        let blank_ctx = screen.session(&blank)["context"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!blank_ctx.contains("Session notes:"));
+    }
+
+    #[test]
+    fn session_context_update_event_frames_updates_and_clears() {
+        let update = session_context_update_event("  Read-only mode  ");
+        assert!(update["event_id"].as_str().unwrap().starts_with("evt_"));
+        assert_eq!(update["type"], "input.text.append");
+        assert_eq!(update["source"], "typed");
+        assert_eq!(
+            update["text"],
+            "[Updated session context — apply for the rest of this session]:\nRead-only mode"
+        );
+
+        let cleared = session_context_update_event("   ");
+        assert!(cleared["event_id"].as_str().unwrap().starts_with("evt_"));
+        assert_ne!(cleared["event_id"], update["event_id"]);
+        assert_eq!(cleared["type"], "input.text.append");
+        assert!(
+            cleared["text"]
+                .as_str()
+                .unwrap()
+                .contains("cleared — no extra session notes")
+        );
     }
 }

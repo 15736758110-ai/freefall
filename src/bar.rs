@@ -43,12 +43,34 @@ const BAR_WIDTH_COMPACT: f32 = 340.0;
 const BAR_HEIGHT_INITIAL: f32 = 48.0;
 const PANEL_RADIUS: u8 = 14;
 const LOG_HEIGHT: f32 = 132.0;
+const CONTEXT_HEIGHT: f32 = 112.0;
 const SETTINGS_HEIGHT: f32 = 300.0;
 const SETTINGS_DEBOUNCE: Duration = Duration::from_millis(250);
 
 fn system_audio_supported(mode: Mode) -> bool {
     (cfg!(target_os = "linux") && mode == Mode::Linux) || (cfg!(windows) && mode == Mode::Windows)
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContextPreset {
+    pub label: &'static str,
+    pub instruction: &'static str,
+}
+
+pub const CONTEXT_PRESETS: &[ContextPreset] = &[
+    ContextPreset {
+        label: "Read-only / ink only",
+        instruction: "Read-only mode: do not click, type, or press keys — only use ink annotations and text1 replies.",
+    },
+    ContextPreset {
+        label: "Ask before submitting",
+        instruction: "Ask for confirmation before submitting forms, sending messages, or making destructive changes.",
+    },
+    ContextPreset {
+        label: "Brief replies",
+        instruction: "Keep replies very brief and concise.",
+    },
+];
 
 fn expanded_bar_width(mode: Mode) -> f32 {
     if system_audio_supported(mode) {
@@ -131,8 +153,12 @@ pub enum BarAction {
         overlay: bool,
         hyprland_bindings: bool,
         monitors: Monitors,
+        session_context: Option<String>,
     },
     SendText(String),
+    UpdateSessionContext(Option<String>),
+    SetClearContextOnDisconnect(bool),
+    InjectSessionContext(String),
     SetMic(bool),
     Disconnect,
     EmergencyStop,
@@ -464,6 +490,25 @@ impl SettingsEditor {
         }
         self.actions.remove(name).is_some()
     }
+
+    /// Append a note to the persistent `config.toml` context without duplicating an identical block.
+    /// Returns `true` if `self.context` changed.
+    pub fn append_context(&mut self, note: &str) -> bool {
+        let trimmed = note.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let existing = self.context.trim();
+        if existing.is_empty() {
+            self.context = trimmed.to_owned();
+            return true;
+        }
+        if existing == trimmed || existing.split("\n\n").any(|block| block.trim() == trimmed) {
+            return false;
+        }
+        self.context = format!("{}\n\n{trimmed}", self.context.trim_end());
+        true
+    }
 }
 
 fn merge_setting<T: PartialEq>(base: Option<T>, current: T, default: T) -> Option<T> {
@@ -645,6 +690,10 @@ pub struct BarState {
     pub windows_monitors: Vec<WindowsMonitorInfo>,
     pub status_line: String,
     pub status_tone: Tone,
+    pub context_open: bool,
+    pub session_context: String,
+    pub clear_context_on_disconnect: bool,
+    pub applied_session_context: Option<String>,
     pub log_open: bool,
     pub settings_open: bool,
     pub settings: SettingsEditor,
@@ -691,6 +740,10 @@ impl BarState {
             windows_monitors: Vec::new(),
             status_line,
             status_tone: Tone::Info,
+            context_open: false,
+            session_context: String::new(),
+            clear_context_on_disconnect: false,
+            applied_session_context: None,
             log_open: false,
             settings_open: false,
             settings,
@@ -823,7 +876,7 @@ impl BarState {
         });
     }
 
-    /// Build session `Options` reflecting the bar's current toggles and optional prompt.
+    /// Build session `Options` reflecting the bar's current toggles, transient context, and optional prompt.
     pub fn session_options(&self, prompt: Option<String>) -> Options {
         let mut opts = self.base_opts.clone();
         opts.set_mic(self.mic);
@@ -832,6 +885,7 @@ impl BarState {
         opts.set_share_hyprland_bindings(self.hyprland_bindings);
         opts.set_monitors(self.monitors.clone());
         opts.set_prompt(prompt);
+        opts.set_session_context(self.normalized_session_context());
         opts
     }
 
@@ -913,6 +967,129 @@ impl BarState {
         }
     }
 
+    pub fn has_session_context(&self) -> bool {
+        !self.session_context.trim().is_empty()
+    }
+
+    pub fn normalized_session_context(&self) -> Option<String> {
+        let trimmed = self.session_context.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+
+    pub fn session_context_dirty(&self) -> bool {
+        self.is_active()
+            && self
+                .applied_session_context
+                .as_deref()
+                .is_some_and(|applied| applied != self.session_context.trim())
+    }
+
+    pub fn has_context_preset(&self, preset: &ContextPreset) -> bool {
+        self.session_context
+            .lines()
+            .any(|line| line.trim() == preset.instruction)
+    }
+
+    /// Toggle a quick preset instruction line inside the transient session context.
+    /// Returns `true` if the preset is now active.
+    pub fn toggle_context_preset(&mut self, preset: &ContextPreset) -> bool {
+        if self.has_context_preset(preset) {
+            let remaining: Vec<&str> = self
+                .session_context
+                .lines()
+                .filter(|line| line.trim() != preset.instruction)
+                .collect();
+            let joined = remaining.join("\n");
+            let cleaned = joined.trim_matches(['\r', '\n']);
+            if cleaned.trim().is_empty() {
+                self.session_context.clear();
+            } else {
+                self.session_context = cleaned.to_owned();
+            }
+            false
+        } else {
+            if self.session_context.trim().is_empty() {
+                self.session_context = preset.instruction.to_owned();
+            } else {
+                let prefix = self.session_context.trim_end_matches(['\r', '\n']);
+                self.session_context = format!("{prefix}\n{}", preset.instruction);
+            }
+            true
+        }
+    }
+
+    pub fn clear_session_context(&mut self) -> bool {
+        if self.session_context.is_empty() {
+            return false;
+        }
+        self.session_context.clear();
+        true
+    }
+
+    /// Send the edited transient session context into an active session and mark it applied.
+    pub fn inject_session_context(&mut self) -> Option<BarAction> {
+        if !self.session_context_dirty() {
+            return None;
+        }
+        let normalized = self.session_context.trim().to_owned();
+        self.applied_session_context = Some(normalized.clone());
+        self.status_line = if normalized.is_empty() {
+            "Cleared session context for active session".into()
+        } else {
+            "Injected session context update".into()
+        };
+        self.status_tone = Tone::Info;
+        Some(BarAction::InjectSessionContext(normalized))
+    }
+
+    /// Append the current transient session context into persistent `config.toml` defaults and save.
+    pub fn promote_session_context_to_defaults(&mut self) -> Option<ConfigFile> {
+        let trimmed = self.session_context.trim().to_owned();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let prev_context = self.settings.context.clone();
+        let appended = self.settings.append_context(&trimmed);
+        if !appended
+            && self.settings.dirty_since.is_none()
+            && self.settings.path.as_ref().is_some_and(|p| p.is_file())
+        {
+            self.status_line = "Already in config.toml defaults".into();
+            self.status_tone = Tone::Info;
+            return None;
+        }
+        match self.settings.save_now() {
+            Some(cfg) => {
+                let msg = "Saved session context to config.toml defaults";
+                self.status_line = msg.into();
+                self.status_tone = Tone::Info;
+                self.push_log(LogKind::Status, msg);
+                Some(cfg)
+            }
+            None => {
+                self.settings.context = prev_context;
+                if let SaveStatus::Error(err) = &self.settings.status {
+                    let msg = format!("Could not save defaults: {err}");
+                    self.status_line = msg.clone();
+                    self.status_tone = Tone::Error;
+                    self.push_log(LogKind::Error, msg);
+                }
+                None
+            }
+        }
+    }
+
+    fn on_session_disconnected(&mut self, was_active: bool) {
+        self.applied_session_context = None;
+        if was_active && self.clear_context_on_disconnect && !self.session_context.is_empty() {
+            self.session_context.clear();
+            self.push_log(
+                LogKind::Status,
+                "Cleared transient session context on disconnect",
+            );
+        }
+    }
+
     /// Handle submitting the prompt input box.
     /// Starts a session if disconnected, or sends mid-session text if already active.
     pub fn submit_prompt(&mut self) -> Option<BarAction> {
@@ -960,7 +1137,9 @@ impl BarState {
             self.push_log(LogKind::User, format!("You: {draft}"));
             Some(draft)
         };
+        let session_context = self.normalized_session_context();
         self.connection = ConnectionState::Connecting;
+        self.applied_session_context = Some(session_context.clone().unwrap_or_default());
         self.status_line = "Connecting to Skydive…".into();
         self.status_tone = Tone::Info;
         Some(BarAction::Connect {
@@ -970,12 +1149,16 @@ impl BarState {
             overlay: self.overlay,
             hyprland_bindings: self.hyprland_bindings,
             monitors: self.monitors.clone(),
+            session_context,
         })
     }
 
     fn mark_stopped(&mut self, reason: &str, tone: Tone) {
+        let was_active = self.is_active();
         self.double_escape.reset();
         self.connection = ConnectionState::Disconnected;
+        self.live_mic = None;
+        self.on_session_disconnected(was_active);
         self.apply_event(SessionEvent::Status {
             text: reason.to_owned(),
             tone,
@@ -1000,16 +1183,26 @@ impl BarState {
     pub fn apply_event(&mut self, event: SessionEvent) {
         match event {
             SessionEvent::State(state) => {
+                let was_active = self.is_active();
                 self.connection = state;
                 if state == ConnectionState::Disconnected {
                     self.live_mic = None;
+                    self.on_session_disconnected(was_active);
                 }
                 match state {
                     ConnectionState::Connecting => {
+                        if self.applied_session_context.is_none() {
+                            self.applied_session_context =
+                                Some(self.session_context.trim().to_owned());
+                        }
                         self.status_line = "Connecting to Skydive…".into();
                         self.status_tone = Tone::Info;
                     }
                     ConnectionState::Connected => {
+                        if self.applied_session_context.is_none() {
+                            self.applied_session_context =
+                                Some(self.session_context.trim().to_owned());
+                        }
                         self.status_line = "Connected to Skydive".into();
                         self.status_tone = Tone::Info;
                     }
@@ -1160,28 +1353,64 @@ async fn stop_active(active: &mut Option<ActiveSession>) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn start_session(
-    base_opts: &Options,
-    trace: &Trace,
-    prompt: Option<String>,
-    mic: bool,
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DriverPrefs {
     system_audio: bool,
     overlay: bool,
     hyprland_bindings: bool,
-    monitors: &Monitors,
+    monitors: Monitors,
+    session_context: Option<String>,
+    clear_context_on_disconnect: bool,
+}
+
+impl DriverPrefs {
+    fn from_options(opts: &Options) -> Self {
+        Self {
+            system_audio: opts.system_audio(),
+            overlay: opts.overlay() && opts.mode != Mode::Android,
+            hyprland_bindings: opts.share_hyprland_bindings(),
+            monitors: opts.monitors(),
+            session_context: opts.session_context().map(ToOwned::to_owned),
+            clear_context_on_disconnect: false,
+        }
+    }
+
+    fn set_session_context(&mut self, context: Option<String>) {
+        self.session_context = context
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+    }
+
+    fn on_session_disconnected(&mut self) {
+        if self.clear_context_on_disconnect {
+            self.session_context = None;
+        }
+    }
+
+    fn session_options(&self, base_opts: &Options, prompt: Option<String>, mic: bool) -> Options {
+        let mut session_opts = base_opts.clone();
+        session_opts.set_mic(mic);
+        session_opts.set_system_audio(self.system_audio);
+        session_opts.set_overlay(self.overlay);
+        session_opts.set_share_hyprland_bindings(self.hyprland_bindings);
+        session_opts.set_monitors(self.monitors.clone());
+        session_opts.set_prompt(prompt);
+        session_opts.set_session_context(self.session_context.clone());
+        session_opts
+    }
+
+    fn wake_session_options(&self, base_opts: &Options) -> Options {
+        self.session_options(base_opts, None, true)
+    }
+}
+
+fn start_session(
+    session_opts: Options,
+    trace: &Trace,
     events: &mpsc::UnboundedSender<BarEvent>,
     repaint: &Arc<Mutex<Option<egui::Context>>>,
     state_notify: &mpsc::UnboundedSender<ConnectionState>,
 ) -> Option<ActiveSession> {
-    let mut session_opts = base_opts.clone();
-    session_opts.set_mic(mic);
-    session_opts.set_system_audio(system_audio);
-    session_opts.set_overlay(overlay);
-    session_opts.set_share_hyprland_bindings(hyprland_bindings);
-    session_opts.set_monitors(monitors.clone());
-    session_opts.set_prompt(prompt);
-
     #[cfg(not(windows))]
     if (session_opts.mic() || session_opts.system_audio())
         && crate::options::executable("pacat").is_none()
@@ -1289,10 +1518,7 @@ fn spawn_driver(
         let mut wake: Option<WakeHandle> = None;
         let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<WakeEvent>();
         let (state_tx, mut state_rx) = mpsc::unbounded_channel::<ConnectionState>();
-        let mut pref_overlay = base_opts.overlay() && base_opts.mode != Mode::Android;
-        let mut pref_system_audio = base_opts.system_audio();
-        let mut pref_hyprland_bindings = base_opts.share_hyprland_bindings();
-        let mut pref_monitors = base_opts.monitors();
+        let mut prefs = DriverPrefs::from_options(&base_opts);
 
         if base_opts.wake_word_enabled() {
             wake = Some(WakeHandle::start(
@@ -1324,6 +1550,7 @@ fn spawn_driver(
         loop {
             if active.as_ref().is_some_and(|s| s.task.is_finished()) {
                 active = None;
+                prefs.on_session_disconnected();
                 if let Some(w) = &wake {
                     w.set_phase(WakePhase::Standby);
                 }
@@ -1346,6 +1573,7 @@ fn spawn_driver(
                                     let _ =
                                         tokio::time::timeout(Duration::from_secs(2), session.task)
                                             .await;
+                                    prefs.on_session_disconnected();
                                 }
                                 if let Some(w) = &wake {
                                     w.set_phase(WakePhase::Standby);
@@ -1401,15 +1629,10 @@ fn spawn_driver(
                                         tone: Tone::Info,
                                     },
                                 );
+                                let session_opts = prefs.wake_session_options(&base_opts);
                                 active = start_session(
-                                    &base_opts,
+                                    session_opts,
                                     &trace,
-                                    None,
-                                    true,
-                                    pref_system_audio,
-                                    pref_overlay,
-                                    pref_hyprland_bindings,
-                                    &pref_monitors,
                                     &events,
                                     &repaint,
                                     &state_tx,
@@ -1425,6 +1648,7 @@ fn spawn_driver(
                                     play_chime(Chime::Stop);
                                 }
                                 stop_active(&mut active).await;
+                                prefs.on_session_disconnected();
                                 drop_preview(&mut preview).await;
                                 if let Some(w) = &wake {
                                     w.set_phase(WakePhase::Standby);
@@ -1462,25 +1686,22 @@ fn spawn_driver(
                             overlay,
                             hyprland_bindings,
                             monitors,
+                            session_context,
                         } => {
-                            pref_system_audio = system_audio;
-                            pref_overlay = overlay;
-                            pref_hyprland_bindings = hyprland_bindings;
-                            pref_monitors = monitors.clone();
+                            prefs.system_audio = system_audio;
+                            prefs.overlay = overlay;
+                            prefs.hyprland_bindings = hyprland_bindings;
+                            prefs.monitors = monitors;
+                            prefs.set_session_context(session_context);
                             stop_active(&mut active).await;
                             drop_preview(&mut preview).await;
                             if let Some(w) = &wake {
                                 w.set_phase(WakePhase::Active);
                             }
+                            let session_opts = prefs.session_options(&base_opts, prompt, mic);
                             active = start_session(
-                                &base_opts,
+                                session_opts,
                                 &trace,
-                                prompt,
-                                mic,
-                                system_audio,
-                                overlay,
-                                hyprland_bindings,
-                                &monitors,
                                 &events,
                                 &repaint,
                                 &state_tx,
@@ -1506,6 +1727,30 @@ fn spawn_driver(
                                 );
                             }
                         }
+                        BarAction::UpdateSessionContext(context) => {
+                            prefs.set_session_context(context);
+                        }
+                        BarAction::SetClearContextOnDisconnect(clear) => {
+                            prefs.clear_context_on_disconnect = clear;
+                        }
+                        BarAction::InjectSessionContext(context) => {
+                            prefs.set_session_context(Some(context.clone()));
+                            if let Some(session) = &active
+                                && session
+                                    .control
+                                    .send(ControlCommand::UpdateSessionContext(context))
+                                    .await
+                                    .is_err()
+                            {
+                                emit_session(
+                                    &events,
+                                    &repaint,
+                                    SessionEvent::Log(
+                                        "Session is no longer accepting context updates".into(),
+                                    ),
+                                );
+                            }
+                        }
                         BarAction::SetMic(enabled) => {
                             if let Some(session) = &active
                                 && session.has_mic
@@ -1515,7 +1760,11 @@ fn spawn_driver(
                             }
                         }
                         BarAction::Disconnect | BarAction::EmergencyStop => {
+                            let had_active = active.is_some();
                             stop_active(&mut active).await;
+                            if had_active {
+                                prefs.on_session_disconnected();
+                            }
                             drop_preview(&mut preview).await;
                             if let Some(w) = &wake {
                                 w.set_phase(WakePhase::Standby);
@@ -1583,13 +1832,13 @@ fn spawn_driver(
 
                             if active.is_none() {
                                 if new_overlay != prev_overlay {
-                                    pref_overlay = new_overlay;
+                                    prefs.overlay = new_overlay;
                                 }
                                 if new_system_audio != prev_system_audio {
-                                    pref_system_audio = new_system_audio;
+                                    prefs.system_audio = new_system_audio;
                                 }
                                 if new_hyprland_bindings != prev_hyprland_bindings {
-                                    pref_hyprland_bindings = new_hyprland_bindings;
+                                    prefs.hyprland_bindings = new_hyprland_bindings;
                                 }
                                 if new_monitors != prev_monitors {
                                     pref_monitors = new_monitors;
@@ -1631,11 +1880,11 @@ fn spawn_driver(
                             hyprland_bindings,
                             monitors,
                         } => {
-                            pref_system_audio = system_audio;
-                            pref_overlay = overlay;
-                            pref_hyprland_bindings = hyprland_bindings;
-                            if pref_monitors != monitors {
-                                pref_monitors = monitors;
+                            prefs.system_audio = system_audio;
+                            prefs.overlay = overlay;
+                            prefs.hyprland_bindings = hyprland_bindings;
+                            if prefs.monitors != monitors {
+                                prefs.monitors = monitors;
                                 drop_preview(&mut preview).await;
                             }
                         }
@@ -1952,7 +2201,59 @@ impl BarApp {
         input
     }
 
+    fn toggle_context_drawer(&mut self, ctx: &egui::Context) {
+        if self.state.settings_open {
+            self.flush_settings(ctx);
+            self.state.settings_open = false;
+        }
+        self.state.context_open = !self.state.context_open;
+        if self.state.context_open {
+            self.state.log_open = false;
+        }
+    }
+
+    fn open_context_drawer(&mut self, ctx: &egui::Context) {
+        if self.state.settings_open {
+            self.flush_settings(ctx);
+            self.state.settings_open = false;
+        }
+        self.state.log_open = false;
+        self.state.context_open = true;
+        self.state.expanded = true;
+        ctx.request_repaint();
+    }
+
+    fn context_badge_tooltip(&self) -> String {
+        let preview = self
+            .state
+            .session_context
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(|line| {
+                if line.chars().count() > 80 {
+                    let short: String = line.chars().take(80).collect();
+                    format!("{short}…")
+                } else {
+                    line.to_owned()
+                }
+            });
+        if self.state.session_context_dirty() {
+            match preview {
+                Some(line) => {
+                    format!("Unapplied session context edits — click to inject\n{line}")
+                }
+                None => "Session context cleared — click to inject update".to_owned(),
+            }
+        } else if let Some(line) = preview {
+            format!("Transient session context active — click to edit\n{line}")
+        } else {
+            "Transient session context — click to edit".to_owned()
+        }
+    }
+
     fn collapsed_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, now: Instant) {
+        let p = self.palette;
         ui.horizontal(|ui| {
             ui.set_min_height(ButtonSpec::SEND.height);
             let mark = ui
@@ -1965,6 +2266,25 @@ impl BarApp {
                 .on_hover_text("Drag to move");
             if mark.drag_started() {
                 ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            }
+            if self.state.has_session_context() || self.state.session_context_dirty() {
+                let tint = if self.state.session_context_dirty() {
+                    p.warning_tint()
+                } else {
+                    p.accent_tint()
+                };
+                let badge = button(
+                    ui,
+                    "",
+                    tint,
+                    Lead::Dot { filled: true },
+                    true,
+                    ButtonSpec::BADGE,
+                )
+                .on_hover_text(self.context_badge_tooltip());
+                if badge.clicked() {
+                    self.open_context_drawer(ctx);
+                }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.window_controls(ui, ctx);
@@ -1985,22 +2305,54 @@ impl BarApp {
         let p = self.palette;
         let header = ui.horizontal(|ui| {
             ui.set_min_height(ButtonSpec::ACTION.height);
-            ui.add(
+            let wordmark = ui.add(
                 egui::Image::new(self.active_wordmark())
                     .max_height(25.0)
-                    .alt_text("Freefall"),
+                    .alt_text("Freefall")
+                    .sense(Sense::drag()),
             );
-            ui.label(RichText::new(self.mode_badge()).size(11.5).color(p.muted));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                self.window_controls(ui, ctx)
-            })
-            .inner
+            if wordmark.drag_started() {
+                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            }
+            let mode_resp = ui.label(RichText::new(self.mode_badge()).size(11.5).color(p.muted));
+            let mut drag_left = mode_resp.rect.right();
+            if self.state.has_session_context() || self.state.session_context_dirty() {
+                let (label, tint) = if self.state.session_context_dirty() {
+                    ("Context modified", p.warning_tint())
+                } else {
+                    ("Context active", p.accent_tint())
+                };
+                let badge = button(
+                    ui,
+                    label,
+                    tint,
+                    Lead::Dot { filled: true },
+                    true,
+                    ButtonSpec::GHOST,
+                )
+                .on_hover_text(self.context_badge_tooltip());
+                drag_left = badge.rect.right();
+                if badge.clicked() {
+                    self.toggle_context_drawer(ctx);
+                }
+            }
+            let drag_right = ui
+                .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.window_controls(ui, ctx)
+                })
+                .inner;
+            (drag_left, drag_right)
         });
+        let (drag_left, drag_right) = header.inner;
         let mut drag_rect = header.response.rect;
-        drag_rect.max.x = header.inner - ui.spacing().item_spacing.x;
-        let drag_handle = ui.interact(drag_rect, ui.scope_id().with("drag_handle"), Sense::drag());
-        if drag_handle.drag_started() {
-            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        drag_rect.min.x = drag_left + ui.spacing().item_spacing.x;
+        drag_rect.max.x = drag_right - ui.spacing().item_spacing.x;
+        if drag_rect.width() > 0.0 {
+            let drag_handle =
+                ui.interact(drag_rect, ui.scope_id().with("drag_handle"), Sense::drag());
+            if drag_handle.drag_started() {
+                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+            }
         }
 
         ui.horizontal(|ui| {
@@ -2150,11 +2502,49 @@ impl BarApp {
         ui.painter().rect_filled(line, 0.0, p.border);
 
         ui.horizontal(|ui| {
+            let has_ctx = self.state.has_session_context();
+            let ctx_dirty = self.state.session_context_dirty();
+            let context_tint = if ctx_dirty {
+                p.warning_tint()
+            } else if self.state.context_open || has_ctx {
+                p.accent_tint()
+            } else {
+                p.ghost_tint()
+            };
+            let context_btn = button(
+                ui,
+                "Context",
+                context_tint,
+                Lead::Chevron {
+                    open: self.state.context_open,
+                },
+                true,
+                ButtonSpec::GHOST,
+            )
+            .on_hover_text(
+                "Add temporary, session-scoped notes and guardrails (not saved to config.toml)",
+            );
+            if has_ctx || ctx_dirty {
+                let dot_color = if ctx_dirty { p.amber } else { p.accent };
+                ui.painter().circle_filled(
+                    Pos2::new(context_btn.rect.right() - 3.0, context_btn.rect.top() + 3.0),
+                    3.0,
+                    dot_color,
+                );
+            }
+            if context_btn.clicked() {
+                self.toggle_context_drawer(ctx);
+            }
+
             let count = self.state.logs.len();
             let drawer = button(
                 ui,
                 &format!("Log ({count})"),
-                p.ghost_tint(),
+                if self.state.log_open {
+                    p.accent_tint()
+                } else {
+                    p.ghost_tint()
+                },
                 Lead::Chevron {
                     open: self.state.log_open,
                 },
@@ -2163,9 +2553,12 @@ impl BarApp {
             );
             if drawer.clicked() {
                 self.state.log_open = !self.state.log_open;
-                if self.state.log_open && self.state.settings_open {
-                    self.flush_settings(ctx);
-                    self.state.settings_open = false;
+                if self.state.log_open {
+                    self.state.context_open = false;
+                    if self.state.settings_open {
+                        self.flush_settings(ctx);
+                        self.state.settings_open = false;
+                    }
                 }
             }
 
@@ -2192,6 +2585,7 @@ impl BarApp {
                 self.state.settings_open = !self.state.settings_open;
                 if self.state.settings_open {
                     self.state.log_open = false;
+                    self.state.context_open = false;
                 }
             }
 
@@ -2208,6 +2602,10 @@ impl BarApp {
                 });
             });
         });
+
+        if self.state.context_open {
+            self.context_ui(ui, ctx);
+        }
 
         if self.state.log_open {
             Frame::new()
@@ -2245,6 +2643,166 @@ impl BarApp {
 
         if self.state.settings_open {
             self.settings_ui(ui, ctx, now);
+        }
+    }
+
+    fn context_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let p = self.palette;
+        let mut context_changed = false;
+        let mut clear_on_disconnect_changed = false;
+        let mut inject_clicked = false;
+        let mut promote_clicked = false;
+
+        Frame::new()
+            .fill(p.log_bg)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Session context")
+                            .size(12.0)
+                            .strong()
+                            .color(p.text),
+                    );
+                    ui.label(
+                        RichText::new("Transient — not saved to config.toml")
+                            .size(11.0)
+                            .color(p.muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (state_text, state_color) = if self.state.session_context_dirty() {
+                            ("Unapplied edits", p.amber)
+                        } else if self.state.is_active() && self.state.has_session_context() {
+                            ("Active in session", p.accent)
+                        } else if self.state.has_session_context() {
+                            ("Ready for next connect", p.accent)
+                        } else {
+                            ("Empty", p.faint)
+                        };
+                        ui.label(RichText::new(state_text).size(11.0).color(state_color));
+                    });
+                });
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                    for preset in CONTEXT_PRESETS {
+                        let mut active = self.state.has_context_preset(preset);
+                        let chip = toggle_chip(ui, &p, &mut active, preset.label, true, false)
+                            .on_hover_text(preset.instruction);
+                        if chip.clicked() {
+                            self.state.toggle_context_preset(preset);
+                            context_changed = true;
+                        }
+                    }
+                });
+
+                ScrollArea::vertical()
+                    .id_salt("session_context_scroll")
+                    .max_height(CONTEXT_HEIGHT)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        let resp = ui.add(
+                            TextEdit::multiline(&mut self.state.session_context)
+                                .font(FontId::proportional(12.5))
+                                .desired_rows(4)
+                                .desired_width(f32::INFINITY)
+                                .hint_text(
+                                    RichText::new(
+                                        "Temporary task background, pasted notes, or guardrails for this session…",
+                                    )
+                                    .color(p.faint),
+                                ),
+                        );
+                        if resp.changed() {
+                            context_changed = true;
+                        }
+                    });
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let clear_toggle = toggle_chip(
+                        ui,
+                        &p,
+                        &mut self.state.clear_context_on_disconnect,
+                        "Clear on disconnect",
+                        true,
+                        false,
+                    )
+                    .on_hover_text(
+                        "Automatically clear these transient notes when the active session disconnects",
+                    );
+                    if clear_toggle.clicked() {
+                        clear_on_disconnect_changed = true;
+                    }
+
+                    let clear_btn = action_button(
+                        ui,
+                        &p,
+                        "Clear",
+                        p.secondary_tint(),
+                        !self.state.session_context.is_empty(),
+                        ButtonSpec::CHIP,
+                    )
+                    .on_hover_text("Clear transient session context");
+                    if clear_btn.clicked() && self.state.clear_session_context() {
+                        context_changed = true;
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.state.session_context_dirty() {
+                            let inject_btn = action_button(
+                                ui,
+                                &p,
+                                "Inject update",
+                                p.primary_tint(),
+                                true,
+                                ButtonSpec::CHIP,
+                            )
+                            .on_hover_text(
+                                "Send these updated session notes into the active Skydive session now",
+                            );
+                            if inject_btn.clicked() {
+                                inject_clicked = true;
+                            }
+                        }
+
+                        let promote_btn = action_button(
+                            ui,
+                            &p,
+                            "Save to defaults",
+                            p.accent_tint(),
+                            self.state.has_session_context(),
+                            ButtonSpec::CHIP,
+                        )
+                        .on_hover_text(
+                            "Append these transient notes to your persistent config.toml default context",
+                        );
+                        if promote_btn.clicked() {
+                            promote_clicked = true;
+                        }
+                    });
+                });
+            });
+
+        if clear_on_disconnect_changed {
+            self.dispatch(BarAction::SetClearContextOnDisconnect(
+                self.state.clear_context_on_disconnect,
+            ));
+        }
+        if context_changed {
+            self.dispatch(BarAction::UpdateSessionContext(
+                self.state.normalized_session_context(),
+            ));
+        }
+        if inject_clicked && let Some(action) = self.state.inject_session_context() {
+            self.dispatch(action);
+        }
+        if promote_clicked && let Some(cfg) = self.state.promote_session_context_to_defaults() {
+            self.apply_saved_config(ctx, &cfg);
         }
     }
 
@@ -2696,8 +3254,12 @@ impl BarApp {
             let _ = (&windows_monitors, &trigger_refresh_monitors);
         }
 
-        // Session context
-        ui.label(RichText::new("Session context").size(12.0).color(p.muted));
+        // Default session context
+        ui.label(
+            RichText::new("Default session context")
+                .size(12.0)
+                .color(p.muted),
+        );
         let ctx_resp = ui.add(
             TextEdit::multiline(&mut s.context)
                 .font(FontId::proportional(12.5))
@@ -3333,6 +3895,13 @@ impl ButtonSpec {
         min_width: 26.0,
         pad: 6.0,
         radius: 8,
+    };
+    const BADGE: Self = Self {
+        font: 11.0,
+        height: 22.0,
+        min_width: 22.0,
+        pad: 5.0,
+        radius: 11,
     };
 }
 
@@ -3978,6 +4547,7 @@ mod tests {
                 overlay: true,
                 hyprland_bindings: true,
                 monitors: Monitors::Focused,
+                session_context: None,
             })
         );
         assert!(state.prompt_draft.is_empty());
@@ -4155,6 +4725,7 @@ mod tests {
                 overlay: true,
                 hyprland_bindings: true,
                 monitors: Monitors::Focused,
+                session_context: None,
             })
         );
         assert_eq!(with_auto.connection, ConnectionState::Connecting);
@@ -4952,6 +5523,367 @@ mod tests {
             }),
             Some(Monitors::Select("DISPLAY2".into()))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn transient_session_context_combines_without_modifying_config_toml() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let freefall_dir = dir.path().join("freefall");
+        std::fs::create_dir_all(&freefall_dir)?;
+        let config_path = freefall_dir.join("config.toml");
+        std::fs::write(
+            &config_path,
+            "context = \"Always prefer keyboard shortcuts.\"\n",
+        )?;
+
+        let mut opts = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
+        opts.load_session_config_in(Some(dir.path()))?;
+        let mut state = BarState::new(opts);
+
+        assert!(!state.has_session_context());
+        assert_eq!(state.normalized_session_context(), None);
+
+        state.session_context = "  Only inspect the active Firefox window.  ".into();
+        assert!(state.has_session_context());
+        assert_eq!(
+            state.normalized_session_context().as_deref(),
+            Some("Only inspect the active Firefox window.")
+        );
+
+        let session_opts = state.session_options(None);
+        let offer = crate::sandbox::SCREEN.session(&session_opts);
+        let combined = offer["context"].as_str().unwrap();
+        assert!(
+            combined.contains(
+                "Always prefer keyboard shortcuts.\n\nSession notes:\nOnly inspect the active Firefox window."
+            ),
+            "unexpected combined session context: {combined}"
+        );
+
+        // Unrelated Settings autosave must never write transient session context to config.toml.
+        state.settings.bar_theme = BarTheme::Dark;
+        let saved = state.settings.save_now().expect("save theme");
+        state.apply_saved_config(&saved);
+        let raw = std::fs::read_to_string(&config_path)?;
+        assert!(raw.contains("Always prefer keyboard shortcuts."));
+        assert!(!raw.contains("Firefox"));
+        assert_eq!(
+            ConfigFile::load_from_path(&config_path)?.context.as_deref(),
+            Some("Always prefer keyboard shortcuts.")
+        );
+
+        // CLI --context also combines with transient session notes without persisting either.
+        let mut cli_opts = Options::parse_from([
+            "freefall",
+            "--mode",
+            "linux",
+            "--bar",
+            "--context",
+            "CLI guardrail",
+        ]);
+        cli_opts.load_session_config_in(Some(dir.path()))?;
+        let mut cli_state = BarState::new(cli_opts);
+        cli_state.session_context = "Extra temporary note".into();
+        let cli_offer = crate::sandbox::SCREEN.session(&cli_state.session_options(None));
+        let cli_combined = cli_offer["context"].as_str().unwrap();
+        assert!(cli_combined.contains("CLI guardrail\n\nSession notes:\nExtra temporary note"));
+        assert_eq!(
+            ConfigFile::load_from_path(&config_path)?.context.as_deref(),
+            Some("Always prefer keyboard shortcuts.")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn session_context_presets_toggle_cleanly_alongside_custom_notes() {
+        let mut state = BarState::new(Options::parse_from(["freefall", "--bar"]));
+        let read_only = &CONTEXT_PRESETS[0];
+        let ask_before = &CONTEXT_PRESETS[1];
+        let brief = &CONTEXT_PRESETS[2];
+
+        assert!(!state.has_context_preset(read_only));
+        assert!(state.toggle_context_preset(read_only));
+        assert!(state.has_context_preset(read_only));
+        assert_eq!(state.session_context, read_only.instruction);
+
+        state.session_context = format!("Working on tax form.\n{}", state.session_context);
+        assert!(state.toggle_context_preset(ask_before));
+        assert!(state.toggle_context_preset(brief));
+        assert!(state.has_context_preset(read_only));
+        assert!(state.has_context_preset(ask_before));
+        assert!(state.has_context_preset(brief));
+
+        // Toggling a middle preset off preserves both custom text and remaining presets.
+        assert!(!state.toggle_context_preset(read_only));
+        assert!(!state.has_context_preset(read_only));
+        assert!(state.session_context.contains("Working on tax form."));
+        assert!(state.has_context_preset(ask_before));
+        assert!(state.has_context_preset(brief));
+
+        assert!(!state.toggle_context_preset(ask_before));
+        assert!(!state.toggle_context_preset(brief));
+        assert_eq!(state.session_context, "Working on tax form.");
+
+        assert!(state.clear_session_context());
+        assert!(!state.clear_session_context());
+        assert!(state.session_context.is_empty());
+    }
+
+    #[test]
+    fn mid_session_context_injection_tracks_dirty_state_and_persists_for_reconnect() {
+        let mut state = BarState::new(Options::parse_from(["freefall", "--bar", "--no-mic"]));
+        state.session_context = "Focus on terminal.".into();
+        assert!(!state.session_context_dirty());
+        assert_eq!(state.inject_session_context(), None);
+
+        assert_eq!(
+            state.connect_action(),
+            Some(BarAction::Connect {
+                prompt: None,
+                mic: false,
+                system_audio: false,
+                overlay: true,
+                hyprland_bindings: true,
+                session_context: Some("Focus on terminal.".into()),
+            })
+        );
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        assert!(!state.session_context_dirty());
+
+        // Whitespace padding alone does not mark context dirty.
+        state.session_context = "  Focus on terminal.  ".into();
+        assert!(!state.session_context_dirty());
+
+        // Real edit marks context dirty and produces an InjectSessionContext action.
+        state.session_context = "Focus on terminal.\nAsk before running commands.".into();
+        assert!(state.session_context_dirty());
+        assert_eq!(
+            state.inject_session_context(),
+            Some(BarAction::InjectSessionContext(
+                "Focus on terminal.\nAsk before running commands.".into()
+            ))
+        );
+        assert!(!state.session_context_dirty());
+        assert_eq!(state.inject_session_context(), None);
+
+        // Clearing while connected also becomes injectable so the model is told notes were cleared.
+        assert!(state.clear_session_context());
+        assert!(state.session_context_dirty());
+        assert_eq!(
+            state.inject_session_context(),
+            Some(BarAction::InjectSessionContext(String::new()))
+        );
+        assert!(!state.session_context_dirty());
+
+        // Re-adding notes, injecting, and disconnecting preserves notes for the next reconnect by default.
+        state.session_context = "Stay in read-only mode.".into();
+        assert!(state.inject_session_context().is_some());
+        state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+        assert_eq!(state.applied_session_context, None);
+        assert_eq!(state.session_context, "Stay in read-only mode.");
+        assert_eq!(
+            state.connect_action(),
+            Some(BarAction::Connect {
+                prompt: None,
+                mic: false,
+                system_audio: false,
+                overlay: true,
+                hyprland_bindings: true,
+                session_context: Some("Stay in read-only mode.".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn clear_on_disconnect_clears_only_after_active_session() {
+        let mut state = BarState::new(Options::parse_from(["freefall", "--bar", "--no-mic"]));
+        state.clear_context_on_disconnect = true;
+        state.session_context = "Keep across demo preview.".into();
+
+        // Stopping a Demo overlay preview must not wipe transient session notes.
+        state.apply_event(SessionEvent::State(ConnectionState::Demo));
+        assert_eq!(state.session_action(), Some(BarAction::Disconnect));
+        assert_eq!(state.session_context, "Keep across demo preview.");
+
+        // Local stop after connecting clears transient context.
+        state.connect_action();
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        assert_eq!(state.session_action(), Some(BarAction::Disconnect));
+        assert!(state.session_context.is_empty());
+        assert!(
+            state
+                .logs
+                .iter()
+                .any(|entry| entry.text.contains("Cleared transient session context"))
+        );
+
+        // Emergency stop (Esc Esc) also clears when enabled.
+        state.session_context = "Clear on emergency stop.".into();
+        state.connect_action();
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        let t0 = Instant::now();
+        assert_eq!(state.handle_escape(t0), None);
+        assert_eq!(
+            state.handle_escape(t0 + Duration::from_millis(200)),
+            Some(BarAction::EmergencyStop)
+        );
+        assert!(state.session_context.is_empty());
+
+        // Remote disconnect also clears when enabled.
+        state.session_context = "Clear on remote close.".into();
+        state.apply_event(SessionEvent::State(ConnectionState::Connecting));
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+        assert!(state.session_context.is_empty());
+
+        // With clear_context_on_disconnect disabled (default), notes persist across reconnects.
+        state.clear_context_on_disconnect = false;
+        state.session_context = "Persist across reconnects.".into();
+        state.connect_action();
+        state.apply_event(SessionEvent::State(ConnectionState::Connected));
+        state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+        assert_eq!(state.session_context, "Persist across reconnects.");
+    }
+
+    #[tokio::test]
+    async fn wake_word_driver_prefs_pick_up_transient_context_and_respect_clear_on_disconnect()
+    -> Result<()> {
+        let mut base_opts = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
+        base_opts.apply_config(&ConfigFile {
+            context: Some("Persistent base instruction.".into()),
+            ..Default::default()
+        });
+
+        let mut prefs = DriverPrefs::from_options(&base_opts);
+        prefs.set_session_context(Some("  Wake-triggered task context.  ".into()));
+
+        let wake_opts = prefs.wake_session_options(&base_opts);
+        assert!(wake_opts.mic());
+        assert_eq!(wake_opts.prompt(), "");
+        assert_eq!(
+            wake_opts.session_context(),
+            Some("Wake-triggered task context.")
+        );
+        let wake_offer = crate::sandbox::SCREEN.session(&wake_opts);
+        let wake_ctx = wake_offer["context"].as_str().unwrap();
+        assert!(wake_ctx.contains(
+            "Persistent base instruction.\n\nSession notes:\nWake-triggered task context."
+        ));
+
+        // Default keeps transient notes across disconnects for the next wake trigger.
+        prefs.on_session_disconnected();
+        assert_eq!(
+            prefs.wake_session_options(&base_opts).session_context(),
+            Some("Wake-triggered task context.")
+        );
+
+        // Enabling clear_context_on_disconnect clears transient notes after a session ends.
+        prefs.clear_context_on_disconnect = true;
+        prefs.on_session_disconnected();
+        assert_eq!(
+            prefs.wake_session_options(&base_opts).session_context(),
+            None
+        );
+        let after_clear = crate::sandbox::SCREEN.session(&prefs.wake_session_options(&base_opts));
+        let after_ctx = after_clear["context"].as_str().unwrap();
+        assert!(after_ctx.contains("Persistent base instruction."));
+        assert!(!after_ctx.contains("Session notes:"));
+
+        // Also verify spawn_driver processes context sync/inject actions cleanly offline.
+        let (action_tx, action_rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let repaint = Arc::new(Mutex::new(None));
+        let driver = spawn_driver(
+            &Handle::current(),
+            base_opts,
+            Trace::default(),
+            action_rx,
+            event_tx,
+            repaint,
+        );
+        action_tx
+            .send(BarAction::UpdateSessionContext(Some("Wake note".into())))
+            .unwrap();
+        action_tx
+            .send(BarAction::SetClearContextOnDisconnect(true))
+            .unwrap();
+        action_tx
+            .send(BarAction::InjectSessionContext("Updated wake note".into()))
+            .unwrap();
+        action_tx.send(BarAction::Shutdown).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), driver).await??;
+        Ok(())
+    }
+
+    #[test]
+    fn promote_session_context_to_defaults_appends_idempotently_and_handles_errors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_path = dir.path().join("freefall").join("config.toml");
+
+        let mut opts = Options::parse_from([
+            "freefall",
+            "--mode",
+            "linux",
+            "--bar",
+            "--context",
+            "CLI ONLY DO NOT LEAK",
+        ]);
+        opts.load_session_config_in(Some(dir.path()))?;
+        let mut state = BarState::new(opts);
+
+        // Empty transient context does nothing.
+        assert!(state.promote_session_context_to_defaults().is_none());
+        assert!(!config_path.exists());
+
+        // First promote writes to config.toml without leaking CLI --context.
+        state.session_context = "Keep replies brief.".into();
+        let saved = state
+            .promote_session_context_to_defaults()
+            .expect("first promote should save");
+        state.apply_saved_config(&saved);
+        assert_eq!(state.settings.context, "Keep replies brief.");
+        assert_eq!(
+            ConfigFile::load_from_path(&config_path)?.context.as_deref(),
+            Some("Keep replies brief.")
+        );
+        let raw = std::fs::read_to_string(&config_path)?;
+        assert!(!raw.contains("CLI ONLY DO NOT LEAK"));
+
+        // Re-promoting the exact same note is idempotent and does not duplicate.
+        assert!(state.promote_session_context_to_defaults().is_none());
+        assert_eq!(state.settings.context, "Keep replies brief.");
+        assert_eq!(
+            ConfigFile::load_from_path(&config_path)?.context.as_deref(),
+            Some("Keep replies brief.")
+        );
+
+        // Promoting a second distinct note appends with a blank line separator.
+        state.session_context = "Ask before submitting forms.".into();
+        let saved = state
+            .promote_session_context_to_defaults()
+            .expect("second promote should append and save");
+        state.apply_saved_config(&saved);
+        assert_eq!(
+            state.settings.context,
+            "Keep replies brief.\n\nAsk before submitting forms."
+        );
+        assert_eq!(
+            ConfigFile::load_from_path(&config_path)?.context.as_deref(),
+            Some("Keep replies brief.\n\nAsk before submitting forms.")
+        );
+
+        // If another Settings field is invalid, promote rolls back settings.context and leaves disk untouched.
+        let before_disk = std::fs::read_to_string(&config_path)?;
+        state.settings.timeout_text = "not-a-number".into();
+        state.session_context = "Should roll back.".into();
+        assert!(state.promote_session_context_to_defaults().is_none());
+        assert_eq!(
+            state.settings.context,
+            "Keep replies brief.\n\nAsk before submitting forms."
+        );
+        assert_eq!(std::fs::read_to_string(&config_path)?, before_disk);
+        assert!(matches!(state.status_tone, Tone::Error));
         Ok(())
     }
 }
