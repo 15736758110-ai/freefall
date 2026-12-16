@@ -2,6 +2,11 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.7.3]
+
+### Fixed
+- Fixed Android **Allow Shizuku** flow: surfaced Shizuku status and failure messages instead of silently dropping them, replaced stale pending permission requests on retry, failed pending permission on binder death, added a timeout to helper binding, checked `pingBinder()` before hardcoded package detection (supporting Sui and Shizuku forks), added **Open Shizuku** actions, and wrapped screen-control buttons in `FlowRow` so **Allow Shizuku** stays usable on narrow screens.
+
 ## [0.7.2]
 
 ### Fixed
