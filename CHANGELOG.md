@@ -2,6 +2,11 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.7.2]
+
+### Fixed
+- Disabled external Maven version-check lint rules (`AndroidGradlePluginVersion`, `GradleDependency`, `NewerVersionAvailable`) in Android `build.gradle.kts` so new upstream library releases no longer break reproducible CI and release builds.
+
 ## [0.7.1]
 
 ### Fixed

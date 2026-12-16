@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.7.2" date="2026-12-16">
+      <description>
+        <p>Disabled non-deterministic upstream dependency-update Android lint rules so CI and release builds stay reproducible.</p>
+      </description>
+    </release>
     <release version="0.7.1" date="2026-12-16">
       <description>
         <p>Fixed Fastlane changelog synchronization in CI and split GitHub Pages build and deploy jobs for the self-hosted F-Droid repository.</p>

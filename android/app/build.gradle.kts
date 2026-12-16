@@ -35,7 +35,7 @@ android {
         minSdk = 24
         targetSdk = 37
         versionCode = providers.environmentVariable("FREEFALL_VERSION_CODE").orNull?.toInt() ?: 3001
-        versionName = providers.environmentVariable("FREEFALL_VERSION_NAME").orNull ?: "0.7.1-dev"
+        versionName = providers.environmentVariable("FREEFALL_VERSION_NAME").orNull ?: "0.7.2-dev"
     }
 
     if (configuredSigningValues.isNotEmpty()) {
@@ -81,6 +81,8 @@ android {
         abortOnError = true
         checkDependencies = true
         warningsAsErrors = true
+        // Prevent external Maven releases from breaking reproducible CI builds.
+        disable += setOf("AndroidGradlePluginVersion", "GradleDependency", "NewerVersionAvailable")
     }
 
     packaging {
