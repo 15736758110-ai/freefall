@@ -50,16 +50,16 @@ fn synthesize_chime(chime: Chime, rate: u32) -> Vec<i16> {
 
 /// Play a brief non-blocking local chime. Errors are logged and ignored so
 /// audio output issues never disrupt wake-word detection or session control.
-pub fn play_chime(chime: Chime) {
+pub fn play_chime(chime: Chime, speaker_device: Option<String>) {
     tokio::spawn(async move {
-        if let Err(e) = play_chime_inner(chime).await {
+        if let Err(e) = play_chime_inner(chime, speaker_device).await {
             eprintln!("[WAKE] Chime playback skipped: {e:#}");
         }
     });
 }
 
 #[cfg(not(windows))]
-async fn play_chime_inner(chime: Chime) -> Result<()> {
+async fn play_chime_inner(chime: Chime, speaker_device: Option<String>) -> Result<()> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
 
@@ -70,16 +70,27 @@ async fn play_chime_inner(chime: Chime) -> Result<()> {
         bytes.extend_from_slice(&s.to_le_bytes());
     }
 
-    let mut proc = crate::process::command("pacat")
-        .args([
-            "--playback",
-            "--raw",
-            "--format=s16le",
-            "--channels=1",
-            &format!("--rate={rate}"),
-            "--latency-msec=60",
-            "--client-name=freefall-wake-chime",
-        ])
+    let resolved = crate::audio_devices::resolve_linux_output_device(speaker_device.as_deref());
+    if let crate::audio_devices::ResolvedDevice::FallbackToDefault { requested } = &resolved {
+        eprintln!(
+            "[WAKE] Saved speaker \"{requested}\" unavailable for chime; falling back to system default"
+        );
+    }
+
+    let mut command = crate::process::command("pacat");
+    command.args([
+        "--playback",
+        "--raw",
+        "--format=s16le",
+        "--channels=1",
+        &format!("--rate={rate}"),
+        "--latency-msec=60",
+        "--client-name=freefall-wake-chime",
+    ]);
+    if let Some(dev) = resolved.device_arg() {
+        command.arg(format!("--device={dev}"));
+    }
+    let mut proc = command
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -95,8 +106,8 @@ async fn play_chime_inner(chime: Chime) -> Result<()> {
 }
 
 #[cfg(windows)]
-async fn play_chime_inner(chime: Chime) -> Result<()> {
-    tokio::task::spawn_blocking(move || windows_audio::play_chime_blocking(chime))
+async fn play_chime_inner(chime: Chime, speaker_device: Option<String>) -> Result<()> {
+    tokio::task::spawn_blocking(move || windows_audio::play_chime_blocking(chime, speaker_device))
         .await
         .context("Windows wake chime thread panicked")?
 }
@@ -112,20 +123,31 @@ pub struct MicStream {
 
 impl MicStream {
     #[cfg(not(windows))]
-    pub fn open() -> Result<Self> {
+    pub fn open(mic_device: Option<&str>) -> Result<Self> {
         use std::process::Stdio;
         use tokio::io::AsyncReadExt;
 
-        let mut child = crate::process::command("pacat")
-            .args([
-                "--record",
-                "--raw",
-                "--format=s16le",
-                &format!("--rate={SAMPLE_RATE}"),
-                "--channels=1",
-                "--latency-msec=80",
-                "--client-name=freefall-wake",
-            ])
+        let resolved = crate::audio_devices::resolve_linux_input_device(mic_device);
+        if let crate::audio_devices::ResolvedDevice::FallbackToDefault { requested } = &resolved {
+            eprintln!(
+                "[WAKE] Saved microphone \"{requested}\" unavailable; falling back to system default"
+            );
+        }
+
+        let mut command = crate::process::command("pacat");
+        command.args([
+            "--record",
+            "--raw",
+            "--format=s16le",
+            &format!("--rate={SAMPLE_RATE}"),
+            "--channels=1",
+            "--latency-msec=80",
+            "--client-name=freefall-wake",
+        ]);
+        if let Some(dev) = resolved.device_arg() {
+            command.arg(format!("--device={dev}"));
+        }
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -159,8 +181,8 @@ impl MicStream {
     }
 
     #[cfg(windows)]
-    pub fn open() -> Result<Self> {
-        windows_audio::open_mic()
+    pub fn open(mic_device: Option<&str>) -> Result<Self> {
+        windows_audio::open_mic(mic_device.map(str::to_owned))
     }
 
     pub async fn next_chunk(&mut self) -> Option<Vec<f32>> {
@@ -253,7 +275,7 @@ mod windows_audio {
         }
     }
 
-    pub fn open_mic() -> Result<MicStream> {
+    pub fn open_mic(mic_device: Option<String>) -> Result<MicStream> {
         let (tx, rx) = mpsc::channel::<Vec<f32>>(16);
         let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<()>>(1);
         let (stop_tx, stop_rx) = std_mpsc::channel::<()>();
@@ -261,14 +283,10 @@ mod windows_audio {
         thread::Builder::new()
             .name("wake-wasapi-mic".into())
             .spawn(move || {
-                let init = || -> Result<cpal::Stream> {
-                    let host = cpal::default_host();
-                    let device = host
-                        .default_input_device()
-                        .context("No default Windows microphone found")?;
+                let open_device = |device: &cpal::Device| -> Result<cpal::Stream> {
                     let supported = device
                         .default_input_config()
-                        .context("Reading default Windows microphone config")?;
+                        .context("Reading Windows microphone config")?;
                     let channels = usize::from(supported.channels());
                     let in_rate = supported.sample_rate();
                     let sample_format = supported.sample_format();
@@ -360,6 +378,40 @@ mod windows_audio {
                     Ok(stream)
                 };
 
+                let init = || -> Result<cpal::Stream> {
+                    let host = cpal::default_host();
+                    let (device, resolved) = crate::audio_devices::pick_cpal_input_device(
+                        &host,
+                        mic_device.as_deref(),
+                    );
+                    if let crate::audio_devices::ResolvedDevice::FallbackToDefault { requested } =
+                        &resolved
+                    {
+                        eprintln!(
+                            "[WAKE] Saved microphone \"{requested}\" unavailable; falling back to system default"
+                        );
+                    }
+                    let device = device.context("No Windows microphone found")?;
+                    match open_device(&device) {
+                        Ok(stream) => Ok(stream),
+                        Err(err)
+                            if matches!(
+                                resolved,
+                                crate::audio_devices::ResolvedDevice::Selected(_)
+                            ) =>
+                        {
+                            eprintln!(
+                                "[WAKE] Failed to open saved microphone ({err:#}); falling back to system default"
+                            );
+                            let fallback = host
+                                .default_input_device()
+                                .context("No default Windows microphone found")?;
+                            open_device(&fallback)
+                        }
+                        Err(err) => Err(err),
+                    }
+                };
+
                 match init() {
                     Ok(_stream) => {
                         let _ = ready_tx.send(Ok(()));
@@ -378,76 +430,94 @@ mod windows_audio {
         Ok(MicStream { rx, _stop: stop_tx })
     }
 
-    pub fn play_chime_blocking(chime: Chime) -> Result<()> {
+    pub fn play_chime_blocking(chime: Chime, speaker_device: Option<String>) -> Result<()> {
         let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .context("No default Windows audio output device")?;
-        let supported = device
-            .default_output_config()
-            .context("Reading default Windows speaker config")?;
-        let channels = usize::from(supported.channels()).max(1);
-        let out_rate = supported.sample_rate();
-        let sample_format = supported.sample_format();
-        let config: StreamConfig = supported.into();
-
-        let mono = synthesize_chime(chime, out_rate);
-        let duration_ms = ((mono.len() as u64 * 1000) / u64::from(out_rate)).max(50);
-        let mut expanded = VecDeque::with_capacity(mono.len() * channels);
-        for s in mono {
-            for _ in 0..channels {
-                expanded.push_back(s);
-            }
+        let (device, resolved) =
+            crate::audio_devices::pick_cpal_output_device(&host, speaker_device.as_deref());
+        if let crate::audio_devices::ResolvedDevice::FallbackToDefault { requested } = &resolved {
+            eprintln!(
+                "[WAKE] Saved speaker \"{requested}\" unavailable for chime; falling back to system default"
+            );
         }
-        let queue = Arc::new(StdMutex::new(expanded));
-        let err_fn = |_| {};
+        let device = device.context("No Windows audio output device")?;
+        let play_on = |dev: &cpal::Device| -> Result<()> {
+            let supported = dev
+                .default_output_config()
+                .context("Reading Windows speaker config")?;
+            let channels = usize::from(supported.channels()).max(1);
+            let out_rate = supported.sample_rate();
+            let sample_format = supported.sample_format();
+            let config: StreamConfig = supported.into();
 
-        fn fill<T: Sample + FromSample<i16>>(out: &mut [T], q: &StdMutex<VecDeque<i16>>) {
-            let mut guard = q.lock().ok();
-            for slot in out.iter_mut() {
-                let sample = guard.as_mut().and_then(|d| d.pop_front()).unwrap_or(0);
-                *slot = T::from_sample(sample);
+            let mono = synthesize_chime(chime, out_rate);
+            let duration_ms = ((mono.len() as u64 * 1000) / u64::from(out_rate)).max(50);
+            let mut expanded = VecDeque::with_capacity(mono.len() * channels);
+            for s in mono {
+                for _ in 0..channels {
+                    expanded.push_back(s);
+                }
             }
-        }
+            let queue = Arc::new(StdMutex::new(expanded));
+            let err_fn = |_| {};
 
-        let stream = match sample_format {
-            SampleFormat::F32 => {
-                let q = queue.clone();
-                device.build_output_stream(
-                    config,
-                    move |data: &mut [f32], _| fill(data, &q),
-                    err_fn,
-                    None,
-                )
+            fn fill<T: Sample + FromSample<i16>>(out: &mut [T], q: &StdMutex<VecDeque<i16>>) {
+                let mut guard = q.lock().ok();
+                for slot in out.iter_mut() {
+                    let sample = guard.as_mut().and_then(|d| d.pop_front()).unwrap_or(0);
+                    *slot = T::from_sample(sample);
+                }
             }
-            SampleFormat::I16 => {
-                let q = queue.clone();
-                device.build_output_stream(
-                    config,
-                    move |data: &mut [i16], _| fill(data, &q),
-                    err_fn,
-                    None,
-                )
+
+            let stream = match sample_format {
+                SampleFormat::F32 => {
+                    let q = queue.clone();
+                    dev.build_output_stream(
+                        config,
+                        move |data: &mut [f32], _| fill(data, &q),
+                        err_fn,
+                        None,
+                    )
+                }
+                SampleFormat::I16 => {
+                    let q = queue.clone();
+                    dev.build_output_stream(
+                        config,
+                        move |data: &mut [i16], _| fill(data, &q),
+                        err_fn,
+                        None,
+                    )
+                }
+                SampleFormat::U16 => {
+                    let q = queue.clone();
+                    dev.build_output_stream(
+                        config,
+                        move |data: &mut [u16], _| fill(data, &q),
+                        err_fn,
+                        None,
+                    )
+                }
+                other => {
+                    return Err(anyhow!(
+                        "Unsupported WASAPI output sample format: {other:?}"
+                    ));
+                }
             }
-            SampleFormat::U16 => {
-                let q = queue.clone();
-                device.build_output_stream(
-                    config,
-                    move |data: &mut [u16], _| fill(data, &q),
-                    err_fn,
-                    None,
-                )
+            .context("Opening Windows chime speaker stream")?;
+            stream.play().context("Playing Windows wake chime")?;
+            thread::sleep(Duration::from_millis(duration_ms + 80));
+            Ok(())
+        };
+
+        match play_on(&device) {
+            Ok(()) => Ok(()),
+            Err(err) if matches!(resolved, crate::audio_devices::ResolvedDevice::Selected(_)) => {
+                let fallback = host
+                    .default_output_device()
+                    .context("No default Windows audio output device")?;
+                play_on(&fallback).map_err(|_| err)
             }
-            other => {
-                return Err(anyhow!(
-                    "Unsupported WASAPI output sample format: {other:?}"
-                ));
-            }
+            Err(err) => Err(err),
         }
-        .context("Opening Windows chime speaker stream")?;
-        stream.play().context("Playing Windows wake chime")?;
-        thread::sleep(Duration::from_millis(duration_ms + 80));
-        Ok(())
     }
 }
 
@@ -463,5 +533,81 @@ mod tests {
             assert!(samples.iter().any(|&s| s.abs() > 1000));
             assert!(samples.iter().all(|&s| s.abs() <= 10_000));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn wake_mic_passes_selected_device_and_falls_back_when_unplugged() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::env::var_os("FREEFALL_FAKE_WAKE_AUDIO").is_none() {
+            let dir = tempfile::tempdir()?;
+            let pactl = dir.path().join("pactl");
+            std::fs::write(
+                &pactl,
+                r#"#!/bin/sh
+case "$*" in
+    "list short sources")
+        printf '1\talsa_input.usb-Mic\tPipeWire\ts16le 1ch 16000Hz\tRUNNING\n'
+        ;;
+    *) exit 1 ;;
+esac
+"#,
+            )?;
+            std::fs::set_permissions(&pactl, std::fs::Permissions::from_mode(0o700))?;
+
+            let pacat = dir.path().join("pacat");
+            std::fs::write(
+                &pacat,
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> wake-pacat.args
+"$CAT" chunk.pcm
+"#,
+            )?;
+            std::fs::set_permissions(&pacat, std::fs::Permissions::from_mode(0o700))?;
+            std::fs::write(
+                dir.path().join("chunk.pcm"),
+                vec![0u8; MIC_CHUNK_SAMPLES * 2],
+            )?;
+
+            let status = tokio::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "wake::audio::tests::wake_mic_passes_selected_device_and_falls_back_when_unplugged",
+                ])
+                .env_clear()
+                .env("FREEFALL_FAKE_WAKE_AUDIO", dir.path())
+                .env("PATH", dir.path())
+                .env(
+                    "CAT",
+                    crate::options::executable("cat").context("missing cat")?,
+                )
+                .current_dir(dir.path())
+                .status()
+                .await?;
+            anyhow::ensure!(status.success(), "isolated wake audio test failed");
+            return Ok(());
+        }
+
+        let mut selected = MicStream::open(Some("alsa_input.usb-Mic"))?;
+        assert_eq!(
+            selected.next_chunk().await.map(|c| c.len()),
+            Some(MIC_CHUNK_SAMPLES)
+        );
+        drop(selected);
+
+        let mut fallback = MicStream::open(Some("alsa_input.unplugged"))?;
+        assert_eq!(
+            fallback.next_chunk().await.map(|c| c.len()),
+            Some(MIC_CHUNK_SAMPLES)
+        );
+        drop(fallback);
+
+        let logged = std::fs::read_to_string("wake-pacat.args")?;
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("--device=alsa_input.usb-Mic"));
+        assert!(!lines[1].contains("--device="));
+        Ok(())
     }
 }

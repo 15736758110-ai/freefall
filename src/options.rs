@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     actions::Actions,
+    audio_devices::{normalize_device_name, validate_device_name},
     config::{
         ConfigFile, DEFAULT_FPS, DEFAULT_REASONING_EFFORT, default_config_dir,
         resolve_load_path_in, resolve_save_path_in,
@@ -176,6 +177,9 @@ pub struct Options {
     /// Do not send the microphone (overrides config.toml).
     #[arg(long)]
     no_mic: bool,
+    /// Microphone device name or PulseAudio/PipeWire source ID (use "default" for system default).
+    #[arg(long, value_name = "DEVICE")]
+    mic_device: Option<String>,
     /// Share the default Linux output. With --mic, use separate tracks or prioritize speech.
     #[cfg_attr(target_os = "linux", arg(long, conflicts_with = "audio_input"))]
     #[cfg_attr(not(target_os = "linux"), arg(skip))]
@@ -190,6 +194,9 @@ pub struct Options {
     /// Play incoming WebRTC audio through the default speaker (Rust).
     #[arg(long)]
     play_audio: bool,
+    /// Speaker device name or PulseAudio/PipeWire sink ID (use "default" for system default).
+    #[arg(long, value_name = "DEVICE")]
+    speaker_device: Option<String>,
     /// Read ink labels locally (eSpeak NG on Linux, Windows Speech API on Windows).
     #[arg(long)]
     speak_labels: bool,
@@ -326,6 +333,20 @@ impl Options {
 
     pub fn set_mic(&mut self, enabled: bool) {
         self.session_mic = Some(enabled);
+    }
+
+    pub fn mic_device(&self) -> Option<String> {
+        match self.mic_device.as_deref() {
+            Some(cli) => normalize_device_name(Some(cli)),
+            None => normalize_device_name(self.loaded_config.mic_device.as_deref()),
+        }
+    }
+
+    pub fn speaker_device(&self) -> Option<String> {
+        match self.speaker_device.as_deref() {
+            Some(cli) => normalize_device_name(Some(cli)),
+            None => normalize_device_name(self.loaded_config.speaker_device.as_deref()),
+        }
     }
 
     pub fn system_audio(&self) -> bool {
@@ -503,6 +524,7 @@ impl Options {
             (self.bar_theme.is_some(), "--bar-theme"),
             (self.mic, "--mic"),
             (self.no_mic, "--no-mic"),
+            (self.mic_device.is_some(), "--mic-device"),
             #[cfg(target_os = "linux")]
             (self.system_audio, "--system-audio"),
             (self.no_overlay, "--no-overlay"),
@@ -514,6 +536,7 @@ impl Options {
             (self.no_typewriter, "--no-typewriter"),
             (self.auto_connect, "--auto-connect"),
             (self.play_audio, "--play-audio"),
+            (self.speaker_device.is_some(), "--speaker-device"),
             (self.speak_labels, "--speak-labels"),
             (self.reasoning_effort.is_some(), "--reasoning-effort"),
             (self.fps.is_some(), "--fps"),
@@ -615,6 +638,12 @@ impl Options {
                 || (self.mode == Mode::Linux && self.transport() == Transport::Rust),
             "--system-audio requires --mode linux and the native Rust transport"
         );
+        if let Some(device) = &self.mic_device {
+            validate_device_name(device)?;
+        }
+        if let Some(device) = &self.speaker_device {
+            validate_device_name(device)?;
+        }
         self.wake_config().validate()?;
         if self.wake_word {
             ensure!(
@@ -1225,6 +1254,7 @@ mod tests {
             r#"
 bar_theme = "dark"
 mic = true
+mic_device = "alsa_input.usb-Yeti"
 system_audio = true
 overlay = false
 hyprland_bindings = false
@@ -1232,6 +1262,7 @@ portal_input = "dbus"
 monitors = "all"
 auto_connect = true
 play_audio = true
+speaker_device = "alsa_output.usb-DAC"
 speak_labels = true
 reasoning_effort = "high"
 fps = 18.0
@@ -1258,6 +1289,10 @@ argv = ["uname", "-sm"]
         );
         assert_eq!(from_toml.bar_theme(), BarTheme::Dark);
         assert!(from_toml.mic());
+        assert_eq!(
+            from_toml.mic_device().as_deref(),
+            Some("alsa_input.usb-Yeti")
+        );
         #[cfg(target_os = "linux")]
         assert!(from_toml.system_audio());
         assert!(from_toml.no_overlay());
@@ -1266,6 +1301,10 @@ argv = ["uname", "-sm"]
         assert_eq!(from_toml.monitors(), Monitors::All);
         assert!(from_toml.auto_connect());
         assert!(from_toml.play_audio());
+        assert_eq!(
+            from_toml.speaker_device().as_deref(),
+            Some("alsa_output.usb-DAC")
+        );
         assert!(from_toml.speak_labels());
         assert_eq!(from_toml.reasoning_effort(), "high");
         assert!((from_toml.fps() - 18.0).abs() < 1e-6);
@@ -1295,6 +1334,10 @@ argv = ["uname", "-sm"]
             "eis",
             "--monitors",
             "focused",
+            "--mic-device",
+            "default",
+            "--speaker-device",
+            "alsa_output.hdmi",
             "--no-wake-word",
         ]);
         overridden.load_session_config()?;
@@ -1306,6 +1349,11 @@ argv = ["uname", "-sm"]
         assert!(overridden.share_hyprland_bindings());
         assert_eq!(overridden.portal_input(), PortalInputMode::Eis);
         assert_eq!(overridden.monitors(), Monitors::Focused);
+        assert_eq!(overridden.mic_device(), None);
+        assert_eq!(
+            overridden.speaker_device().as_deref(),
+            Some("alsa_output.hdmi")
+        );
         assert!(!overridden.wake_word_enabled());
 
         // Config audio flags do not break Chrome --ui transport.
@@ -1329,6 +1377,8 @@ argv = ["uname", "-sm"]
             "--bar-theme",
             "light",
             "--mic",
+            "--mic-device",
+            "cli-mic",
             "--monitors",
             "all",
             "--no-typewriter",
@@ -1338,6 +1388,8 @@ argv = ["uname", "-sm"]
             "eis",
             "--auto-connect",
             "--play-audio",
+            "--speaker-device",
+            "cli-speaker",
             "--speak-labels",
             "--reasoning-effort",
             "high",
@@ -1365,6 +1417,7 @@ argv = ["uname", "-sm"]
         let mut updated = ConfigFile {
             bar_theme: Some(BarTheme::Dark),
             mic: Some(false),
+            mic_device: Some("config-mic".into()),
             system_audio: Some(false),
             overlay: Some(true),
             monitors: Some(Monitors::Focused),
@@ -1373,6 +1426,7 @@ argv = ["uname", "-sm"]
             portal_input: Some(PortalInputMode::Dbus),
             auto_connect: Some(false),
             play_audio: Some(false),
+            speaker_device: Some("config-speaker".into()),
             speak_labels: Some(false),
             reasoning_effort: Some("low".into()),
             fps: Some(24.0),
@@ -1402,6 +1456,7 @@ argv = ["uname", "-sm"]
         // Every explicit CLI override must remain in force.
         assert_eq!(opts.bar_theme(), BarTheme::Light);
         assert!(opts.mic());
+        assert_eq!(opts.mic_device().as_deref(), Some("cli-mic"));
         #[cfg(target_os = "linux")]
         assert!(opts.system_audio());
         assert!(!opts.overlay());
@@ -1411,6 +1466,7 @@ argv = ["uname", "-sm"]
         assert_eq!(opts.portal_input(), PortalInputMode::Eis);
         assert!(opts.auto_connect());
         assert!(opts.play_audio());
+        assert_eq!(opts.speaker_device().as_deref(), Some("cli-speaker"));
         assert!(opts.speak_labels());
         assert_eq!(opts.reasoning_effort(), "high");
         assert!((opts.fps() - 5.0).abs() < 1e-6);
@@ -1435,6 +1491,8 @@ argv = ["uname", "-sm"]
         assert!(plain.typewriter_enabled());
         assert_eq!(plain.bar_theme(), BarTheme::Dark);
         assert!(!plain.mic());
+        assert_eq!(plain.mic_device().as_deref(), Some("config-mic"));
+        assert_eq!(plain.speaker_device().as_deref(), Some("config-speaker"));
         assert!(plain.overlay());
         assert!(plain.share_hyprland_bindings());
         assert_eq!(plain.portal_input(), PortalInputMode::Dbus);

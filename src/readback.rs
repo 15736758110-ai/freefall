@@ -29,7 +29,7 @@ async fn pipe(program: &str, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[cfg(not(windows))]
-async fn speak(text: &str) -> Result<()> {
+async fn speak(text: &str, speaker_device: Option<&str>) -> Result<()> {
     let wav = pipe("espeak-ng", &["--stdin", "--stdout"], text.as_bytes()).await?;
     let reader = hound::WavReader::new(std::io::Cursor::new(&wav))?;
     let spec = reader.spec();
@@ -38,25 +38,32 @@ async fn speak(text: &str) -> Result<()> {
         "Unexpected speech audio format"
     );
     let offset = reader.into_inner().position() as usize;
-    pipe(
-        "pacat",
-        &[
-            "--playback",
-            "--raw",
-            "--format=s16le",
-            "--channels=1",
-            &format!("--rate={}", spec.sample_rate),
-            "--latency-msec=75",
-            "--client-name=freefall-readback",
-        ],
-        &wav[offset..],
-    )
-    .await?;
+    let rate_arg = format!("--rate={}", spec.sample_rate);
+    let resolved = crate::audio_devices::resolve_linux_output_device(speaker_device);
+    if let crate::audio_devices::ResolvedDevice::FallbackToDefault { requested } = &resolved {
+        eprintln!(
+            "[LOCAL SPEECH] Saved speaker \"{requested}\" unavailable; falling back to system default"
+        );
+    }
+    let device_arg = resolved.device_arg().map(|dev| format!("--device={dev}"));
+    let mut args = vec![
+        "--playback",
+        "--raw",
+        "--format=s16le",
+        "--channels=1",
+        rate_arg.as_str(),
+        "--latency-msec=75",
+        "--client-name=freefall-readback",
+    ];
+    if let Some(dev) = device_arg.as_deref() {
+        args.push(dev);
+    }
+    pipe("pacat", &args, &wav[offset..]).await?;
     Ok(())
 }
 
 #[cfg(windows)]
-async fn speak(text: &str) -> Result<()> {
+async fn speak(text: &str, _speaker_device: Option<&str>) -> Result<()> {
     // Use Windows' built-in SAPI speech synthesizer via PowerShell, passing
     // the label text over stdin so shell escaping is never needed.
     let shell = crate::options::executable("powershell")
@@ -106,14 +113,19 @@ pub struct Readback {
 }
 
 impl Readback {
-    pub fn start() -> Self {
+    pub fn start(speaker_device: Option<String>) -> Self {
         let (queue, mut rx) = broadcast::channel::<String>(4);
         let job = tokio::spawn(async move {
             loop {
                 match rx.recv().await {
                     Ok(text) => {
                         println!("[LOCAL SPEECH] Reading ink label");
-                        match timeout(Duration::from_secs(120), speak(&text)).await {
+                        match timeout(
+                            Duration::from_secs(120),
+                            speak(&text, speaker_device.as_deref()),
+                        )
+                        .await
+                        {
                             Ok(Ok(())) => {}
                             Ok(Err(e)) => eprintln!("[LOCAL SPEECH] {e:#}"),
                             Err(_) => eprintln!("[LOCAL SPEECH] Playback timeout"),

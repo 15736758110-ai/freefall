@@ -55,6 +55,8 @@ pub struct Options {
     pub play: bool,
     pub input: Option<PathBuf>,
     pub output: Option<PathBuf>,
+    pub mic_device: Option<String>,
+    pub speaker_device: Option<String>,
 }
 
 #[derive(Default)]
@@ -91,7 +93,37 @@ enum PulseStream {
 }
 
 #[cfg(not(windows))]
-fn pulse(stream: PulseStream) -> Result<Child> {
+fn resolve_pulse_device(stream: PulseStream, requested: Option<&str>) -> Option<String> {
+    use freefall::audio_devices::{
+        ResolvedDevice, resolve_linux_input_device, resolve_linux_output_device,
+    };
+
+    let resolved = match stream {
+        PulseStream::Microphone => resolve_linux_input_device(requested),
+        PulseStream::Playback => resolve_linux_output_device(requested),
+        #[cfg(target_os = "linux")]
+        PulseStream::Monitor => return None,
+    };
+    match resolved {
+        ResolvedDevice::SystemDefault => None,
+        ResolvedDevice::Selected(id) => Some(id),
+        ResolvedDevice::FallbackToDefault { requested } => {
+            let role = match stream {
+                PulseStream::Microphone => "microphone",
+                PulseStream::Playback => "speaker",
+                #[cfg(target_os = "linux")]
+                PulseStream::Monitor => "monitor",
+            };
+            log(format!(
+                "[AUDIO] Saved {role} \"{requested}\" unavailable; falling back to system default"
+            ));
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn pulse(stream: PulseStream, device: Option<&str>) -> Result<Child> {
     let mut command = Command::new("pacat");
     command
         .args([
@@ -104,8 +136,14 @@ fn pulse(stream: PulseStream) -> Result<Child> {
         ])
         .kill_on_drop(true);
     #[cfg(target_os = "linux")]
-    if matches!(stream, PulseStream::Monitor) {
+    let is_monitor = matches!(stream, PulseStream::Monitor);
+    #[cfg(not(target_os = "linux"))]
+    let is_monitor = false;
+
+    if is_monitor {
         command.arg("--device=@DEFAULT_MONITOR@");
+    } else if let Some(dev) = resolve_pulse_device(stream, device) {
+        command.arg(format!("--device={dev}"));
     }
     if !matches!(stream, PulseStream::Playback) {
         command
@@ -202,7 +240,7 @@ mod wasapi {
     }
 
     impl Mic {
-        pub fn open() -> Result<Self> {
+        pub fn open(device_name: Option<String>) -> Result<Self> {
             let (frame_tx, frame_rx) = mpsc::channel::<Vec<i16>>(16);
             let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<()>>(1);
             let (stop_tx, stop_rx) = std_mpsc::channel::<()>();
@@ -210,14 +248,10 @@ mod wasapi {
             thread::Builder::new()
                 .name("wasapi-mic".into())
                 .spawn(move || {
-                    let init = || -> Result<cpal::Stream> {
-                        let host = cpal::default_host();
-                        let device = host
-                            .default_input_device()
-                            .context("No default Windows microphone found")?;
+                    let open_device = |device: &cpal::Device| -> Result<cpal::Stream> {
                         let supported = device
                             .default_input_config()
-                            .context("Reading default Windows microphone config")?;
+                            .context("Reading Windows microphone config")?;
                         let channels = usize::from(supported.channels());
                         let in_rate = supported.sample_rate();
                         let sample_format = supported.sample_format();
@@ -312,6 +346,41 @@ mod wasapi {
                         Ok(stream)
                     };
 
+                    let init = || -> Result<cpal::Stream> {
+                        let host = cpal::default_host();
+                        let (device, resolved) = freefall::audio_devices::pick_cpal_input_device(
+                            &host,
+                            device_name.as_deref(),
+                        );
+                        if let freefall::audio_devices::ResolvedDevice::FallbackToDefault {
+                            requested,
+                        } = &resolved
+                        {
+                            crate::log(format!(
+                                "[AUDIO] Saved microphone \"{requested}\" unavailable; falling back to system default"
+                            ));
+                        }
+                        let device = device.context("No Windows microphone found")?;
+                        match open_device(&device) {
+                            Ok(stream) => Ok(stream),
+                            Err(err)
+                                if matches!(
+                                    resolved,
+                                    freefall::audio_devices::ResolvedDevice::Selected(_)
+                                ) =>
+                            {
+                                crate::log(format!(
+                                    "[AUDIO] Failed to open saved microphone ({err:#}); falling back to system default"
+                                ));
+                                let fallback = host
+                                    .default_input_device()
+                                    .context("No default Windows microphone found")?;
+                                open_device(&fallback)
+                            }
+                            Err(err) => Err(err),
+                        }
+                    };
+
                     match init() {
                         Ok(_stream) => {
                             let _ = ready_tx.send(Ok(()));
@@ -351,7 +420,7 @@ mod wasapi {
     }
 
     impl Speaker {
-        pub fn open() -> Result<Self> {
+        pub fn open(device_name: Option<String>) -> Result<Self> {
             let queue = Arc::new(StdMutex::new(VecDeque::<i16>::new()));
             let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(u32, usize)>>(1);
             let (stop_tx, stop_rx) = std_mpsc::channel::<()>();
@@ -360,71 +429,103 @@ mod wasapi {
             thread::Builder::new()
                 .name("wasapi-speaker".into())
                 .spawn(move || {
-                    let init = || -> Result<(cpal::Stream, u32, usize)> {
-                        let host = cpal::default_host();
-                        let device = host
-                            .default_output_device()
-                            .context("No default Windows audio output device found")?;
-                        let supported = device
-                            .default_output_config()
-                            .context("Reading default Windows speaker config")?;
-                        let channels = usize::from(supported.channels());
-                        let out_rate = supported.sample_rate();
-                        let sample_format = supported.sample_format();
-                        let config: StreamConfig = supported.into();
-                        let err_fn = |err| {
-                            crate::log(format!("[AUDIO] WASAPI speaker error: {err}"));
+                    let open_device =
+                        |device: &cpal::Device| -> Result<(cpal::Stream, u32, usize)> {
+                            let supported = device
+                                .default_output_config()
+                                .context("Reading Windows speaker config")?;
+                            let channels = usize::from(supported.channels());
+                            let out_rate = supported.sample_rate();
+                            let sample_format = supported.sample_format();
+                            let config: StreamConfig = supported.into();
+                            let err_fn = |err| {
+                                crate::log(format!("[AUDIO] WASAPI speaker error: {err}"));
+                            };
+
+                            fn fill_output<T>(out: &mut [T], queue: &StdMutex<VecDeque<i16>>)
+                            where
+                                T: Sample + FromSample<i16>,
+                            {
+                                let mut guard = queue.lock().ok();
+                                for slot in out.iter_mut() {
+                                    let sample =
+                                        guard.as_mut().and_then(|q| q.pop_front()).unwrap_or(0);
+                                    *slot = T::from_sample(sample);
+                                }
+                            }
+
+                            let stream = match sample_format {
+                                SampleFormat::F32 => {
+                                    let q = queue_cb.clone();
+                                    device.build_output_stream(
+                                        config,
+                                        move |data: &mut [f32], _| fill_output(data, &q),
+                                        err_fn,
+                                        None,
+                                    )
+                                }
+                                SampleFormat::I16 => {
+                                    let q = queue_cb.clone();
+                                    device.build_output_stream(
+                                        config,
+                                        move |data: &mut [i16], _| fill_output(data, &q),
+                                        err_fn,
+                                        None,
+                                    )
+                                }
+                                SampleFormat::U16 => {
+                                    let q = queue_cb.clone();
+                                    device.build_output_stream(
+                                        config,
+                                        move |data: &mut [u16], _| fill_output(data, &q),
+                                        err_fn,
+                                        None,
+                                    )
+                                }
+                                other => {
+                                    return Err(anyhow!(
+                                        "Unsupported WASAPI output sample format: {other:?}"
+                                    ));
+                                }
+                            }
+                            .context("Opening Windows speaker stream")?;
+                            stream.play().context("Starting Windows speaker stream")?;
+                            Ok((stream, out_rate, channels))
                         };
 
-                        fn fill_output<T>(out: &mut [T], queue: &StdMutex<VecDeque<i16>>)
-                        where
-                            T: Sample + FromSample<i16>,
+                    let init = || -> Result<(cpal::Stream, u32, usize)> {
+                        let host = cpal::default_host();
+                        let (device, resolved) = freefall::audio_devices::pick_cpal_output_device(
+                            &host,
+                            device_name.as_deref(),
+                        );
+                        if let freefall::audio_devices::ResolvedDevice::FallbackToDefault {
+                            requested,
+                        } = &resolved
                         {
-                            let mut guard = queue.lock().ok();
-                            for slot in out.iter_mut() {
-                                let sample =
-                                    guard.as_mut().and_then(|q| q.pop_front()).unwrap_or(0);
-                                *slot = T::from_sample(sample);
-                            }
+                            crate::log(format!(
+                                "[AUDIO] Saved speaker \"{requested}\" unavailable; falling back to system default"
+                            ));
                         }
-
-                        let stream = match sample_format {
-                            SampleFormat::F32 => {
-                                let q = queue_cb.clone();
-                                device.build_output_stream(
-                                    config,
-                                    move |data: &mut [f32], _| fill_output(data, &q),
-                                    err_fn,
-                                    None,
-                                )
-                            }
-                            SampleFormat::I16 => {
-                                let q = queue_cb.clone();
-                                device.build_output_stream(
-                                    config,
-                                    move |data: &mut [i16], _| fill_output(data, &q),
-                                    err_fn,
-                                    None,
-                                )
-                            }
-                            SampleFormat::U16 => {
-                                let q = queue_cb.clone();
-                                device.build_output_stream(
-                                    config,
-                                    move |data: &mut [u16], _| fill_output(data, &q),
-                                    err_fn,
-                                    None,
-                                )
-                            }
-                            other => {
-                                return Err(anyhow!(
-                                    "Unsupported WASAPI output sample format: {other:?}"
+                        let device = device.context("No Windows audio output device found")?;
+                        match open_device(&device) {
+                            Ok(opened) => Ok(opened),
+                            Err(err)
+                                if matches!(
+                                    resolved,
+                                    freefall::audio_devices::ResolvedDevice::Selected(_)
+                                ) =>
+                            {
+                                crate::log(format!(
+                                    "[AUDIO] Failed to open saved speaker ({err:#}); falling back to system default"
                                 ));
+                                let fallback = host
+                                    .default_output_device()
+                                    .context("No default Windows audio output device found")?;
+                                open_device(&fallback)
                             }
+                            Err(err) => Err(err),
                         }
-                        .context("Opening Windows speaker stream")?;
-                        stream.play().context("Starting Windows speaker stream")?;
-                        Ok((stream, out_rate, channels))
                     };
 
                     match init() {
@@ -473,8 +574,8 @@ struct PulseCapture(tokio::sync::broadcast::Receiver<Result<[i16; FRAME], String
 
 #[cfg(not(windows))]
 impl PulseCapture {
-    fn start(stream: PulseStream, readers: &mut JoinSet<()>) -> Result<Self> {
-        let mut child = pulse(stream).with_context(|| format!("Opening {stream:?}"))?;
+    fn start(stream: PulseStream, device: Option<&str>, readers: &mut JoinSet<()>) -> Result<Self> {
+        let mut child = pulse(stream, device).with_context(|| format!("Opening {stream:?}"))?;
         let mut stdout = child.stdout.take().context("Missing audio capture pipe")?;
         // Pulse sources have independent clocks. Keep up to 160 ms per source
         // and drop the oldest frames when capture runs ahead of the Opus clock.
@@ -615,22 +716,35 @@ impl Source {
         track: Arc<TrackLocalStaticSample>,
         stats: Arc<Stats>,
         mic_muted: Arc<AtomicBool>,
+        mic_device: Option<String>,
     ) -> Result<()> {
         #[cfg(not(windows))]
         let mut readers = JoinSet::new();
         #[cfg(not(windows))]
         let mut input = match self {
-            Self::Mic => Some(PulseCapture::start(PulseStream::Microphone, &mut readers)?),
+            Self::Mic => Some(PulseCapture::start(
+                PulseStream::Microphone,
+                mic_device.as_deref(),
+                &mut readers,
+            )?),
             #[cfg(target_os = "linux")]
-            Self::Monitor => Some(PulseCapture::start(PulseStream::Monitor, &mut readers)?),
+            Self::Monitor => Some(PulseCapture::start(
+                PulseStream::Monitor,
+                None,
+                &mut readers,
+            )?),
             #[cfg(target_os = "linux")]
-            Self::MicPriority => Some(PulseCapture::start(PulseStream::Microphone, &mut readers)?),
+            Self::MicPriority => Some(PulseCapture::start(
+                PulseStream::Microphone,
+                mic_device.as_deref(),
+                &mut readers,
+            )?),
             _ => None,
         };
         #[cfg(target_os = "linux")]
         let mut priority = if matches!(self, Self::MicPriority) {
             Some((
-                PulseCapture::start(PulseStream::Monitor, &mut readers)?,
+                PulseCapture::start(PulseStream::Monitor, None, &mut readers)?,
                 MicPriority::default(),
             ))
         } else {
@@ -638,7 +752,7 @@ impl Source {
         };
         #[cfg(windows)]
         let mut mic = if matches!(self, Self::Mic) {
-            Some(wasapi::Mic::open()?)
+            Some(wasapi::Mic::open(mic_device)?)
         } else {
             None
         };
@@ -648,7 +762,7 @@ impl Source {
         let mut pcm = [0i16; FRAME];
         #[cfg(target_os = "linux")]
         let mic_source = matches!(self, Self::Mic | Self::MicPriority);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(all(not(target_os = "linux"), not(windows)))]
         let mic_source = matches!(self, Self::Mic);
         loop {
             clock.tick().await;
@@ -708,6 +822,7 @@ impl Source {
 
 struct Sink {
     play: bool,
+    speaker_device: Option<String>,
     #[cfg(not(windows))]
     speaker: Option<Child>,
     #[cfg(windows)]
@@ -729,6 +844,7 @@ impl Sink {
         };
         Ok(Self {
             play: options.play,
+            speaker_device: options.speaker_device.clone(),
             speaker: None,
             file,
         })
@@ -744,7 +860,10 @@ impl Sink {
             #[cfg(not(windows))]
             {
                 if self.speaker.is_none() {
-                    self.speaker = Some(pulse(PulseStream::Playback)?);
+                    self.speaker = Some(pulse(
+                        PulseStream::Playback,
+                        self.speaker_device.as_deref(),
+                    )?);
                 }
                 let output = self
                     .speaker
@@ -757,7 +876,7 @@ impl Sink {
             #[cfg(windows)]
             {
                 if self.speaker.is_none() {
-                    self.speaker = Some(wasapi::Speaker::open()?);
+                    self.speaker = Some(wasapi::Speaker::open(self.speaker_device.clone())?);
                 }
                 if let Some(speaker) = &mut self.speaker {
                     speaker.write(pcm);
@@ -790,6 +909,7 @@ impl Sink {
 
 pub struct Audio {
     sources: Vec<Source>,
+    mic_device: Option<String>,
     sink: Arc<Mutex<Sink>>,
     stats: Arc<Stats>,
     mic_muted: Arc<AtomicBool>,
@@ -800,6 +920,7 @@ impl Audio {
     pub fn open(options: &Options) -> Result<Self> {
         Ok(Self {
             sources: Source::open(options)?,
+            mic_device: options.mic_device.clone(),
             sink: Arc::new(Mutex::new(Sink::open(options)?)),
             stats: Arc::default(),
             mic_muted: Arc::default(),
@@ -923,12 +1044,13 @@ impl Audio {
         for (source, track) in self.sources.drain(..).zip(tracks) {
             let stats = self.stats.clone();
             let mic_muted = self.mic_muted.clone();
+            let mic_device = self.mic_device.clone();
             let dc = dc.clone();
             self.tx.spawn(async move {
                 while dc.ready_state() != RTCDataChannelState::Open {
                     time::sleep(PERIOD).await;
                 }
-                if let Err(e) = source.transmit(track, stats, mic_muted).await {
+                if let Err(e) = source.transmit(track, stats, mic_muted, mic_device).await {
                     send(json!({"kind":"fatal","message":format!("Audio input failed: {e:#}")}));
                 }
             });
@@ -1122,7 +1244,7 @@ while "$CAT" "$source.pcm"; do "$SLEEP" 0.095; done
         assert_eq!(tracks.len(), 2);
         let mut tasks = JoinSet::new();
         for (source, track) in sound.sources.drain(..).zip(tracks) {
-            tasks.spawn(source.transmit(track, Arc::default(), Arc::default()));
+            tasks.spawn(source.transmit(track, Arc::default(), Arc::default(), None));
         }
         let mut received = std::collections::HashSet::new();
         for _ in 0..2 {
@@ -1268,7 +1390,7 @@ while "$CAT" "$source.pcm"; do "$SLEEP" 0.095; done
         sound.receive(&receiver);
         let track = add_track(&sender, opus, "audio", RTCRtpTransceiverDirection::Sendrecv).await?;
         connect(&sender, &receiver).await?;
-        let tx = tokio::spawn(source.transmit(track, Arc::default(), Arc::default()));
+        let tx = tokio::spawn(source.transmit(track, Arc::default(), Arc::default(), None));
         while sound.stats.rx_samples.load(Relaxed) < 16_000 {
             if tx.is_finished() {
                 tx.await??;
@@ -1286,5 +1408,94 @@ while "$CAT" "$source.pcm"; do "$SLEEP" 0.095; done
             .samples::<i16>()
             .collect::<hound::Result<Vec<_>>>()?;
         Ok(pcm)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_pacat_uses_selected_devices_and_falls_back_when_unplugged() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::env::var_os("FREEFALL_FAKE_AUDIO_DEVICES").is_none() {
+            let dir = tempfile::tempdir()?;
+            let pactl = dir.path().join("pactl");
+            std::fs::write(
+                &pactl,
+                r#"#!/bin/sh
+case "$*" in
+    "list short sources")
+        printf '1\talsa_input.usb-Yeti\tPipeWire\ts16le 1ch 48000Hz\tRUNNING\n'
+        printf '2\talsa_output.usb-DAC.monitor\tPipeWire\ts16le 2ch 48000Hz\tSUSPENDED\n'
+        ;;
+    "list short sinks")
+        printf '10\talsa_output.usb-DAC\tPipeWire\ts16le 2ch 48000Hz\tRUNNING\n'
+        ;;
+    *) exit 1 ;;
+esac
+"#,
+            )?;
+            std::fs::set_permissions(&pactl, std::fs::Permissions::from_mode(0o700))?;
+
+            let pacat = dir.path().join("pacat");
+            std::fs::write(
+                &pacat,
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> pacat.args
+case "$*" in
+    *--playback*)
+        "$CAT" > /dev/null
+        exit 0
+        ;;
+    *--record*)
+        "$CAT" silence.pcm
+        exit 0
+        ;;
+    *) exit 1 ;;
+esac
+"#,
+            )?;
+            std::fs::set_permissions(&pacat, std::fs::Permissions::from_mode(0o700))?;
+            std::fs::write(dir.path().join("silence.pcm"), vec![0u8; FRAME * 4])?;
+
+            let status = Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "audio::tests::linux_pacat_uses_selected_devices_and_falls_back_when_unplugged",
+                ])
+                .env_clear()
+                .env("FREEFALL_FAKE_AUDIO_DEVICES", dir.path())
+                .env("PATH", dir.path())
+                .env(
+                    "CAT",
+                    freefall::options::executable("cat").context("missing cat")?,
+                )
+                .current_dir(dir.path())
+                .status()
+                .await?;
+            ensure!(status.success(), "isolated device selection test failed");
+            return Ok(());
+        }
+
+        // Available saved mic & speaker pass `--device=<id>`.
+        let mut mic_ok = pulse(PulseStream::Microphone, Some("alsa_input.usb-Yeti"))?;
+        assert!(mic_ok.wait().await?.success());
+        let mut spk_ok = pulse(PulseStream::Playback, Some("alsa_output.usb-DAC"))?;
+        drop(spk_ok.stdin.take());
+        assert!(spk_ok.wait().await?.success());
+
+        // Unplugged saved mic & speaker omit `--device=...` and fall back to default.
+        let mut mic_fallback = pulse(PulseStream::Microphone, Some("alsa_input.unplugged"))?;
+        assert!(mic_fallback.wait().await?.success());
+        let mut spk_fallback = pulse(PulseStream::Playback, Some("alsa_output.unplugged"))?;
+        drop(spk_fallback.stdin.take());
+        assert!(spk_fallback.wait().await?.success());
+
+        let logged = std::fs::read_to_string("pacat.args")?;
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].contains("--device=alsa_input.usb-Yeti"));
+        assert!(lines[1].contains("--device=alsa_output.usb-DAC"));
+        assert!(!lines[2].contains("--device="));
+        assert!(!lines[3].contains("--device="));
+        Ok(())
     }
 }
