@@ -894,11 +894,19 @@ impl Linux {
                 if shifted && mask & 1 == 0 {
                     mod_codes.push(42);
                 }
-                return self.portal_keyboard()?.press_chord(code, &mod_codes).await;
+                let mut chars = key.chars();
+                let letter = chars.next().filter(|_| chars.next().is_none());
+                return self
+                    .portal_keyboard()?
+                    .press_chord(code, &mod_codes, letter)
+                    .await;
             }
             if let Ok((_, code, _)) = keys::modifier(&key.to_ascii_lowercase()) {
                 let mod_codes = keys::codes(mods)?;
-                return self.portal_keyboard()?.press_chord(code, &mod_codes).await;
+                return self
+                    .portal_keyboard()?
+                    .press_chord(code, &mod_codes, None)
+                    .await;
             }
             bail!("Unsupported key for portal input: {key}");
         }
@@ -1000,19 +1008,25 @@ impl Linux {
                 return Ok(());
             }
             if self.ydotool_available() {
-                return self
-                    .ydotool(&["type", "--key-delay", "1", "--", text])
-                    .await;
+                return self.ydotool_type(text).await;
             }
             return Err(Self::generic_wayland_unavailable_error());
         }
         if self.requires_virtual_input() || executable("wtype").is_some() {
             run("wtype", &["-s", "45", "--", text]).await?;
         } else {
-            self.ydotool(&["type", "--key-delay", "1", "--", text])
-                .await?;
+            self.ydotool_type(text).await?;
         }
         Ok(())
+    }
+
+    async fn ydotool_type(&self, text: &str) -> Result<()> {
+        ensure!(
+            text.is_ascii(),
+            "ydotool can only type ASCII text; install wtype to type {text:?}"
+        );
+        self.ydotool(&["type", "--key-delay", "1", "--", text])
+            .await
     }
 
     async fn type_text(&mut self, text: &str) -> Result<()> {
