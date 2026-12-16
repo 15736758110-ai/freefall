@@ -530,7 +530,7 @@ impl Desktop {
                 bytes.len() == r.width as usize * r.height as usize * 4,
                 "Unexpected X11 capture length"
             );
-            for px in bytes.chunks_exact_mut(4) {
+            for px in bytes.as_chunks_mut::<4>().0 {
                 px.swap(0, 2);
                 px[3] = 255;
             }
