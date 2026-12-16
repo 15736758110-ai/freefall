@@ -1,5 +1,6 @@
 //! Signaling and data-channel messages. Only this process reads account credentials.
 use std::env;
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 #[cfg(unix)]
@@ -171,7 +172,447 @@ fn format_endpoint_error(creds: &Credentials, status: StatusCode, body: &str) ->
     format!("HTTP {status}: {snippet}")
 }
 
-async fn probe_endpoint(http: &Client, creds: &Credentials, path: &str) -> String {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeSeverity {
+    Ok,
+    Warn,
+    Error,
+    Info,
+}
+
+impl ProbeSeverity {
+    pub fn max(self, other: Self) -> Self {
+        let rank = |s: Self| match s {
+            Self::Info => 0,
+            Self::Ok => 1,
+            Self::Warn => 2,
+            Self::Error => 3,
+        };
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeCheck {
+    pub key: String,
+    pub value: String,
+    pub severity: ProbeSeverity,
+}
+
+impl ProbeCheck {
+    pub fn new(key: impl Into<String>, value: impl Into<String>, severity: ProbeSeverity) -> Self {
+        Self {
+            key: key.into(),
+            value: value.into(),
+            severity,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeSection {
+    pub title: String,
+    pub key_width: usize,
+    pub checks: Vec<ProbeCheck>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountUsageSummary {
+    pub plan_type: Option<String>,
+    pub used_percent: Option<u64>,
+    pub limit_reached: Option<bool>,
+    pub credits_balance: Option<String>,
+    pub skydive_available: Option<bool>,
+}
+
+impl AccountUsageSummary {
+    pub fn format_concise_usage(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(plan) = &self.plan_type {
+            parts.push(format!("plan {plan}"));
+        }
+        if let Some(used) = self.used_percent {
+            if self.limit_reached == Some(true) {
+                parts.push(format!("{used}% used (limit reached)"));
+            } else {
+                parts.push(format!("{used}% used"));
+            }
+        } else if self.limit_reached == Some(true) {
+            parts.push("limit reached".into());
+        }
+        if let Some(balance) = &self.credits_balance {
+            parts.push(format!("balance {balance}"));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProbeCounts {
+    pub ok: usize,
+    pub warn: usize,
+    pub error: usize,
+    pub info: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeSummaryRow {
+    pub group: &'static str,
+    pub label: &'static str,
+    pub value: String,
+    pub severity: ProbeSeverity,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeReport {
+    pub sections: Vec<ProbeSection>,
+    pub account: AccountUsageSummary,
+}
+
+impl ProbeReport {
+    pub fn format_text(&self) -> String {
+        self.to_string()
+    }
+
+    pub fn redact_with(&mut self, creds: &Credentials) {
+        for section in &mut self.sections {
+            for check in &mut section.checks {
+                check.key = creds.redact(&check.key);
+                check.value = creds.redact(&check.value);
+            }
+        }
+        if let Some(plan) = &mut self.account.plan_type {
+            *plan = creds.redact(plan);
+        }
+        if let Some(balance) = &mut self.account.credits_balance {
+            *balance = creds.redact(balance);
+        }
+    }
+
+    pub fn counts(&self) -> ProbeCounts {
+        let mut counts = ProbeCounts::default();
+        for section in &self.sections {
+            for check in &section.checks {
+                match check.severity {
+                    ProbeSeverity::Ok => counts.ok += 1,
+                    ProbeSeverity::Warn => counts.warn += 1,
+                    ProbeSeverity::Error => counts.error += 1,
+                    ProbeSeverity::Info => counts.info += 1,
+                }
+            }
+        }
+        counts
+    }
+
+    pub fn section(&self, title: &str) -> Option<&ProbeSection> {
+        self.sections.iter().find(|s| s.title == title)
+    }
+
+    pub fn check(&self, section_title: &str, key: &str) -> Option<&ProbeCheck> {
+        self.section(section_title)?
+            .checks
+            .iter()
+            .find(|c| c.key == key)
+    }
+
+    /// Concise status rows for GUI summaries, derived from the same `ProbeReport` data.
+    pub fn summary_rows(&self) -> Vec<ProbeSummaryRow> {
+        let mut rows = Vec::new();
+
+        // Display & Overlay
+        if let Some(display) = self.check("System & Display", "display_mode") {
+            rows.push(ProbeSummaryRow {
+                group: "Display & Overlay",
+                label: "Display",
+                value: display.value.clone(),
+                severity: display.severity,
+            });
+        }
+        if let Some(gnome_ext) = self.check("System & Display", "gnome-overlay-ext") {
+            rows.push(ProbeSummaryRow {
+                group: "Display & Overlay",
+                label: "Overlay",
+                value: format!("GNOME extension {}", gnome_ext.value),
+                severity: gnome_ext.severity,
+            });
+        } else if let Some(layer) = self.check("System & Display", "wlr-layer-shell") {
+            rows.push(ProbeSummaryRow {
+                group: "Display & Overlay",
+                label: "Overlay",
+                value: format!("wlr-layer-shell: {}", layer.value),
+                severity: layer.severity,
+            });
+        } else if let Some(overlay) = self.check("System & Display", "overlay") {
+            rows.push(ProbeSummaryRow {
+                group: "Display & Overlay",
+                label: "Overlay",
+                value: overlay.value.clone(),
+                severity: overlay.severity,
+            });
+        }
+        if let (Some(sc), Some(rd)) = (
+            self.check("System & Display", "portal ScreenCast"),
+            self.check("System & Display", "portal RemoteDesktop"),
+        ) {
+            let severity = sc.severity.max(rd.severity);
+            let value = if sc.severity == ProbeSeverity::Ok && rd.severity == ProbeSeverity::Ok {
+                "ScreenCast & RemoteDesktop available".into()
+            } else {
+                format!("ScreenCast: {} · RemoteDesktop: {}", sc.value, rd.value)
+            };
+            rows.push(ProbeSummaryRow {
+                group: "Display & Overlay",
+                label: "Portals",
+                value,
+                severity,
+            });
+        }
+        if let Some(audio) = self.check("System & Display", "audio_backend") {
+            rows.push(ProbeSummaryRow {
+                group: "Display & Overlay",
+                label: "Audio",
+                value: audio.value.clone(),
+                severity: audio.severity,
+            });
+        }
+
+        // Helpers & Tools
+        if let Some(helpers) = self.section("Helpers")
+            && !helpers.checks.is_empty()
+        {
+            let failing: Vec<&ProbeCheck> = helpers
+                .checks
+                .iter()
+                .filter(|c| matches!(c.severity, ProbeSeverity::Warn | ProbeSeverity::Error))
+                .collect();
+            let (value, severity) = if failing.is_empty() {
+                let names: Vec<&str> = helpers.checks.iter().map(|c| c.key.as_str()).collect();
+                (format!("{} ready", names.join(", ")), ProbeSeverity::Ok)
+            } else {
+                let severity = failing
+                    .iter()
+                    .fold(ProbeSeverity::Info, |acc, c| acc.max(c.severity));
+                let desc: Vec<String> = failing
+                    .iter()
+                    .map(|c| format!("{}: {}", c.key, c.value))
+                    .collect();
+                (desc.join(" · "), severity)
+            };
+            rows.push(ProbeSummaryRow {
+                group: "Helpers & Tools",
+                label: "Helpers",
+                value,
+                severity,
+            });
+        }
+        if let Some(tools) = self.section("Tools") {
+            let tool_checks: Vec<&ProbeCheck> = tools
+                .checks
+                .iter()
+                .filter(|c| c.key != "wake_model" && c.key != "YDOTOOL_SOCKET")
+                .collect();
+            if !tool_checks.is_empty() {
+                let found = tool_checks
+                    .iter()
+                    .filter(|c| c.severity == ProbeSeverity::Ok)
+                    .count();
+                let warned: Vec<&str> = tool_checks
+                    .iter()
+                    .filter(|c| matches!(c.severity, ProbeSeverity::Warn | ProbeSeverity::Error))
+                    .map(|c| c.key.as_str())
+                    .collect();
+                let (value, severity) = if warned.is_empty() {
+                    (
+                        format!("{found}/{} detected", tool_checks.len()),
+                        if found > 0 {
+                            ProbeSeverity::Ok
+                        } else {
+                            ProbeSeverity::Info
+                        },
+                    )
+                } else {
+                    let severity = tool_checks
+                        .iter()
+                        .filter(|c| {
+                            matches!(c.severity, ProbeSeverity::Warn | ProbeSeverity::Error)
+                        })
+                        .fold(ProbeSeverity::Info, |acc, c| acc.max(c.severity));
+                    (
+                        format!(
+                            "missing {} ({found}/{} detected)",
+                            warned.join(", "),
+                            tool_checks.len()
+                        ),
+                        severity,
+                    )
+                };
+                rows.push(ProbeSummaryRow {
+                    group: "Helpers & Tools",
+                    label: "Tools",
+                    value,
+                    severity,
+                });
+            }
+        }
+
+        // Wake model
+        if let Some(wake) = self.check("Tools", "wake_model") {
+            rows.push(ProbeSummaryRow {
+                group: "Wake model",
+                label: "Cache",
+                value: wake.value.clone(),
+                severity: wake.severity,
+            });
+        }
+
+        // Auth & Account
+        if let Some(auth_check) = self.check("Account", "auth") {
+            rows.push(ProbeSummaryRow {
+                group: "Auth & Account",
+                label: "Auth",
+                value: auth_check.value.clone(),
+                severity: auth_check.severity,
+            });
+        }
+        if let Some(hint) = self.check("Account", "hint") {
+            rows.push(ProbeSummaryRow {
+                group: "Auth & Account",
+                label: "Hint",
+                value: hint.value.clone(),
+                severity: hint.severity,
+            });
+        }
+        if let Some(http_err) = self.check("Account", "http_client") {
+            rows.push(ProbeSummaryRow {
+                group: "Auth & Account",
+                label: "HTTP client",
+                value: http_err.value.clone(),
+                severity: http_err.severity,
+            });
+        }
+        if let Some(usage) = self.check("Account", "wham/usage") {
+            let value = if usage.severity == ProbeSeverity::Error {
+                usage.value.clone()
+            } else {
+                self.account
+                    .format_concise_usage()
+                    .unwrap_or_else(|| usage.value.clone())
+            };
+            rows.push(ProbeSummaryRow {
+                group: "Auth & Account",
+                label: "Usage",
+                value,
+                severity: usage.severity,
+            });
+        }
+        if let Some(tbo) = self.check("Account", "tbo/primary") {
+            let value = match self.account.skydive_available {
+                Some(true) => "available".into(),
+                Some(false) => "unavailable".into(),
+                None => tbo.value.clone(),
+            };
+            rows.push(ProbeSummaryRow {
+                group: "Auth & Account",
+                label: "Skydive",
+                value,
+                severity: tbo.severity,
+            });
+        }
+
+        rows
+    }
+}
+
+impl fmt::Display for ProbeReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "=== freefall Probe (local diagnostics and account checks, no WebRTC session) ==="
+        )?;
+        for section in &self.sections {
+            writeln!(f, "[{}]", section.title)?;
+            let width = section.key_width;
+            for check in &section.checks {
+                writeln!(f, "  {:width$}: {}", check.key, check.value)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn json_value_display(v: &Value) -> Option<String> {
+    if v.is_null() {
+        None
+    } else if let Some(s) = v.as_str() {
+        Some(s.to_owned())
+    } else {
+        Some(v.to_string())
+    }
+}
+
+fn parse_wham_usage(
+    creds: &Credentials,
+    data: &Value,
+    account: &mut AccountUsageSummary,
+) -> ProbeCheck {
+    let limits = &data["rate_limit"];
+    let plan_type = json_value_display(&data["plan_type"]).map(|s| creds.redact(&s));
+    let used_percent = limits["primary_window"]["used_percent"]
+        .as_u64()
+        .or_else(|| {
+            limits["primary_window"]["used_percent"]
+                .as_f64()
+                .map(|v| v.round().clamp(0.0, 100.0) as u64)
+        });
+    let limit_reached = limits["limit_reached"].as_bool();
+    let credits_balance = json_value_display(&data["credits"]["balance"]).map(|s| creds.redact(&s));
+
+    account.plan_type = plan_type;
+    account.used_percent = used_percent;
+    account.limit_reached = limit_reached;
+    account.credits_balance = credits_balance;
+
+    let summary = format!(
+        "plan={} used={}% limit_reached={} balance={}",
+        data["plan_type"],
+        limits["primary_window"]["used_percent"],
+        limits["limit_reached"],
+        data["credits"]["balance"]
+    );
+    let severity = if limit_reached == Some(true) {
+        ProbeSeverity::Warn
+    } else {
+        ProbeSeverity::Ok
+    };
+    ProbeCheck::new("wham/usage", creds.redact(&summary), severity)
+}
+
+fn parse_tbo_primary(
+    creds: &Credentials,
+    data: &Value,
+    account: &mut AccountUsageSummary,
+) -> ProbeCheck {
+    let available = data["selection"]["available"].as_bool();
+    account.skydive_available = available;
+    let summary = format!("available={}", data["selection"]["available"]);
+    let severity = match available {
+        Some(true) => ProbeSeverity::Ok,
+        Some(false) => ProbeSeverity::Warn,
+        None => ProbeSeverity::Info,
+    };
+    ProbeCheck::new("tbo/primary", creds.redact(&summary), severity)
+}
+
+async fn probe_endpoint(
+    http: &Client,
+    creds: &Credentials,
+    path: &str,
+    account: &mut AccountUsageSummary,
+) -> ProbeCheck {
     let mut request = http
         .get(format!("https://chatgpt.com/backend-api/{path}"))
         .timeout(Duration::from_secs(15));
@@ -180,45 +621,60 @@ async fn probe_endpoint(http: &Client, creds: &Credentials, path: &str) -> Strin
     }
     let response = match request.send().await {
         Ok(resp) => resp,
-        Err(e) => return creds.redact(&e.to_string()),
+        Err(e) => {
+            return ProbeCheck::new(path, creds.redact(&e.to_string()), ProbeSeverity::Error);
+        }
     };
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
-        return format_endpoint_error(creds, status, &body);
+        return ProbeCheck::new(
+            path,
+            format_endpoint_error(creds, status, &body),
+            ProbeSeverity::Error,
+        );
     }
     let data = match response.json::<Value>().await {
         Ok(data) => data,
-        Err(e) => return creds.redact(&e.to_string()),
+        Err(e) => {
+            return ProbeCheck::new(path, creds.redact(&e.to_string()), ProbeSeverity::Error);
+        }
     };
-    let summary = if path == "wham/usage" {
-        let limits = &data["rate_limit"];
-        format!(
-            "plan={} used={}% limit_reached={} balance={}",
-            data["plan_type"],
-            limits["primary_window"]["used_percent"],
-            limits["limit_reached"],
-            data["credits"]["balance"]
-        )
+    if path == "wham/usage" {
+        parse_wham_usage(creds, &data, account)
     } else {
-        format!("available={}", data["selection"]["available"])
-    };
-    creds.redact(&summary)
+        parse_tbo_primary(creds, &data, account)
+    }
 }
 
-pub async fn probe() -> Result<()> {
-    println!("=== freefall Probe (local diagnostics and account checks, no WebRTC session) ===");
+#[cfg(not(windows))]
+fn missing_tool_severity(compositor: Compositor, tool: &str) -> ProbeSeverity {
+    match (compositor, tool) {
+        (_, "pacat") => ProbeSeverity::Warn,
+        (Compositor::Hyprland, "grim" | "hyprctl") => ProbeSeverity::Warn,
+        (Compositor::Sway, "grim") => ProbeSeverity::Warn,
+        (Compositor::Niri, "niri") => ProbeSeverity::Warn,
+        (Compositor::X11, "xdotool") => ProbeSeverity::Warn,
+        _ => ProbeSeverity::Info,
+    }
+}
 
-    println!("[System & Display]");
-    println!(
-        "  {:28}: {}/{}",
+pub async fn probe_report() -> ProbeReport {
+    probe_report_with_model_dir(None).await
+}
+
+pub async fn probe_report_with_model_dir(wake_model_dir: Option<&Path>) -> ProbeReport {
+    let mut sections = Vec::new();
+    let mut account = AccountUsageSummary::default();
+
+    let mut sys_checks = vec![ProbeCheck::new(
         "os/arch",
-        env::consts::OS,
-        env::consts::ARCH
-    );
+        format!("{}/{}", env::consts::OS, env::consts::ARCH),
+        ProbeSeverity::Info,
+    )];
 
     #[cfg(not(windows))]
-    {
+    let compositor = {
         let xdg_session_type = env::var("XDG_SESSION_TYPE").ok().filter(|v| !v.is_empty());
         let xdg_current_desktop = env::var("XDG_CURRENT_DESKTOP")
             .ok()
@@ -228,42 +684,57 @@ pub async fn probe() -> Result<()> {
         let (compositor, niri_socket) = crate::backend::capture::display_info();
         let display_mode =
             display_mode_for(compositor, xdg_session_type.as_deref(), display.is_some());
-        println!("  {:28}: {display_mode}", "display_mode");
-        println!(
-            "  {:28}: {}",
+        sys_checks.push(ProbeCheck::new(
+            "display_mode",
+            display_mode.clone(),
+            if compositor == Compositor::None {
+                ProbeSeverity::Error
+            } else {
+                ProbeSeverity::Ok
+            },
+        ));
+        sys_checks.push(ProbeCheck::new(
             "XDG_SESSION_TYPE",
-            xdg_session_type.as_deref().unwrap_or("unset")
-        );
-        println!(
-            "  {:28}: {}",
+            xdg_session_type.as_deref().unwrap_or("unset"),
+            ProbeSeverity::Info,
+        ));
+        sys_checks.push(ProbeCheck::new(
             "XDG_CURRENT_DESKTOP",
-            xdg_current_desktop.as_deref().unwrap_or("unset")
-        );
-        println!(
-            "  {:28}: {}",
+            xdg_current_desktop.as_deref().unwrap_or("unset"),
+            ProbeSeverity::Info,
+        ));
+        sys_checks.push(ProbeCheck::new(
             "WAYLAND_DISPLAY",
             wayland_display
                 .as_deref()
-                .map_or_else(|| "unset".to_owned(), |v| format!("set ({v})"))
-        );
-        println!(
-            "  {:28}: {}",
+                .map_or_else(|| "unset".to_owned(), |v| format!("set ({v})")),
+            ProbeSeverity::Info,
+        ));
+        sys_checks.push(ProbeCheck::new(
             "DISPLAY",
             display
                 .as_deref()
-                .map_or_else(|| "unset".to_owned(), |v| format!("set ({v})"))
-        );
+                .map_or_else(|| "unset".to_owned(), |v| format!("set ({v})")),
+            ProbeSeverity::Info,
+        ));
         for key in ["HYPRLAND_INSTANCE_SIGNATURE", "SWAYSOCK"] {
             let set = env::var_os(key).is_some_and(|v| !v.is_empty());
-            println!("  {key:28}: {}", if set { "set" } else { "unset" });
+            sys_checks.push(ProbeCheck::new(
+                key,
+                if set { "set" } else { "unset" },
+                ProbeSeverity::Info,
+            ));
         }
 
-        let niri_socket = match niri_socket {
-            Some(true) => "set (matches WAYLAND_DISPLAY)",
-            Some(false) => "set (different display or unreachable)",
-            None => "unset",
+        let (niri_text, niri_sev) = match niri_socket {
+            Some(true) => ("set (matches WAYLAND_DISPLAY)", ProbeSeverity::Ok),
+            Some(false) => (
+                "set (different display or unreachable)",
+                ProbeSeverity::Warn,
+            ),
+            None => ("unset", ProbeSeverity::Info),
         };
-        println!("  {:28}: {niri_socket}", "NIRI_SOCKET");
+        sys_checks.push(ProbeCheck::new("NIRI_SOCKET", niri_text, niri_sev));
 
         #[cfg(target_os = "linux")]
         if wayland_display.is_some() {
@@ -271,64 +742,136 @@ pub async fn probe() -> Result<()> {
             std::thread::spawn(move || {
                 let _ = tx.send(crate::overlay::layer_shell_version());
             });
-            let layer = match tokio::time::timeout(Duration::from_secs(2), rx).await {
-                Ok(Ok(Ok(v))) => format!("supported (v{v})"),
-                Ok(Ok(Err(e))) => format!("unavailable ({e:#})"),
-                Ok(Err(_)) => "probe failed".into(),
-                Err(_) => "compositor timed out".into(),
+            let (layer, layer_sev) = match tokio::time::timeout(Duration::from_secs(2), rx).await {
+                Ok(Ok(Ok(v))) => (format!("supported (v{v})"), ProbeSeverity::Ok),
+                Ok(Ok(Err(e))) => (
+                    format!("unavailable ({e:#})"),
+                    if compositor == Compositor::GnomeWayland {
+                        ProbeSeverity::Info
+                    } else {
+                        ProbeSeverity::Warn
+                    },
+                ),
+                Ok(Err(_)) => ("probe failed".into(), ProbeSeverity::Warn),
+                Err(_) => ("compositor timed out".into(), ProbeSeverity::Warn),
             };
-            println!("  {:28}: {layer}", "wlr-layer-shell");
+            sys_checks.push(ProbeCheck::new("wlr-layer-shell", layer, layer_sev));
+
             let portals = crate::backend::portal::probe_portals().await;
-            println!("  {:28}: {}", "portal ScreenCast", portals.screencast);
-            println!(
-                "  {:28}: {}",
-                "portal RemoteDesktop", portals.remote_desktop
+            let portal_required = matches!(
+                compositor,
+                Compositor::GnomeWayland | Compositor::KdeWayland
             );
+            let portal_sev = |status: &str| {
+                if status.starts_with("available") {
+                    ProbeSeverity::Ok
+                } else if portal_required {
+                    ProbeSeverity::Error
+                } else {
+                    ProbeSeverity::Info
+                }
+            };
+            sys_checks.push(ProbeCheck::new(
+                "portal ScreenCast",
+                portals.screencast.clone(),
+                portal_sev(&portals.screencast),
+            ));
+            sys_checks.push(ProbeCheck::new(
+                "portal RemoteDesktop",
+                portals.remote_desktop.clone(),
+                portal_sev(&portals.remote_desktop),
+            ));
             if display_mode == "GNOME (Wayland)" {
-                let ext = match crate::gnome_overlay::extension_version().await {
-                    Ok(v) => format!("active (v{v})"),
-                    Err(_) => "inactive (run `freefall --install-gnome-extension`)".into(),
+                let (ext, ext_sev) = match crate::gnome_overlay::extension_version().await {
+                    Ok(v) => (format!("active (v{v})"), ProbeSeverity::Ok),
+                    Err(_) => (
+                        "inactive (run `freefall --install-gnome-extension`)".into(),
+                        ProbeSeverity::Warn,
+                    ),
                 };
-                println!("  {:28}: {ext}", "gnome-overlay-ext");
+                sys_checks.push(ProbeCheck::new("gnome-overlay-ext", ext, ext_sev));
             }
         } else {
-            println!("  {:28}: skipped (no Wayland display)", "wlr-layer-shell");
+            sys_checks.push(ProbeCheck::new(
+                "wlr-layer-shell",
+                "skipped (no Wayland display)",
+                ProbeSeverity::Info,
+            ));
         }
-    }
+        compositor
+    };
 
     #[cfg(windows)]
     {
         let monitors = Monitor::list_windows().await.ok().unwrap_or_default();
-        let display_mode = if monitors.is_empty() {
-            "Windows desktop (no monitors reported)".to_owned()
+        let (display_mode, display_sev) = if monitors.is_empty() {
+            (
+                "Windows desktop (no monitors reported)".to_owned(),
+                ProbeSeverity::Warn,
+            )
         } else {
-            format!("Windows desktop ({} monitor(s))", monitors.len())
+            (
+                format!("Windows desktop ({} monitor(s))", monitors.len()),
+                ProbeSeverity::Ok,
+            )
         };
-        println!("  {:28}: {display_mode}", "display_mode");
+        sys_checks.push(ProbeCheck::new("display_mode", display_mode, display_sev));
         for monitor in &monitors {
-            println!(
-                "  {:28}: {}",
+            sys_checks.push(ProbeCheck::new(
                 format!("monitor[{}]", monitor.index),
-                monitor.summary()
-            );
+                monitor.summary(),
+                ProbeSeverity::Info,
+            ));
         }
-        println!("  {:28}: Win32 layered window", "overlay");
-        println!("  {:28}: WASAPI (cpal)", "audio_backend");
+        sys_checks.push(ProbeCheck::new(
+            "overlay",
+            "Win32 layered window",
+            ProbeSeverity::Ok,
+        ));
+        sys_checks.push(ProbeCheck::new(
+            "audio_backend",
+            "WASAPI (cpal)",
+            ProbeSeverity::Ok,
+        ));
     }
 
-    println!("[Helpers]");
+    sections.push(ProbeSection {
+        title: "System & Display".into(),
+        key_width: 28,
+        checks: sys_checks,
+    });
+
     #[cfg(target_os = "linux")]
     let helpers: &[&str] = &["freefall-rtc", "freefall-wayland"];
     #[cfg(not(target_os = "linux"))]
     let helpers: &[&str] = &["freefall-rtc"];
+    let mut helper_checks = Vec::with_capacity(helpers.len());
     for name in helpers {
         match crate::process::sibling(name) {
-            Ok(path) => println!("  {name:16}: {}", path.display()),
-            Err(e) => println!("  {name:16}: {e}"),
+            Ok(path) => helper_checks.push(ProbeCheck::new(
+                *name,
+                path.display().to_string(),
+                ProbeSeverity::Ok,
+            )),
+            Err(e) => {
+                #[cfg(not(windows))]
+                let sev = if *name == "freefall-rtc" || compositor.uses_wayland_layer_shell() {
+                    ProbeSeverity::Error
+                } else {
+                    ProbeSeverity::Warn
+                };
+                #[cfg(windows)]
+                let sev = ProbeSeverity::Error;
+                helper_checks.push(ProbeCheck::new(*name, e.to_string(), sev));
+            }
         }
     }
+    sections.push(ProbeSection {
+        title: "Helpers".into(),
+        key_width: 16,
+        checks: helper_checks,
+    });
 
-    println!("[Tools]");
     #[cfg(not(windows))]
     let tools: &[&str] = &[
         "grim",
@@ -347,38 +890,83 @@ pub async fn probe() -> Result<()> {
     ];
     #[cfg(windows)]
     let tools: &[&str] = &["adb", "powershell", "codex", "chrome"];
+    let mut tool_checks = Vec::with_capacity(tools.len() + 2);
     for tool in tools {
         let path = if *tool == "chrome" {
             chrome()
         } else {
             executable(tool)
         };
-        println!(
-            "  {tool:16}: {}",
-            path.as_deref().unwrap_or(Path::new("(missing)")).display()
-        );
+        let (value, severity) = match path {
+            Some(path) => (path.display().to_string(), ProbeSeverity::Ok),
+            None => {
+                #[cfg(not(windows))]
+                let sev = missing_tool_severity(compositor, tool);
+                #[cfg(windows)]
+                let sev = ProbeSeverity::Info;
+                ("(missing)".into(), sev)
+            }
+        };
+        tool_checks.push(ProbeCheck::new(*tool, value, severity));
     }
     #[cfg(not(windows))]
-    println!(
-        "  {:16}: {}",
-        "YDOTOOL_SOCKET",
-        ydotool_socket()
-            .as_deref()
-            .unwrap_or(Path::new("(none)"))
-            .display()
-    );
-    match crate::wake::model::resolve_cached(None) {
-        Ok(Some(files)) => println!("  {:16}: cached ({})", "wake_model", files.dir.display()),
-        Ok(None) => println!(
-            "  {:16}: not cached (downloads on first enable)",
-            "wake_model"
-        ),
-        Err(e) => println!("  {:16}: invalid ({e:#})", "wake_model"),
+    {
+        let sock = ydotool_socket();
+        let (value, sev) = match sock {
+            Some(path) => (path.display().to_string(), ProbeSeverity::Ok),
+            None => ("(none)".into(), ProbeSeverity::Info),
+        };
+        tool_checks.push(ProbeCheck::new("YDOTOOL_SOCKET", value, sev));
     }
+    let (wake_val, wake_sev) = match crate::wake::model::resolve_cached(wake_model_dir) {
+        Ok(Some(files)) => (
+            format!("cached ({})", files.dir.display()),
+            ProbeSeverity::Ok,
+        ),
+        Ok(None) => (
+            "not cached (downloads on first enable)".into(),
+            ProbeSeverity::Info,
+        ),
+        Err(e) => (format!("invalid ({e:#})"), ProbeSeverity::Error),
+    };
+    tool_checks.push(ProbeCheck::new("wake_model", wake_val, wake_sev));
+    sections.push(ProbeSection {
+        title: "Tools".into(),
+        key_width: 16,
+        checks: tool_checks,
+    });
 
-    println!("[Account]");
-    let creds = match auth::resolve().await {
-        Ok(creds) => creds,
+    let mut account_checks = Vec::new();
+    let mut resolved_creds: Option<Credentials> = None;
+    match auth::resolve().await {
+        Ok(creds) => {
+            account_checks.push(ProbeCheck::new(
+                "auth",
+                creds.source().to_string(),
+                ProbeSeverity::Ok,
+            ));
+            let (acct_val, acct_sev) = match creds.account_id() {
+                Some(id) => (id.to_owned(), ProbeSeverity::Ok),
+                None => ("(not set)".into(), ProbeSeverity::Warn),
+            };
+            account_checks.push(ProbeCheck::new("account_id", acct_val, acct_sev));
+            match creds.client() {
+                Ok(http) => {
+                    for path in ["wham/usage", "tbo/primary"] {
+                        account_checks
+                            .push(probe_endpoint(&http, &creds, path, &mut account).await);
+                    }
+                }
+                Err(e) => {
+                    account_checks.push(ProbeCheck::new(
+                        "http_client",
+                        creds.redact(&format!("{e:#}")),
+                        ProbeSeverity::Error,
+                    ));
+                }
+            }
+            resolved_creds = Some(creds);
+        }
         Err(e) => {
             let hint = format!(
                 "Run `freefall --login` or `codex login`, or set {}.",
@@ -389,32 +977,35 @@ pub async fn probe() -> Result<()> {
                 .strip_suffix(&format!(" {hint}"))
                 .unwrap_or(&msg)
                 .trim_end_matches('.');
-            println!("  {:16}: missing ({reason})", "auth");
-            println!("  {:16}: {hint}", "hint");
-            return Ok(());
+            account_checks.push(ProbeCheck::new(
+                "auth",
+                format!("missing ({reason})"),
+                ProbeSeverity::Error,
+            ));
+            account_checks.push(ProbeCheck::new("hint", hint, ProbeSeverity::Info));
         }
-    };
-    println!("  {:16}: {}", "auth", creds.source());
-    println!(
-        "  {:16}: {}",
-        "account_id",
-        creds.account_id().unwrap_or("(not set)")
-    );
-    let http = match creds.client() {
-        Ok(client) => client,
-        Err(e) => {
-            println!(
-                "  {:16}: {}",
-                "http_client",
-                creds.redact(&format!("{e:#}"))
-            );
-            return Ok(());
-        }
-    };
-    for path in ["wham/usage", "tbo/primary"] {
-        let summary = probe_endpoint(&http, &creds, path).await;
-        println!("  {path:16}: {summary}");
     }
+    sections.push(ProbeSection {
+        title: "Account".into(),
+        key_width: 16,
+        checks: account_checks,
+    });
+
+    let mut report = ProbeReport { sections, account };
+    if let Some(creds) = &resolved_creds {
+        report.redact_with(creds);
+    } else if let Ok(token) = env::var(auth::ENV_ACCESS_TOKEN)
+        && !token.trim().is_empty()
+    {
+        let env_creds = Credentials::new(token, None, auth::AuthSource::Env);
+        report.redact_with(&env_creds);
+    }
+    report
+}
+
+pub async fn probe() -> Result<()> {
+    let report = probe_report().await;
+    print!("{}", report.format_text());
     Ok(())
 }
 
@@ -879,6 +1470,362 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("cleared — no extra session notes")
+        );
+    }
+
+    #[test]
+    fn probe_report_formats_consistently_with_cli_layout_and_counts() {
+        let report = ProbeReport {
+            sections: vec![
+                ProbeSection {
+                    title: "System & Display".into(),
+                    key_width: 28,
+                    checks: vec![
+                        ProbeCheck::new("os/arch", "linux/x86_64", ProbeSeverity::Info),
+                        ProbeCheck::new("display_mode", "Hyprland (Wayland)", ProbeSeverity::Ok),
+                    ],
+                },
+                ProbeSection {
+                    title: "Helpers".into(),
+                    key_width: 16,
+                    checks: vec![ProbeCheck::new(
+                        "freefall-rtc",
+                        "/usr/bin/freefall-rtc",
+                        ProbeSeverity::Ok,
+                    )],
+                },
+                ProbeSection {
+                    title: "Account".into(),
+                    key_width: 16,
+                    checks: vec![
+                        ProbeCheck::new("auth", "missing (no auth.json)", ProbeSeverity::Error),
+                        ProbeCheck::new("account_id", "(not set)", ProbeSeverity::Warn),
+                    ],
+                },
+            ],
+            account: AccountUsageSummary::default(),
+        };
+
+        let text = report.format_text();
+        assert_eq!(
+            text,
+            concat!(
+                "=== freefall Probe (local diagnostics and account checks, no WebRTC session) ===\n",
+                "[System & Display]\n",
+                "  os/arch                     : linux/x86_64\n",
+                "  display_mode                : Hyprland (Wayland)\n",
+                "[Helpers]\n",
+                "  freefall-rtc    : /usr/bin/freefall-rtc\n",
+                "[Account]\n",
+                "  auth            : missing (no auth.json)\n",
+                "  account_id      : (not set)\n",
+            )
+        );
+        assert_eq!(
+            report.counts(),
+            ProbeCounts {
+                ok: 2,
+                warn: 1,
+                error: 1,
+                info: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn probe_usage_parsing_and_report_redaction_never_leak_tokens() {
+        let secret = "eyJhbGciOiJSUzI1NiJ9.super-secret-token-value";
+        let creds = Credentials::new(secret, Some("acct_123".into()), auth::AuthSource::Env);
+        let mut account = AccountUsageSummary::default();
+
+        let usage_json = json!({
+            "plan_type": format!("pro-{secret}"),
+            "rate_limit": {
+                "primary_window": { "used_percent": 87.6 },
+                "limit_reached": true
+            },
+            "credits": { "balance": format!("$12.50 ({secret})") }
+        });
+        let usage_check = parse_wham_usage(&creds, &usage_json, &mut account);
+        assert_eq!(usage_check.severity, ProbeSeverity::Warn);
+        assert!(!usage_check.value.contains(secret));
+        assert!(usage_check.value.contains("<redacted>"));
+        assert_eq!(account.plan_type.as_deref(), Some("pro-<redacted>"));
+        assert_eq!(account.used_percent, Some(88));
+        assert_eq!(account.limit_reached, Some(true));
+        assert_eq!(
+            account.credits_balance.as_deref(),
+            Some("$12.50 (<redacted>)")
+        );
+        assert_eq!(
+            account.format_concise_usage().as_deref(),
+            Some("plan pro-<redacted> · 88% used (limit reached) · balance $12.50 (<redacted>)")
+        );
+
+        let tbo_ok = parse_tbo_primary(
+            &creds,
+            &json!({"selection": {"available": true}}),
+            &mut account,
+        );
+        assert_eq!(tbo_ok.severity, ProbeSeverity::Ok);
+        assert_eq!(tbo_ok.value, "available=true");
+        assert_eq!(account.skydive_available, Some(true));
+
+        let tbo_unavailable = parse_tbo_primary(
+            &creds,
+            &json!({"selection": {"available": false}}),
+            &mut account,
+        );
+        assert_eq!(tbo_unavailable.severity, ProbeSeverity::Warn);
+        assert_eq!(account.skydive_available, Some(false));
+
+        let mut report = ProbeReport {
+            sections: vec![ProbeSection {
+                title: "Account".into(),
+                key_width: 16,
+                checks: vec![
+                    ProbeCheck::new("auth", format!("env ({secret})"), ProbeSeverity::Ok),
+                    usage_check,
+                    tbo_unavailable,
+                ],
+            }],
+            account,
+        };
+        report.redact_with(&creds);
+        let formatted = report.format_text();
+        assert!(!formatted.contains(secret));
+        assert!(formatted.contains("env (<redacted>)"));
+        for row in report.summary_rows() {
+            assert!(!row.value.contains(secret));
+        }
+    }
+
+    #[test]
+    fn probe_summary_rows_cover_linux_gnome_and_windows_reports() {
+        let linux_report = ProbeReport {
+            sections: vec![
+                ProbeSection {
+                    title: "System & Display".into(),
+                    key_width: 28,
+                    checks: vec![
+                        ProbeCheck::new("display_mode", "Hyprland (Wayland)", ProbeSeverity::Ok),
+                        ProbeCheck::new("wlr-layer-shell", "supported (v4)", ProbeSeverity::Ok),
+                        ProbeCheck::new("portal ScreenCast", "available (v4)", ProbeSeverity::Ok),
+                        ProbeCheck::new(
+                            "portal RemoteDesktop",
+                            "available (v2)",
+                            ProbeSeverity::Ok,
+                        ),
+                    ],
+                },
+                ProbeSection {
+                    title: "Helpers".into(),
+                    key_width: 16,
+                    checks: vec![
+                        ProbeCheck::new("freefall-rtc", "/bin/freefall-rtc", ProbeSeverity::Ok),
+                        ProbeCheck::new(
+                            "freefall-wayland",
+                            "/bin/freefall-wayland",
+                            ProbeSeverity::Ok,
+                        ),
+                    ],
+                },
+                ProbeSection {
+                    title: "Tools".into(),
+                    key_width: 16,
+                    checks: vec![
+                        ProbeCheck::new("grim", "/bin/grim", ProbeSeverity::Ok),
+                        ProbeCheck::new("pacat", "(missing)", ProbeSeverity::Warn),
+                        ProbeCheck::new("dms", "(missing)", ProbeSeverity::Info),
+                        ProbeCheck::new("YDOTOOL_SOCKET", "(none)", ProbeSeverity::Info),
+                        ProbeCheck::new("wake_model", "cached (/tmp/model)", ProbeSeverity::Ok),
+                    ],
+                },
+                ProbeSection {
+                    title: "Account".into(),
+                    key_width: 16,
+                    checks: vec![
+                        ProbeCheck::new(
+                            "auth",
+                            "auth.json (/home/u/.codex/auth.json)",
+                            ProbeSeverity::Ok,
+                        ),
+                        ProbeCheck::new(
+                            "wham/usage",
+                            "plan=\"plus\" used=12% limit_reached=false balance=0",
+                            ProbeSeverity::Ok,
+                        ),
+                        ProbeCheck::new("tbo/primary", "available=true", ProbeSeverity::Ok),
+                    ],
+                },
+            ],
+            account: AccountUsageSummary {
+                plan_type: Some("plus".into()),
+                used_percent: Some(12),
+                limit_reached: Some(false),
+                credits_balance: Some("0".into()),
+                skydive_available: Some(true),
+            },
+        };
+
+        let rows = linux_report.summary_rows();
+        assert!(rows.iter().any(|r| {
+            r.group == "Display & Overlay"
+                && r.label == "Display"
+                && r.value == "Hyprland (Wayland)"
+                && r.severity == ProbeSeverity::Ok
+        }));
+        assert!(rows.iter().any(|r| {
+            r.group == "Display & Overlay"
+                && r.label == "Overlay"
+                && r.value == "wlr-layer-shell: supported (v4)"
+        }));
+        assert!(rows.iter().any(|r| {
+            r.group == "Display & Overlay"
+                && r.label == "Portals"
+                && r.value == "ScreenCast & RemoteDesktop available"
+                && r.severity == ProbeSeverity::Ok
+        }));
+        assert!(rows.iter().any(|r| {
+            r.group == "Helpers & Tools"
+                && r.label == "Helpers"
+                && r.value == "freefall-rtc, freefall-wayland ready"
+                && r.severity == ProbeSeverity::Ok
+        }));
+        assert!(rows.iter().any(|r| {
+            r.group == "Helpers & Tools"
+                && r.label == "Tools"
+                && r.value == "missing pacat (1/3 detected)"
+                && r.severity == ProbeSeverity::Warn
+        }));
+        assert!(rows.iter().any(|r| {
+            r.group == "Wake model"
+                && r.label == "Cache"
+                && r.value == "cached (/tmp/model)"
+                && r.severity == ProbeSeverity::Ok
+        }));
+        assert!(rows.iter().any(|r| {
+            r.group == "Auth & Account"
+                && r.label == "Usage"
+                && r.value == "plan plus · 12% used · balance 0"
+                && r.severity == ProbeSeverity::Ok
+        }));
+        assert!(rows.iter().any(|r| {
+            r.group == "Auth & Account"
+                && r.label == "Skydive"
+                && r.value == "available"
+                && r.severity == ProbeSeverity::Ok
+        }));
+
+        // GNOME Wayland prefers gnome-overlay-ext for Overlay and surfaces auth hint when missing.
+        let gnome_report = ProbeReport {
+            sections: vec![
+                ProbeSection {
+                    title: "System & Display".into(),
+                    key_width: 28,
+                    checks: vec![
+                        ProbeCheck::new("display_mode", "GNOME (Wayland)", ProbeSeverity::Ok),
+                        ProbeCheck::new(
+                            "wlr-layer-shell",
+                            "unavailable (unsupported)",
+                            ProbeSeverity::Info,
+                        ),
+                        ProbeCheck::new(
+                            "gnome-overlay-ext",
+                            "inactive (run `freefall --install-gnome-extension`)",
+                            ProbeSeverity::Warn,
+                        ),
+                    ],
+                },
+                ProbeSection {
+                    title: "Account".into(),
+                    key_width: 16,
+                    checks: vec![
+                        ProbeCheck::new("auth", "missing (not logged in)", ProbeSeverity::Error),
+                        ProbeCheck::new("hint", "Run `freefall --login`", ProbeSeverity::Info),
+                    ],
+                },
+            ],
+            account: AccountUsageSummary::default(),
+        };
+        let gnome_rows = gnome_report.summary_rows();
+        assert!(gnome_rows.iter().any(|r| {
+            r.label == "Overlay"
+                && r.value.contains("GNOME extension inactive")
+                && r.severity == ProbeSeverity::Warn
+        }));
+        assert!(
+            gnome_rows
+                .iter()
+                .any(|r| { r.label == "Auth" && r.severity == ProbeSeverity::Error })
+        );
+        assert!(
+            gnome_rows
+                .iter()
+                .any(|r| { r.label == "Hint" && r.value == "Run `freefall --login`" })
+        );
+
+        let windows_report = ProbeReport {
+            sections: vec![ProbeSection {
+                title: "System & Display".into(),
+                key_width: 28,
+                checks: vec![
+                    ProbeCheck::new(
+                        "display_mode",
+                        "Windows desktop (2 monitor(s))",
+                        ProbeSeverity::Ok,
+                    ),
+                    ProbeCheck::new("overlay", "Win32 layered window", ProbeSeverity::Ok),
+                    ProbeCheck::new("audio_backend", "WASAPI (cpal)", ProbeSeverity::Ok),
+                ],
+            }],
+            account: AccountUsageSummary::default(),
+        };
+        let win_rows = windows_report.summary_rows();
+        assert!(win_rows.iter().any(|r| {
+            r.label == "Overlay"
+                && r.value == "Win32 layered window"
+                && r.severity == ProbeSeverity::Ok
+        }));
+        assert!(win_rows.iter().any(|r| {
+            r.label == "Audio" && r.value == "WASAPI (cpal)" && r.severity == ProbeSeverity::Ok
+        }));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn missing_tool_severity_flags_essential_tools_only() {
+        assert_eq!(
+            missing_tool_severity(Compositor::Hyprland, "pacat"),
+            ProbeSeverity::Warn
+        );
+        assert_eq!(
+            missing_tool_severity(Compositor::Hyprland, "hyprctl"),
+            ProbeSeverity::Warn
+        );
+        assert_eq!(
+            missing_tool_severity(Compositor::Hyprland, "grim"),
+            ProbeSeverity::Warn
+        );
+        assert_eq!(
+            missing_tool_severity(Compositor::Sway, "grim"),
+            ProbeSeverity::Warn
+        );
+        assert_eq!(
+            missing_tool_severity(Compositor::Niri, "niri"),
+            ProbeSeverity::Warn
+        );
+        assert_eq!(
+            missing_tool_severity(Compositor::X11, "xdotool"),
+            ProbeSeverity::Warn
+        );
+        assert_eq!(
+            missing_tool_severity(Compositor::Hyprland, "fuzzel"),
+            ProbeSeverity::Info
+        );
+        assert_eq!(
+            missing_tool_severity(Compositor::GnomeWayland, "hyprctl"),
+            ProbeSeverity::Info
         );
     }
 }
