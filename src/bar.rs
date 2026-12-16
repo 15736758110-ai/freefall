@@ -3,6 +3,7 @@
 //! directly, without requiring Chrome.
 use std::{
     collections::VecDeque,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -17,13 +18,18 @@ use tokio::{runtime::Handle, sync::mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    actions::{Action, Actions},
     backend::{
         Backend,
         capture::{Compositor, current_compositor},
     },
-    brand, demo,
+    brand,
+    config::{
+        ConfigFile, REASONING_EFFORTS, display_path, format_argv, parse_argv, resolve_load_path,
+    },
+    demo,
     ink::Tone,
-    options::{BarTheme, Mode, Options},
+    options::{BarTheme, Mode, Options, PortalInputMode, WakeConfig},
     protocol::{Screen, Trace},
     renderer::Renderer,
     session::{ConnectionState, ControlCommand, SessionEvent},
@@ -36,6 +42,8 @@ const BAR_WIDTH_COMPACT: f32 = 340.0;
 const BAR_HEIGHT_INITIAL: f32 = 48.0;
 const PANEL_RADIUS: u8 = 14;
 const LOG_HEIGHT: f32 = 132.0;
+const SETTINGS_HEIGHT: f32 = 300.0;
+const SETTINGS_DEBOUNCE: Duration = Duration::from_millis(250);
 
 fn expanded_bar_width(mode: Mode) -> f32 {
     if cfg!(target_os = "linux") && mode == Mode::Linux {
@@ -109,7 +117,7 @@ pub struct LogEntry {
     pub text: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum BarAction {
     Connect {
         prompt: Option<String>,
@@ -122,6 +130,7 @@ pub enum BarAction {
     Disconnect,
     EmergencyStop,
     SetWakeWord(bool),
+    ApplyConfig(Box<ConfigFile>),
     UpdatePrefs {
         system_audio: bool,
         overlay: bool,
@@ -132,6 +141,324 @@ pub enum BarAction {
     },
     ClearOverlay,
     Shutdown,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Audio,
+    Wake,
+    Actions,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveStatus {
+    Clean,
+    Pending,
+    Saved,
+    Error(String),
+}
+
+/// Editable projection of `ConfigFile` for the `--bar` Settings panel.
+#[derive(Clone, Debug)]
+pub struct SettingsEditor {
+    pub path: Option<PathBuf>,
+    pub loaded_from: Option<PathBuf>,
+    pub tab: SettingsTab,
+    pub bar_theme: BarTheme,
+    pub reasoning_effort: String,
+    pub fps: f64,
+    pub timeout_text: String,
+    pub auto_connect: bool,
+    pub overlay: bool,
+    pub hyprland_bindings: bool,
+    pub portal_input: PortalInputMode,
+    pub context: String,
+    pub mic: bool,
+    pub system_audio: bool,
+    pub play_audio: bool,
+    pub speak_labels: bool,
+    pub wake_enabled: bool,
+    pub wake_chimes: bool,
+    pub wake_threshold: f32,
+    pub wake_start_text: String,
+    pub wake_stop_text: String,
+    pub wake_model_dir: String,
+    pub(crate) actions: Actions,
+    pub editing_action: Option<String>,
+    pub action_name: String,
+    pub action_description: String,
+    pub action_argv: String,
+    pub action_error: Option<String>,
+    pub dirty_since: Option<Instant>,
+    pub status: SaveStatus,
+}
+
+impl SettingsEditor {
+    pub fn from_options(opts: &Options) -> Self {
+        let cfg = &opts.loaded_config;
+        let wake = if cfg.wake_word.is_some() {
+            cfg.resolved_wake_config()
+        } else {
+            opts.wake_config()
+        };
+        let timeout_val = cfg.timeout.or_else(|| opts.timeout_secs());
+        Self {
+            path: opts.save_config_path().ok(),
+            loaded_from: opts.loaded_config_path.clone(),
+            tab: SettingsTab::General,
+            bar_theme: cfg.bar_theme.unwrap_or_else(|| opts.bar_theme()),
+            reasoning_effort: cfg
+                .reasoning_effort
+                .clone()
+                .unwrap_or_else(|| opts.reasoning_effort().to_owned()),
+            fps: cfg.fps.unwrap_or_else(|| opts.fps()),
+            timeout_text: timeout_val.map(format_compact_number).unwrap_or_default(),
+            auto_connect: cfg.auto_connect.unwrap_or(opts.auto_connect),
+            overlay: cfg.overlay.unwrap_or(!opts.no_overlay),
+            hyprland_bindings: cfg
+                .hyprland_bindings
+                .unwrap_or_else(|| opts.share_hyprland_bindings()),
+            portal_input: cfg.portal_input.unwrap_or_else(|| opts.portal_input()),
+            context: cfg
+                .context
+                .clone()
+                .or_else(|| opts.context.clone())
+                .unwrap_or_default(),
+            mic: cfg.mic.unwrap_or(opts.mic),
+            system_audio: cfg.system_audio.unwrap_or(opts.system_audio),
+            play_audio: cfg.play_audio.unwrap_or(opts.play_audio),
+            speak_labels: cfg.speak_labels.unwrap_or(opts.speak_labels),
+            wake_enabled: wake.enabled,
+            wake_chimes: wake.chimes,
+            wake_threshold: wake.threshold,
+            wake_start_text: wake.start_phrases.join("\n"),
+            wake_stop_text: wake.stop_phrases.join("\n"),
+            wake_model_dir: wake
+                .model_dir
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            actions: cfg.actions.clone(),
+            editing_action: None,
+            action_name: String::new(),
+            action_description: String::new(),
+            action_argv: String::new(),
+            action_error: None,
+            dirty_since: None,
+            status: SaveStatus::Clean,
+        }
+    }
+
+    pub fn load_from_config(&mut self, cfg: &ConfigFile, source: Option<PathBuf>) {
+        let wake = cfg.resolved_wake_config();
+        self.loaded_from = source;
+        self.bar_theme = cfg.bar_theme.unwrap_or_default();
+        self.reasoning_effort = cfg
+            .reasoning_effort
+            .clone()
+            .unwrap_or_else(|| crate::config::DEFAULT_REASONING_EFFORT.to_owned());
+        self.fps = cfg.fps.unwrap_or(crate::config::DEFAULT_FPS);
+        self.timeout_text = cfg.timeout.map(format_compact_number).unwrap_or_default();
+        self.auto_connect = cfg.auto_connect.unwrap_or(false);
+        self.overlay = cfg.overlay.unwrap_or(true);
+        self.hyprland_bindings = cfg.hyprland_bindings.unwrap_or(true);
+        self.portal_input = cfg.portal_input.unwrap_or_default();
+        self.context = cfg.context.clone().unwrap_or_default();
+        self.mic = cfg.mic.unwrap_or(false);
+        self.system_audio = cfg.system_audio.unwrap_or(false);
+        self.play_audio = cfg.play_audio.unwrap_or(false);
+        self.speak_labels = cfg.speak_labels.unwrap_or(false);
+        self.wake_enabled = wake.enabled;
+        self.wake_chimes = wake.chimes;
+        self.wake_threshold = wake.threshold;
+        self.wake_start_text = wake.start_phrases.join("\n");
+        self.wake_stop_text = wake.stop_phrases.join("\n");
+        self.wake_model_dir = wake
+            .model_dir
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        self.actions = cfg.actions.clone();
+        self.editing_action = None;
+        self.action_name.clear();
+        self.action_description.clear();
+        self.action_argv.clear();
+        self.action_error = None;
+        self.dirty_since = None;
+        self.status = SaveStatus::Clean;
+    }
+
+    pub fn to_config_file(&self) -> Result<ConfigFile> {
+        let timeout_trimmed = self.timeout_text.trim();
+        let timeout = if timeout_trimmed.is_empty() {
+            None
+        } else {
+            let parsed: f64 = timeout_trimmed
+                .parse()
+                .map_err(|_| anyhow::anyhow!("Timeout must be a positive number of seconds"))?;
+            Some(parsed)
+        };
+        let fps = (self.fps * 10.0).round() / 10.0;
+        let context = {
+            let trimmed = self.context.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        let start_phrases = split_phrases(&self.wake_start_text);
+        let stop_phrases = split_phrases(&self.wake_stop_text);
+        let model_dir = {
+            let trimmed = self.wake_model_dir.trim();
+            (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+        };
+        let wake = WakeConfig {
+            enabled: self.wake_enabled,
+            start_phrases,
+            stop_phrases,
+            threshold: (self.wake_threshold * 100.0).round() / 100.0,
+            chimes: self.wake_chimes,
+            model_dir,
+        };
+        let mut cfg = ConfigFile {
+            bar_theme: Some(self.bar_theme),
+            mic: Some(self.mic),
+            system_audio: if cfg!(target_os = "linux") || self.system_audio {
+                Some(self.system_audio)
+            } else {
+                None
+            },
+            overlay: Some(self.overlay),
+            hyprland_bindings: Some(self.hyprland_bindings),
+            portal_input: if cfg!(target_os = "linux") || self.portal_input != PortalInputMode::Auto
+            {
+                Some(self.portal_input)
+            } else {
+                None
+            },
+            auto_connect: Some(self.auto_connect),
+            play_audio: Some(self.play_audio),
+            speak_labels: Some(self.speak_labels),
+            reasoning_effort: Some(self.reasoning_effort.clone()),
+            fps: Some(fps),
+            timeout,
+            context,
+            wake_word: None,
+            actions: self.actions.clone(),
+        };
+        cfg.set_wake_config(&wake);
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn mark_dirty(&mut self, now: Instant) {
+        self.dirty_since = Some(now);
+        self.status = SaveStatus::Pending;
+    }
+
+    pub fn should_flush(&self, now: Instant) -> bool {
+        self.dirty_since
+            .is_some_and(|t| now.saturating_duration_since(t) >= SETTINGS_DEBOUNCE)
+    }
+
+    pub fn save_now(&mut self) -> Option<ConfigFile> {
+        self.dirty_since = None;
+        let Some(path) = self.path.clone() else {
+            self.status = SaveStatus::Error("Could not resolve config file path".into());
+            return None;
+        };
+        let cfg = match self.to_config_file() {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                self.status = SaveStatus::Error(err.to_string());
+                return None;
+            }
+        };
+        if let Err(err) = cfg.save_to_path(&path) {
+            self.status = SaveStatus::Error(format!("{err:#}"));
+            return None;
+        }
+        self.loaded_from = Some(path);
+        self.status = SaveStatus::Saved;
+        Some(cfg)
+    }
+
+    pub fn reload(&mut self, explicit: Option<&std::path::Path>) -> Option<ConfigFile> {
+        let Some(path) = resolve_load_path(explicit) else {
+            let defaults = ConfigFile::default();
+            self.load_from_config(&defaults, None);
+            return Some(defaults);
+        };
+        match ConfigFile::load_from_path(&path) {
+            Ok(cfg) => {
+                self.load_from_config(&cfg, Some(path));
+                Some(cfg)
+            }
+            Err(err) => {
+                self.status = SaveStatus::Error(format!("{err:#}"));
+                None
+            }
+        }
+    }
+
+    pub fn commit_action_draft(&mut self) -> Result<()> {
+        let name = self.action_name.trim().to_owned();
+        let description = self.action_description.trim().to_owned();
+        let argv = parse_argv(&self.action_argv)?;
+        let mut candidate = self.actions.clone();
+        if let Some(prev) = &self.editing_action
+            && prev != &name
+        {
+            candidate.remove(prev);
+        }
+        candidate.insert(name, Action { description, argv });
+        candidate.validate()?;
+        self.actions = candidate;
+        self.editing_action = None;
+        self.action_name.clear();
+        self.action_description.clear();
+        self.action_argv.clear();
+        self.action_error = None;
+        Ok(())
+    }
+
+    pub fn begin_edit_action(&mut self, name: &str) {
+        if let Some(action) = self.actions.entries().get(name) {
+            self.editing_action = Some(name.to_owned());
+            self.action_name = name.to_owned();
+            self.action_description = action.description.clone();
+            self.action_argv = format_argv(&action.argv);
+            self.action_error = None;
+        }
+    }
+
+    pub fn cancel_edit_action(&mut self) {
+        self.editing_action = None;
+        self.action_name.clear();
+        self.action_description.clear();
+        self.action_argv.clear();
+        self.action_error = None;
+    }
+
+    pub fn remove_action(&mut self, name: &str) -> bool {
+        if self.editing_action.as_deref() == Some(name) {
+            self.cancel_edit_action();
+        }
+        self.actions.remove(name).is_some()
+    }
+}
+
+fn split_phrases(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn format_compact_number(value: f64) -> String {
+    if value.fract() == 0.0 {
+        format!("{value:.0}")
+    } else {
+        format!("{value}")
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -157,6 +484,8 @@ pub struct BarState {
     pub status_line: String,
     pub status_tone: Tone,
     pub log_open: bool,
+    pub settings_open: bool,
+    pub settings: SettingsEditor,
     pub expanded: bool,
     pub logs: VecDeque<LogEntry>,
     pub double_escape: DoubleEscape,
@@ -170,6 +499,7 @@ impl BarState {
         let overlay = !opts.no_overlay && opts.mode != Mode::Android;
         let hyprland_bindings = opts.share_hyprland_bindings();
         let prompt_draft = opts.prompt().to_owned();
+        let settings = SettingsEditor::from_options(&opts);
         let status_line = if wake_word {
             "Starting wake-word listener…".into()
         } else {
@@ -193,10 +523,40 @@ impl BarState {
             status_line,
             status_tone: Tone::Info,
             log_open: false,
+            settings_open: false,
+            settings,
             expanded: false,
             logs: VecDeque::new(),
             double_escape: DoubleEscape::new(),
         }
+    }
+
+    pub fn apply_saved_config(&mut self, cfg: &ConfigFile) -> BarAction {
+        let prev_wake = self.base_opts.wake_config();
+        self.base_opts.apply_config(cfg);
+        let new_wake = self.base_opts.wake_config();
+        if !self.is_active() {
+            self.mic = self.base_opts.mic;
+            self.system_audio = self.base_opts.system_audio;
+            self.overlay = !self.base_opts.no_overlay && self.base_opts.mode != Mode::Android;
+            self.hyprland_bindings = self.base_opts.share_hyprland_bindings();
+        }
+        let wake_enabled = self.base_opts.wake_word_enabled();
+        if self.wake_word != wake_enabled {
+            self.wake_word = wake_enabled;
+            self.wake_ready = false;
+            if !self.is_active() {
+                self.status_line = if wake_enabled {
+                    "Starting wake-word listener…".into()
+                } else {
+                    "Wake-word listening off".into()
+                };
+                self.status_tone = Tone::Info;
+            }
+        } else if self.wake_word && prev_wake != new_wake {
+            self.wake_ready = false;
+        }
+        BarAction::ApplyConfig(Box::new(cfg.clone()))
     }
 
     pub fn wake_standby_status(&self) -> String {
@@ -588,7 +948,7 @@ fn start_session(
 
 fn spawn_driver(
     runtime: &Handle,
-    base_opts: Options,
+    mut base_opts: Options,
     trace: Trace,
     mut actions: mpsc::UnboundedReceiver<BarAction>,
     events: mpsc::UnboundedSender<BarEvent>,
@@ -597,7 +957,7 @@ fn spawn_driver(
     runtime.spawn(async move {
         let mut active: Option<ActiveSession> = None;
         let mut preview: Option<PreviewOverlay> = None;
-        let wake_cfg = base_opts.wake_config();
+        let mut wake_cfg = base_opts.wake_config();
         let mut wake: Option<WakeHandle> = None;
         let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<WakeEvent>();
         let (state_tx, mut state_rx) = mpsc::unbounded_channel::<ConnectionState>();
@@ -829,6 +1189,42 @@ fn spawn_driver(
                                 );
                             }
                         }
+                        BarAction::ApplyConfig(cfg) => {
+                            let prev_wake = wake_cfg.clone();
+                            base_opts.apply_config(&cfg);
+                            wake_cfg = base_opts.wake_config();
+                            if active.is_none() {
+                                pref_overlay =
+                                    !base_opts.no_overlay && base_opts.mode != Mode::Android;
+                                pref_system_audio = base_opts.system_audio;
+                                pref_hyprland_bindings = base_opts.share_hyprland_bindings();
+                            }
+                            if wake_cfg.enabled {
+                                let restart = wake.is_none() || prev_wake != wake_cfg;
+                                if restart {
+                                    if let Some(old) = wake.take() {
+                                        old.stop().await;
+                                    }
+                                    let phase = if active.is_some() {
+                                        WakePhase::Active
+                                    } else {
+                                        WakePhase::Standby
+                                    };
+                                    wake = Some(WakeHandle::start(
+                                        wake_cfg.clone(),
+                                        phase,
+                                        wake_tx.clone(),
+                                    ));
+                                }
+                            } else if let Some(old) = wake.take() {
+                                old.stop().await;
+                                emit_session(
+                                    &events,
+                                    &repaint,
+                                    SessionEvent::Log("Wake-word listener stopped".into()),
+                                );
+                            }
+                        }
                         BarAction::UpdatePrefs {
                             system_audio,
                             overlay,
@@ -939,7 +1335,8 @@ fn spawn_driver(
 struct BarApp {
     state: BarState,
     palette: Palette,
-    wordmark: egui::TextureHandle,
+    wordmark_light: egui::TextureHandle,
+    wordmark_dark: egui::TextureHandle,
     mark: egui::TextureHandle,
     actions: mpsc::UnboundedSender<BarAction>,
     events: mpsc::UnboundedReceiver<BarEvent>,
@@ -949,15 +1346,17 @@ struct BarApp {
 }
 
 impl BarApp {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         opts: Options,
-        wordmark: egui::TextureHandle,
+        wordmark_light: egui::TextureHandle,
+        wordmark_dark: egui::TextureHandle,
         mark: egui::TextureHandle,
         actions: mpsc::UnboundedSender<BarAction>,
         events: mpsc::UnboundedReceiver<BarEvent>,
         repaint: Arc<Mutex<Option<egui::Context>>>,
     ) -> Self {
-        let palette = Palette::for_theme(opts.bar_theme);
+        let palette = Palette::for_theme(opts.bar_theme());
         let mut state = BarState::new(opts);
         if let Some(action) = state.initial_action() {
             let _ = actions.send(action);
@@ -965,13 +1364,45 @@ impl BarApp {
         Self {
             palette,
             state,
-            wordmark,
+            wordmark_light,
+            wordmark_dark,
             mark,
             actions,
             events,
             repaint,
             requested_size: Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL),
             prompt_open: false,
+        }
+    }
+
+    fn active_wordmark(&self) -> &egui::TextureHandle {
+        if self.palette.dark {
+            &self.wordmark_dark
+        } else {
+            &self.wordmark_light
+        }
+    }
+
+    fn apply_saved_config(&mut self, ctx: &egui::Context, cfg: &ConfigFile) {
+        let action = self.state.apply_saved_config(cfg);
+        let new_palette = Palette::for_theme(self.state.base_opts.bar_theme());
+        if new_palette.dark != self.palette.dark {
+            self.palette = new_palette;
+            configure_visuals(ctx, &self.palette);
+        }
+        self.dispatch(action);
+        ctx.request_repaint();
+    }
+
+    fn save_settings_now(&mut self, ctx: &egui::Context) {
+        if let Some(cfg) = self.state.settings.save_now() {
+            self.apply_saved_config(ctx, &cfg);
+        }
+    }
+
+    fn flush_settings(&mut self, ctx: &egui::Context) {
+        if self.state.settings.dirty_since.is_some() {
+            self.save_settings_now(ctx);
         }
     }
 
@@ -1016,6 +1447,7 @@ impl BarApp {
         ui.spacing_mut().item_spacing.x = 6.0;
         let close = button(ui, "×", p.ghost_tint(), Lead::None, true, ButtonSpec::CLOSE);
         if close.on_hover_text("Close control bar").clicked() {
+            self.flush_settings(ctx);
             self.dispatch(BarAction::Shutdown);
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
@@ -1035,6 +1467,9 @@ impl BarApp {
             "Show controls and log"
         });
         if toggle.clicked() {
+            if expanded {
+                self.flush_settings(ctx);
+            }
             self.state.expanded = !expanded;
             ctx.request_repaint();
         }
@@ -1110,7 +1545,7 @@ impl BarApp {
         let header = ui.horizontal(|ui| {
             ui.set_min_height(ButtonSpec::ACTION.height);
             ui.add(
-                egui::Image::new(&self.wordmark)
+                egui::Image::new(self.active_wordmark())
                     .max_height(25.0)
                     .alt_text("Freefall"),
             );
@@ -1143,7 +1578,7 @@ impl BarApp {
         let session_running = self.state.is_active();
         let wake_cfg = self.state.base_opts.wake_config();
         let wake_hint = format!(
-            "Listen locally for “{}” to start and “{}” to stop (default configurable in session.json)",
+            "Listen locally for “{}” to start and “{}” to stop (configurable in Settings / config.toml)",
             wake_cfg.primary_start_phrase(),
             wake_cfg.primary_stop_phrase()
         );
@@ -1273,6 +1708,36 @@ impl BarApp {
             );
             if drawer.clicked() {
                 self.state.log_open = !self.state.log_open;
+                if self.state.log_open && self.state.settings_open {
+                    self.flush_settings(ctx);
+                    self.state.settings_open = false;
+                }
+            }
+
+            let settings_tint = if self.state.settings_open {
+                p.accent_tint()
+            } else {
+                p.ghost_tint()
+            };
+            let settings_btn = button(
+                ui,
+                "Settings",
+                settings_tint,
+                Lead::Chevron {
+                    open: self.state.settings_open,
+                },
+                true,
+                ButtonSpec::GHOST,
+            )
+            .on_hover_text("Edit defaults automatically saved to config.toml");
+            if settings_btn.clicked() {
+                if self.state.settings_open {
+                    self.flush_settings(ctx);
+                }
+                self.state.settings_open = !self.state.settings_open;
+                if self.state.settings_open {
+                    self.state.log_open = false;
+                }
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1321,6 +1786,620 @@ impl BarApp {
                             }
                         });
                 });
+        }
+
+        if self.state.settings_open {
+            self.settings_ui(ui, ctx, now);
+        }
+    }
+
+    fn settings_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, now: Instant) {
+        let p = self.palette;
+        let mut save_immediate = false;
+        let mut mark_debounced = false;
+        let mut trigger_reload = false;
+
+        Frame::new()
+            .fill(p.log_bg)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+
+                // Tab bar + Reload + Save status
+                ui.horizontal(|ui| {
+                    let actions_label = format!("Actions ({})", self.state.settings.actions.len());
+                    let tabs = [
+                        (SettingsTab::General, "General"),
+                        (SettingsTab::Audio, "Audio"),
+                        (SettingsTab::Wake, "Wake"),
+                        (SettingsTab::Actions, actions_label.as_str()),
+                    ];
+                    for (tab, label) in tabs {
+                        let active = self.state.settings.tab == tab;
+                        let tint = if active {
+                            p.accent_tint()
+                        } else {
+                            p.ghost_tint()
+                        };
+                        if button(ui, label, tint, Lead::None, true, ButtonSpec::GHOST).clicked() {
+                            self.state.settings.tab = tab;
+                        }
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let reload = button(
+                            ui,
+                            "Reload",
+                            p.ghost_tint(),
+                            Lead::None,
+                            true,
+                            ButtonSpec::GHOST,
+                        )
+                        .on_hover_text("Reload settings from disk");
+                        if reload.clicked() {
+                            trigger_reload = true;
+                        }
+
+                        let (status_text, status_color) = match &self.state.settings.status {
+                            SaveStatus::Clean => ("Auto-save on", p.faint),
+                            SaveStatus::Pending => ("Saving…", p.amber),
+                            SaveStatus::Saved => ("Saved", p.accent),
+                            SaveStatus::Error(_) => ("Not saved", p.red_text),
+                        };
+                        ui.label(RichText::new(status_text).size(11.0).color(status_color));
+                    });
+                });
+
+                // Config file path & inline error banner
+                if let Some(path) = &self.state.settings.path {
+                    let short = display_path(path);
+                    let note = match &self.state.settings.loaded_from {
+                        Some(loaded) if loaded != path => {
+                            format!(
+                                "Loaded from {} — edits save to {short}",
+                                display_path(loaded)
+                            )
+                        }
+                        _ => short,
+                    };
+                    ui.label(RichText::new(note).size(11.0).color(p.muted))
+                        .on_hover_text(path.display().to_string());
+                }
+                if let SaveStatus::Error(err) = &self.state.settings.status {
+                    ui.label(RichText::new(err).size(11.5).color(p.red_text));
+                }
+
+                let (sep, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().rect_filled(sep, 0.0, p.border);
+
+                ScrollArea::vertical()
+                    .id_salt("settings_scroll")
+                    .max_height(SETTINGS_HEIGHT)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 7.0);
+                        match self.state.settings.tab {
+                            SettingsTab::General => {
+                                self.settings_general_tab(
+                                    ui,
+                                    &p,
+                                    &mut save_immediate,
+                                    &mut mark_debounced,
+                                );
+                            }
+                            SettingsTab::Audio => {
+                                self.settings_audio_tab(ui, &p, &mut save_immediate);
+                            }
+                            SettingsTab::Wake => {
+                                self.settings_wake_tab(
+                                    ui,
+                                    &p,
+                                    &mut save_immediate,
+                                    &mut mark_debounced,
+                                );
+                            }
+                            SettingsTab::Actions => {
+                                self.settings_actions_tab(ui, &p, &mut save_immediate);
+                            }
+                        }
+                    });
+            });
+
+        if trigger_reload {
+            let explicit = self.state.base_opts.session_config.clone();
+            if let Some(cfg) = self.state.settings.reload(explicit.as_deref()) {
+                self.apply_saved_config(ctx, &cfg);
+            }
+        } else if save_immediate {
+            self.save_settings_now(ctx);
+        } else if mark_debounced {
+            self.state.settings.mark_dirty(now);
+            ctx.request_repaint_after(SETTINGS_DEBOUNCE);
+        }
+    }
+
+    fn settings_general_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        save_immediate: &mut bool,
+        mark_debounced: &mut bool,
+    ) {
+        let s = &mut self.state.settings;
+
+        // Theme + Reasoning effort
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Theme").size(12.0).color(p.muted));
+            for (theme, label) in [(BarTheme::Light, "Light"), (BarTheme::Dark, "Dark")] {
+                let tint = if s.bar_theme == theme {
+                    p.accent_tint()
+                } else {
+                    p.off_tint()
+                };
+                if button(ui, label, tint, Lead::None, true, ButtonSpec::CHIP).clicked()
+                    && s.bar_theme != theme
+                {
+                    s.bar_theme = theme;
+                    *save_immediate = true;
+                }
+            }
+
+            ui.add_space(10.0);
+            ui.label(RichText::new("Reasoning").size(12.0).color(p.muted));
+            for &effort in REASONING_EFFORTS {
+                let tint = if s.reasoning_effort == effort {
+                    p.accent_tint()
+                } else {
+                    p.off_tint()
+                };
+                if button(ui, effort, tint, Lead::None, true, ButtonSpec::CHIP).clicked()
+                    && s.reasoning_effort != effort
+                {
+                    s.reasoning_effort = effort.to_owned();
+                    *save_immediate = true;
+                }
+            }
+        });
+
+        // FPS + Timeout
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Capture FPS").size(12.0).color(p.muted));
+            let fps_resp = ui.add(
+                egui::Slider::new(&mut s.fps, 1.0..=30.0)
+                    .step_by(0.5)
+                    .clamping(egui::SliderClamping::Always)
+                    .suffix(" fps"),
+            );
+            if fps_resp.drag_stopped() || (fps_resp.changed() && !fps_resp.dragged()) {
+                *save_immediate = true;
+            } else if fps_resp.changed() {
+                *mark_debounced = true;
+            }
+
+            ui.add_space(10.0);
+            ui.label(RichText::new("Timeout (s)").size(12.0).color(p.muted));
+            let timeout_resp = ui
+                .add_sized(
+                    Vec2::new(86.0, 24.0),
+                    TextEdit::singleline(&mut s.timeout_text)
+                        .font(FontId::proportional(12.5))
+                        .hint_text(RichText::new("Unlimited").color(p.faint)),
+                )
+                .on_hover_text("Optional session limit in seconds; leave blank for unlimited");
+            if timeout_resp.changed() {
+                *mark_debounced = true;
+            }
+            if timeout_resp.lost_focus() && s.dirty_since.is_some() {
+                *save_immediate = true;
+            }
+        });
+
+        // Defaults row
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Defaults").size(12.0).color(p.muted));
+            if toggle_chip(ui, p, &mut s.auto_connect, "Auto-connect", true, false)
+                .on_hover_text("Connect immediately when the control bar opens")
+                .clicked()
+            {
+                *save_immediate = true;
+            }
+            if toggle_chip(ui, p, &mut s.overlay, "Overlay", true, false)
+                .on_hover_text("Enable click-through desktop ink overlay by default")
+                .clicked()
+            {
+                *save_immediate = true;
+            }
+            if cfg!(target_os = "linux")
+                && toggle_chip(
+                    ui,
+                    p,
+                    &mut s.hyprland_bindings,
+                    "Hyprland shortcuts",
+                    true,
+                    false,
+                )
+                .on_hover_text("Share described Hyprland Super shortcuts in session context")
+                .clicked()
+            {
+                *save_immediate = true;
+            }
+        });
+
+        #[cfg(target_os = "linux")]
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Portal input").size(12.0).color(p.muted));
+            for (mode, label, hint) in [
+                (
+                    PortalInputMode::Auto,
+                    "auto",
+                    "Prefer EIS (libei) and reopen for D-Bus if EIS is unusable",
+                ),
+                (
+                    PortalInputMode::Eis,
+                    "eis",
+                    "Require EIS (libei) on GNOME/KDE",
+                ),
+                (
+                    PortalInputMode::Dbus,
+                    "dbus",
+                    "Use RemoteDesktop D-Bus input directly without EIS",
+                ),
+            ] {
+                let tint = if s.portal_input == mode {
+                    p.accent_tint()
+                } else {
+                    p.off_tint()
+                };
+                if button(ui, label, tint, Lead::None, true, ButtonSpec::CHIP)
+                    .on_hover_text(hint)
+                    .clicked()
+                    && s.portal_input != mode
+                {
+                    s.portal_input = mode;
+                    *save_immediate = true;
+                }
+            }
+        });
+
+        // Session context
+        ui.label(RichText::new("Session context").size(12.0).color(p.muted));
+        let ctx_resp = ui.add(
+            TextEdit::multiline(&mut s.context)
+                .font(FontId::proportional(12.5))
+                .desired_rows(3)
+                .desired_width(f32::INFINITY)
+                .hint_text(
+                    RichText::new("Extra instructions sent with every session…").color(p.faint),
+                ),
+        );
+        if ctx_resp.changed() {
+            *mark_debounced = true;
+        }
+        if ctx_resp.lost_focus() && s.dirty_since.is_some() {
+            *save_immediate = true;
+        }
+    }
+
+    fn settings_audio_tab(&mut self, ui: &mut egui::Ui, p: &Palette, save_immediate: &mut bool) {
+        let s = &mut self.state.settings;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Audio defaults").size(12.0).color(p.muted));
+            if toggle_chip(ui, p, &mut s.mic, "Mic", true, false)
+                .on_hover_text("Enable microphone by default on Connect")
+                .clicked()
+            {
+                *save_immediate = true;
+            }
+            if cfg!(target_os = "linux")
+                && toggle_chip(ui, p, &mut s.system_audio, "System audio", true, false)
+                    .on_hover_text("Share Linux desktop playback by default on Connect or Wake")
+                    .clicked()
+            {
+                *save_immediate = true;
+            }
+            if toggle_chip(ui, p, &mut s.play_audio, "Play audio", true, false)
+                .on_hover_text("Play incoming WebRTC audio through the default speaker")
+                .clicked()
+            {
+                *save_immediate = true;
+            }
+            if toggle_chip(ui, p, &mut s.speak_labels, "Speak labels", true, false)
+                .on_hover_text("Read ink labels locally (eSpeak NG on Linux, SAPI on Windows)")
+                .clicked()
+            {
+                *save_immediate = true;
+            }
+        });
+
+        ui.label(
+            RichText::new(
+                "Changes save immediately to config.toml and apply on the next connection.",
+            )
+            .size(11.5)
+            .color(p.muted),
+        );
+
+        #[cfg(not(windows))]
+        {
+            if (s.mic || s.system_audio || s.play_audio || s.speak_labels)
+                && crate::options::executable("pacat").is_none()
+            {
+                ui.label(
+                    RichText::new(
+                        "Warning: pacat was not found on PATH (required for Linux audio).",
+                    )
+                    .size(11.5)
+                    .color(p.amber),
+                );
+            }
+            if s.speak_labels && crate::options::executable("espeak-ng").is_none() {
+                ui.label(
+                    RichText::new(
+                        "Warning: espeak-ng was not found on PATH (required for Speak labels).",
+                    )
+                    .size(11.5)
+                    .color(p.amber),
+                );
+            }
+        }
+    }
+
+    fn settings_wake_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        save_immediate: &mut bool,
+        mark_debounced: &mut bool,
+    ) {
+        let s = &mut self.state.settings;
+        ui.horizontal(|ui| {
+            if toggle_chip(
+                ui,
+                p,
+                &mut s.wake_enabled,
+                "Enabled by default",
+                true,
+                false,
+            )
+            .on_hover_text("Start the offline wake-word listener automatically")
+            .clicked()
+            {
+                *save_immediate = true;
+            }
+            if toggle_chip(ui, p, &mut s.wake_chimes, "Audio chimes", true, false)
+                .on_hover_text("Play local chimes when wake/stop phrases trigger")
+                .clicked()
+            {
+                *save_immediate = true;
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new("Threshold").size(12.0).color(p.muted));
+            let thr_resp = ui.add(
+                egui::Slider::new(&mut s.wake_threshold, 0.05..=0.95)
+                    .step_by(0.01)
+                    .clamping(egui::SliderClamping::Always),
+            );
+            if thr_resp.drag_stopped() || (thr_resp.changed() && !thr_resp.dragged()) {
+                *save_immediate = true;
+            } else if thr_resp.changed() {
+                *mark_debounced = true;
+            }
+        });
+
+        ui.columns(2, |cols| {
+            cols[0].label(
+                RichText::new("Start phrases (one per line)")
+                    .size(11.5)
+                    .color(p.muted),
+            );
+            let start_resp = cols[0].add(
+                TextEdit::multiline(&mut s.wake_start_text)
+                    .font(FontId::proportional(12.5))
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(RichText::new("hey freefall").color(p.faint)),
+            );
+            if start_resp.changed() {
+                *mark_debounced = true;
+            }
+            if start_resp.lost_focus() && s.dirty_since.is_some() {
+                *save_immediate = true;
+            }
+
+            cols[1].label(
+                RichText::new("Stop phrases (one per line)")
+                    .size(11.5)
+                    .color(p.muted),
+            );
+            let stop_resp = cols[1].add(
+                TextEdit::multiline(&mut s.wake_stop_text)
+                    .font(FontId::proportional(12.5))
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(RichText::new("stop freefall").color(p.faint)),
+            );
+            if stop_resp.changed() {
+                *mark_debounced = true;
+            }
+            if stop_resp.lost_focus() && s.dirty_since.is_some() {
+                *save_immediate = true;
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Model dir").size(12.0).color(p.muted));
+            let dir_resp = ui.add_sized(
+                Vec2::new(ui.available_width(), 24.0),
+                TextEdit::singleline(&mut s.wake_model_dir)
+                    .font(FontId::proportional(12.0))
+                    .hint_text(RichText::new("Default offline model cache").color(p.faint)),
+            );
+            if dir_resp.changed() {
+                *mark_debounced = true;
+            }
+            if dir_resp.lost_focus() && s.dirty_since.is_some() {
+                *save_immediate = true;
+            }
+        });
+    }
+
+    fn settings_actions_tab(&mut self, ui: &mut egui::Ui, p: &Palette, save_immediate: &mut bool) {
+        let s = &mut self.state.settings;
+
+        if s.actions.is_empty() {
+            ui.label(
+                RichText::new("No local @ff actions configured yet.")
+                    .size(12.0)
+                    .color(p.muted),
+            );
+        } else {
+            let entries: Vec<(String, String, String)> = s
+                .actions
+                .entries()
+                .iter()
+                .map(|(name, action)| {
+                    (
+                        name.clone(),
+                        action.description.clone(),
+                        format_argv(&action.argv),
+                    )
+                })
+                .collect();
+            let mut to_edit: Option<String> = None;
+            let mut to_remove: Option<String> = None;
+            for (name, desc, cmd) in entries {
+                Frame::new()
+                    .fill(p.panel)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("@ff {name}"))
+                                    .size(12.0)
+                                    .strong()
+                                    .color(p.accent),
+                            );
+                            ui.label(RichText::new(&desc).size(11.5).color(p.text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if button(
+                                    ui,
+                                    "Remove",
+                                    p.ghost_tint(),
+                                    Lead::None,
+                                    true,
+                                    ButtonSpec::GHOST,
+                                )
+                                .clicked()
+                                {
+                                    to_remove = Some(name.clone());
+                                }
+                                if button(
+                                    ui,
+                                    "Edit",
+                                    p.ghost_tint(),
+                                    Lead::None,
+                                    true,
+                                    ButtonSpec::GHOST,
+                                )
+                                .clicked()
+                                {
+                                    to_edit = Some(name.clone());
+                                }
+                            });
+                        });
+                        ui.label(RichText::new(cmd).size(11.0).monospace().color(p.muted));
+                    });
+            }
+            if let Some(name) = to_edit {
+                s.begin_edit_action(&name);
+            }
+            if let Some(name) = to_remove
+                && s.remove_action(&name)
+            {
+                *save_immediate = true;
+            }
+        }
+
+        let heading = if let Some(editing) = &s.editing_action {
+            format!("Edit @ff {editing}")
+        } else {
+            "Add @ff action".to_owned()
+        };
+        ui.label(RichText::new(heading).size(12.0).color(p.muted));
+
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                Vec2::new(130.0, 24.0),
+                TextEdit::singleline(&mut s.action_name)
+                    .font(FontId::proportional(12.0))
+                    .hint_text(RichText::new("name (e.g. os)").color(p.faint)),
+            );
+            ui.add_sized(
+                Vec2::new(ui.available_width(), 24.0),
+                TextEdit::singleline(&mut s.action_description)
+                    .font(FontId::proportional(12.0))
+                    .hint_text(
+                        RichText::new("One-line description shown to Skydive").color(p.faint),
+                    ),
+            );
+        });
+        ui.horizontal(|ui| {
+            let btn_label = if s.editing_action.is_some() {
+                "Update"
+            } else {
+                "Add"
+            };
+            let has_draft = !s.action_name.trim().is_empty()
+                && !s.action_description.trim().is_empty()
+                && !s.action_argv.trim().is_empty();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if s.editing_action.is_some()
+                    && button(
+                        ui,
+                        "Cancel",
+                        p.ghost_tint(),
+                        Lead::None,
+                        true,
+                        ButtonSpec::CHIP,
+                    )
+                    .clicked()
+                {
+                    s.cancel_edit_action();
+                }
+                let submit = action_button(
+                    ui,
+                    p,
+                    btn_label,
+                    p.primary_tint(),
+                    has_draft,
+                    ButtonSpec::CHIP,
+                );
+                let cmd_resp = ui.add_sized(
+                    Vec2::new(ui.available_width(), 24.0),
+                    TextEdit::singleline(&mut s.action_argv)
+                        .font(FontId::monospace(11.5))
+                        .hint_text(
+                            RichText::new("argv (e.g. hyprctl dispatch workspace 10)")
+                                .color(p.faint),
+                        ),
+                );
+                let enter =
+                    has_draft && cmd_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if submit.clicked() || enter {
+                    match s.commit_action_draft() {
+                        Ok(()) => *save_immediate = true,
+                        Err(err) => s.action_error = Some(err.to_string()),
+                    }
+                }
+            });
+        });
+        if let Some(err) = &s.action_error {
+            ui.label(RichText::new(err).size(11.5).color(p.red_text));
         }
     }
 
@@ -1797,6 +2876,11 @@ impl eframe::App for BarApp {
         self.drain_events();
 
         let now = Instant::now();
+        if self.state.settings.should_flush(now) {
+            self.save_settings_now(&ctx);
+        } else if self.state.settings.dirty_since.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
         if ctx.input(|i| i.key_pressed(Key::Escape))
             && let Some(action) = self.state.handle_escape(now)
         {
@@ -1843,6 +2927,9 @@ impl eframe::App for BarApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.state.settings.dirty_since.is_some() {
+            let _ = self.state.settings.save_now();
+        }
         self.dispatch(BarAction::Shutdown);
     }
 }
@@ -1864,7 +2951,8 @@ fn load_png(png: &[u8]) -> Result<egui::ColorImage> {
 
 pub fn run(opts: Options, runtime: Handle) -> Result<()> {
     let icon = eframe::icon_data::from_png_bytes(brand::ICON)?;
-    let wordmark = load_wordmark(opts.bar_theme)?;
+    let wordmark_light = load_wordmark(BarTheme::Light)?;
+    let wordmark_dark = load_wordmark(BarTheme::Dark)?;
     let mark = load_png(brand::ICON)?;
     let trace = Trace::open(opts.trace.as_deref())?;
     let (action_tx, action_rx) = mpsc::unbounded_channel();
@@ -1896,16 +2984,21 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         ..Default::default()
     };
 
-    let palette = Palette::for_theme(opts.bar_theme);
+    let palette = Palette::for_theme(opts.bar_theme());
     let shutdown_tx = action_tx.clone();
     let ui_result = eframe::run_native(
         "freefall",
         native_options,
         Box::new(move |cc| {
             configure_visuals(&cc.egui_ctx, &palette);
-            let wordmark = cc.egui_ctx.load_texture(
-                "freefall-wordmark",
-                wordmark,
+            let wordmark_light = cc.egui_ctx.load_texture(
+                "freefall-wordmark-light",
+                wordmark_light,
+                egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+            );
+            let wordmark_dark = cc.egui_ctx.load_texture(
+                "freefall-wordmark-dark",
+                wordmark_dark,
                 egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
             );
             let mark = cc.egui_ctx.load_texture(
@@ -1914,7 +3007,13 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
                 egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
             );
             Ok(Box::new(BarApp::new(
-                opts, wordmark, mark, action_tx, event_rx, repaint,
+                opts,
+                wordmark_light,
+                wordmark_dark,
+                mark,
+                action_tx,
+                event_rx,
+                repaint,
             )))
         }),
     );
@@ -2224,5 +3323,138 @@ mod tests {
         );
         assert_eq!(with_auto.connection, ConnectionState::Connecting);
         assert_eq!(with_auto.initial_action(), None);
+    }
+
+    #[test]
+    fn settings_editor_auto_saves_to_toml_and_updates_bar_state() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_path = dir.path().join("freefall").join("config.toml");
+
+        let opts = Options::parse_from([
+            "freefall",
+            "--bar",
+            "--mode",
+            "linux",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]);
+        let mut state = BarState::new(opts);
+        assert_eq!(state.settings.path.as_deref(), Some(config_path.as_path()));
+        assert_eq!(state.settings.status, SaveStatus::Clean);
+
+        // Edit settings across tabs and save.
+        state.settings.bar_theme = BarTheme::Dark;
+        state.settings.reasoning_effort = "medium".into();
+        state.settings.fps = 15.0;
+        state.settings.timeout_text = "120".into();
+        state.settings.auto_connect = true;
+        state.settings.overlay = false;
+        state.settings.hyprland_bindings = false;
+        state.settings.portal_input = PortalInputMode::Dbus;
+        state.settings.context = "Prefer keyboard shortcuts.".into();
+        state.settings.mic = true;
+        state.settings.play_audio = true;
+        state.settings.wake_enabled = true;
+        state.settings.wake_threshold = 0.35;
+        state.settings.wake_start_text = "hey freefall\nok freefall".into();
+        state.settings.wake_stop_text = "stop now".into();
+        state.settings.wake_chimes = false;
+        state.settings.action_name = "os".into();
+        state.settings.action_description = "Print OS".into();
+        state.settings.action_argv = "uname -sm".into();
+        state.settings.commit_action_draft()?;
+
+        let saved = state
+            .settings
+            .save_now()
+            .expect("valid settings should save");
+        assert_eq!(state.settings.status, SaveStatus::Saved);
+        assert!(config_path.is_file());
+
+        // Apply live to bar state and verify both live state and persisted TOML.
+        let action = state.apply_saved_config(&saved);
+        assert!(matches!(action, BarAction::ApplyConfig(_)));
+        assert_eq!(state.base_opts.bar_theme(), BarTheme::Dark);
+        assert_eq!(state.base_opts.reasoning_effort(), "medium");
+        assert!((state.base_opts.fps() - 15.0).abs() < 1e-6);
+        assert!(state.mic);
+        assert!(!state.overlay);
+        assert!(!state.hyprland_bindings);
+        assert_eq!(state.base_opts.portal_input(), PortalInputMode::Dbus);
+        assert!(state.wake_word);
+
+        let mut reloaded_opts = Options::parse_from([
+            "freefall",
+            "--bar",
+            "--mode",
+            "linux",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]);
+        reloaded_opts.load_session_config()?;
+        assert_eq!(reloaded_opts.bar_theme(), BarTheme::Dark);
+        assert_eq!(reloaded_opts.portal_input(), PortalInputMode::Dbus);
+        assert_eq!(reloaded_opts.reasoning_effort(), "medium");
+        assert!((reloaded_opts.fps() - 15.0).abs() < 1e-6);
+        assert_eq!(reloaded_opts.timeout_secs(), Some(120.0));
+        assert_eq!(
+            reloaded_opts.context.as_deref(),
+            Some("Prefer keyboard shortcuts.")
+        );
+        assert!(reloaded_opts.wake_word_enabled());
+        assert_eq!(
+            reloaded_opts.wake_config().start_phrases,
+            vec!["hey freefall", "ok freefall"]
+        );
+        assert_eq!(reloaded_opts.actions.len(), 1);
+
+        // Invalid draft does not overwrite the valid config file on disk.
+        let before = std::fs::read_to_string(&config_path)?;
+        state.settings.timeout_text = "not-a-number".into();
+        assert!(state.settings.save_now().is_none());
+        assert!(matches!(state.settings.status, SaveStatus::Error(_)));
+        assert_eq!(std::fs::read_to_string(&config_path)?, before);
+
+        // Reloading restores disk contents and clears the error.
+        let reloaded = state
+            .settings
+            .reload(Some(&config_path))
+            .expect("reload should succeed");
+        assert_eq!(state.settings.status, SaveStatus::Clean);
+        assert_eq!(state.settings.timeout_text, "120");
+        assert_eq!(reloaded.bar_theme, Some(BarTheme::Dark));
+        Ok(())
+    }
+
+    #[test]
+    fn settings_editor_debounce_and_action_edit_remove() -> Result<()> {
+        let mut opts = Options::parse_from(["freefall", "--bar"]);
+        opts.session_config = Some(tempfile::tempdir()?.path().join("config.toml"));
+        let mut editor = SettingsEditor::from_options(&opts);
+
+        let t0 = Instant::now();
+        editor.mark_dirty(t0);
+        assert_eq!(editor.status, SaveStatus::Pending);
+        assert!(!editor.should_flush(t0 + Duration::from_millis(100)));
+        assert!(editor.should_flush(t0 + SETTINGS_DEBOUNCE));
+
+        editor.action_name = "greet".into();
+        editor.action_description = "Say hi".into();
+        editor.action_argv = "echo \"hello world\"".into();
+        editor.commit_action_draft()?;
+        assert_eq!(editor.actions.len(), 1);
+
+        editor.begin_edit_action("greet");
+        assert_eq!(editor.editing_action.as_deref(), Some("greet"));
+        assert_eq!(editor.action_argv, "echo \"hello world\"");
+        editor.action_name = "wave".into();
+        editor.commit_action_draft()?;
+        assert_eq!(editor.actions.len(), 1);
+        assert!(editor.actions.entries().contains_key("wave"));
+        assert!(!editor.actions.entries().contains_key("greet"));
+
+        assert!(editor.remove_action("wave"));
+        assert!(editor.actions.is_empty());
+        Ok(())
     }
 }

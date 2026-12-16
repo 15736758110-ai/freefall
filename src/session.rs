@@ -174,7 +174,7 @@ pub fn pair<'a>(
     let freshness = Arc::new(Freshness {
         capture: capture.clone(),
         delivered: Mutex::new(None),
-        max_age: Duration::from_secs_f64(1.0 / opts.fps)
+        max_age: Duration::from_secs_f64(1.0 / opts.fps())
             .saturating_mul(2)
             .max(Duration::from_secs(2)),
     });
@@ -271,7 +271,7 @@ impl Session<'_> {
     async fn frames(&self) -> Result<()> {
         let mut capture = self.freshness.capture.clone();
         let mut banner = capture.watch_banner();
-        let period = Duration::from_secs_f64(1.0 / self.opts.fps);
+        let period = Duration::from_secs_f64(1.0 / self.opts.fps());
         let mut failures = 0;
         loop {
             let start = Instant::now();

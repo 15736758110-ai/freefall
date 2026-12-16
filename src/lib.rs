@@ -5,6 +5,7 @@ pub mod backend;
 pub mod bar;
 mod brand;
 pub mod browser;
+pub mod config;
 mod cursor;
 pub mod demo;
 pub mod gnome_overlay;

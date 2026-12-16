@@ -33,6 +33,7 @@ tempfile = "3"
 tiny-skia = "0.12"
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["rt"] }
+toml = "1"
 tract-onnx = "0.22"
 uuid = { version = "1", features = ["v4"] }
 webrtc = "0.17.4"

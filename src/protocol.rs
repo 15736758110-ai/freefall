@@ -100,7 +100,7 @@ impl Screen {
         let mut computer = json!({
             "platform": "macos",
             "command_extensions": ["hangup"],
-            "reasoning_effort": opts.reasoning_effort,
+            "reasoning_effort": opts.reasoning_effort(),
             "timing": {"sleep_mode":"relative","client_monotonic":true,"client_action_freshness":true},
         });
         if self.ink {
