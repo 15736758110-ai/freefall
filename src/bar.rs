@@ -46,8 +46,12 @@ const LOG_HEIGHT: f32 = 132.0;
 const SETTINGS_HEIGHT: f32 = 300.0;
 const SETTINGS_DEBOUNCE: Duration = Duration::from_millis(250);
 
+fn system_audio_supported(mode: Mode) -> bool {
+    (cfg!(target_os = "linux") && mode == Mode::Linux) || (cfg!(windows) && mode == Mode::Windows)
+}
+
 fn expanded_bar_width(mode: Mode) -> f32 {
-    if cfg!(target_os = "linux") && mode == Mode::Linux {
+    if system_audio_supported(mode) {
         704.0
     } else {
         624.0
@@ -1845,7 +1849,7 @@ impl BarApp {
             ui.spacing_mut().item_spacing.x = 6.0;
 
             let mut prefs_changed = false;
-            if cfg!(target_os = "linux") && self.state.base_opts.mode == Mode::Linux {
+            if system_audio_supported(self.state.base_opts.mode) {
                 prefs_changed = toggle_chip(
                     ui,
                     &p,
@@ -2412,9 +2416,9 @@ impl BarApp {
             {
                 *save_immediate = true;
             }
-            if cfg!(target_os = "linux")
+            if cfg!(any(target_os = "linux", windows))
                 && toggle_chip(ui, p, &mut s.system_audio, "System audio", true, false)
-                    .on_hover_text("Share Linux desktop playback by default on Connect or Wake")
+                    .on_hover_text("Share desktop playback by default on Connect or Wake")
                     .clicked()
             {
                 *save_immediate = true;
@@ -3513,51 +3517,77 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     fn bar_can_share_system_audio_independently_of_the_microphone() {
-        let opts = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
-        let bar = BarState::new(opts);
-        assert!(!bar.session_options(None).system_audio());
-        let opts = Options::parse_from([
-            "freefall",
-            "--mode",
-            "linux",
-            "--bar",
-            "--system-audio",
-            "--no-mic",
-        ]);
-        let mut bar = BarState::new(opts);
-        assert!(bar.session_options(None).system_audio());
-        assert!(!bar.session_options(None).mic());
-        bar.system_audio = false;
-        bar.mic = true;
-        assert!(!bar.session_options(None).system_audio());
-        bar.system_audio = true;
-        assert!(matches!(
-            bar.connect_action(),
-            Some(BarAction::Connect {
-                mic: true,
-                system_audio: true,
-                ..
-            })
-        ));
-        let mut auto = BarState::new(Options::parse_from([
-            "freefall",
-            "--mode",
-            "linux",
-            "--bar",
-            "--auto-connect",
-            "--system-audio",
-            "--no-mic",
-        ]));
-        assert!(matches!(
-            auto.initial_action(),
-            Some(BarAction::Connect {
-                mic: false,
-                system_audio: true,
-                ..
-            })
-        ));
+        for mode in ["linux", "windows"] {
+            let opts = Options::parse_from(["freefall", "--mode", mode, "--bar"]);
+            let bar = BarState::new(opts);
+            assert!(!bar.session_options(None).system_audio());
+            let opts = Options::parse_from([
+                "freefall",
+                "--mode",
+                mode,
+                "--bar",
+                "--system-audio",
+                "--no-mic",
+            ]);
+            let mut bar = BarState::new(opts);
+            assert!(bar.session_options(None).system_audio());
+            assert!(!bar.session_options(None).mic());
+            bar.system_audio = false;
+            bar.mic = true;
+            assert!(!bar.session_options(None).system_audio());
+            bar.system_audio = true;
+            assert!(matches!(
+                bar.connect_action(),
+                Some(BarAction::Connect {
+                    mic: true,
+                    system_audio: true,
+                    ..
+                })
+            ));
+            let mut auto = BarState::new(Options::parse_from([
+                "freefall",
+                "--mode",
+                mode,
+                "--bar",
+                "--auto-connect",
+                "--system-audio",
+                "--no-mic",
+            ]));
+            assert!(matches!(
+                auto.initial_action(),
+                Some(BarAction::Connect {
+                    mic: false,
+                    system_audio: true,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn bar_system_audio_chip_visibility_and_width_follow_host_desktop_mode() {
+        assert_eq!(
+            system_audio_supported(Mode::Linux),
+            cfg!(target_os = "linux")
+        );
+        assert_eq!(system_audio_supported(Mode::Windows), cfg!(windows));
+        assert!(!system_audio_supported(Mode::Sandbox));
+        assert!(!system_audio_supported(Mode::Android));
+        assert_eq!(
+            expanded_bar_width(Mode::Windows),
+            if cfg!(windows) { 704.0 } else { 624.0 }
+        );
+        assert_eq!(
+            expanded_bar_width(Mode::Linux),
+            if cfg!(target_os = "linux") {
+                704.0
+            } else {
+                624.0
+            }
+        );
+        assert_eq!(expanded_bar_width(Mode::Sandbox), 624.0);
     }
 
     #[test]
@@ -4213,7 +4243,7 @@ mod tests {
             "--wake-phrase",
             "cli wake",
             "--no-wake-chimes",
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             "--system-audio",
         ];
 

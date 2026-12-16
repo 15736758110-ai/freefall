@@ -176,10 +176,14 @@ pub struct Options {
     /// Do not send the microphone (overrides config.toml).
     #[arg(long)]
     no_mic: bool,
-    /// Share the default Linux output. With --mic, use separate tracks or prioritize speech.
-    #[cfg_attr(target_os = "linux", arg(long, conflicts_with = "audio_input"))]
-    #[cfg_attr(not(target_os = "linux"), arg(skip))]
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    /// Share the default desktop output (PulseAudio/PipeWire on Linux, WASAPI loopback on Windows).
+    /// With --mic, use separate tracks or prioritize speech.
+    #[cfg_attr(
+        any(target_os = "linux", windows),
+        arg(long, conflicts_with = "audio_input")
+    )]
+    #[cfg_attr(not(any(target_os = "linux", windows)), arg(skip))]
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     system_audio: bool,
     /// Send a 48 kHz mono PCM16 WAV once (Rust).
     #[arg(long, value_name = "WAV")]
@@ -332,17 +336,17 @@ impl Options {
         if let Some(enabled) = self.session_system_audio {
             return enabled;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             if self.system_audio {
                 true
             } else {
                 self.native_audio_ok()
-                    && self.mode == Mode::Linux
+                    && self.mode.is_desktop()
                     && self.loaded_config.system_audio.unwrap_or(false)
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = self;
             false
@@ -503,7 +507,7 @@ impl Options {
             (self.bar_theme.is_some(), "--bar-theme"),
             (self.mic, "--mic"),
             (self.no_mic, "--no-mic"),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             (self.system_audio, "--system-audio"),
             (self.no_overlay, "--no-overlay"),
             (self.hyprland_bindings, "--hyprland-bindings"),
@@ -611,9 +615,8 @@ impl Options {
             "--bar requires --transport rust"
         );
         ensure!(
-            !self.system_audio()
-                || (self.mode == Mode::Linux && self.transport() == Transport::Rust),
-            "--system-audio requires --mode linux and the native Rust transport"
+            !self.system_audio() || (self.mode.is_desktop() && self.transport() == Transport::Rust),
+            "--system-audio requires --mode linux or --mode windows and the native Rust transport"
         );
         self.wake_config().validate()?;
         if self.wake_word {
@@ -940,23 +943,32 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
-    fn system_audio_is_an_opt_in_native_linux_source() {
-        let args = ["freefall", "--mode", "linux", "--system-audio"];
-        let opts = Options::try_parse_from(args).unwrap();
-        assert!(!opts.mic);
-        assert!(Options::try_parse_from(args.into_iter().chain(["--mic"])).is_ok());
+    #[cfg(any(target_os = "linux", windows))]
+    fn system_audio_is_an_opt_in_native_desktop_source() {
+        for mode in ["linux", "windows"] {
+            let args = ["freefall", "--mode", mode, "--system-audio"];
+            let opts = Options::try_parse_from(args).unwrap();
+            assert!(!opts.mic);
+            assert!(opts.system_audio());
+            assert!(opts.cli_config_override_flags().contains(&"--system-audio"));
+            assert!(Options::try_parse_from(args.into_iter().chain(["--mic"])).is_ok());
+            assert!(
+                Options::try_parse_from(args.into_iter().chain(["--audio-input", "sample.wav"]))
+                    .is_err()
+            );
+            assert!(
+                Options::parse_from(args.into_iter().chain(["--ui"]))
+                    .validate()
+                    .is_err()
+            );
+        }
         assert!(
-            Options::try_parse_from(args.into_iter().chain(["--audio-input", "sample.wav"]))
-                .is_err()
-        );
-        assert!(
-            Options::parse_from(args.into_iter().chain(["--ui"]))
+            Options::parse_from(["freefall", "--system-audio"])
                 .validate()
                 .is_err()
         );
         assert!(
-            Options::parse_from(["freefall", "--system-audio"])
+            Options::parse_from(["freefall", "--mode", "android", "--system-audio"])
                 .validate()
                 .is_err()
         );
@@ -1258,8 +1270,15 @@ argv = ["uname", "-sm"]
         );
         assert_eq!(from_toml.bar_theme(), BarTheme::Dark);
         assert!(from_toml.mic());
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         assert!(from_toml.system_audio());
+        let mut from_toml_windows = Options::parse_from(["freefall", "--bar", "--mode", "windows"]);
+        from_toml_windows.load_session_config_in(Some(dir.path()))?;
+        #[cfg(any(target_os = "linux", windows))]
+        assert!(from_toml_windows.system_audio());
+        let mut from_toml_sandbox = Options::parse_from(["freefall", "--bar"]);
+        from_toml_sandbox.load_session_config_in(Some(dir.path()))?;
+        assert!(!from_toml_sandbox.system_audio());
         assert!(from_toml.no_overlay());
         assert!(!from_toml.share_hyprland_bindings());
         assert_eq!(from_toml.portal_input(), PortalInputMode::Dbus);
@@ -1357,7 +1376,7 @@ argv = ["uname", "-sm"]
             "--wake-model-dir",
             "/tmp/cli-kws",
             "--no-wake-chimes",
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             "--system-audio",
         ];
 
@@ -1402,7 +1421,7 @@ argv = ["uname", "-sm"]
         // Every explicit CLI override must remain in force.
         assert_eq!(opts.bar_theme(), BarTheme::Light);
         assert!(opts.mic());
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         assert!(opts.system_audio());
         assert!(!opts.overlay());
         assert_eq!(opts.monitors(), Monitors::All);

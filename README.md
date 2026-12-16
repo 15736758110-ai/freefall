@@ -75,7 +75,7 @@ freefall.exe --mode windows --bar
 - **Test overlay** works offline before connecting.
 - **Connect** starts a live session; the button turns into **Cancel** while connecting and **Stop** once connected.
 - The mic button next to **Connect** is always visible and on by default. Before a session it picks whether the next session uses the microphone; during a session that started with the microphone it mutes and unmutes it live. A session started without the microphone picks it up on the next **Connect**.
-- **System audio** (native Linux only) shares everything playing on the default output, including notifications, calls and local speech playback. It is off by default. For desktop sound alone, turn the mic off and use **Connect**. **Wake** sessions always start with the microphone and also share the desktop output if **System audio** is on. Stop the session before changing **System audio**.
+- **System audio** (Linux and Windows) shares everything playing on the default output, including notifications, calls and local speech playback. It is off by default. For desktop sound alone, turn the mic off and use **Connect**. **Wake** sessions always start with the microphone and also share the desktop output if **System audio** is on. Stop the session before changing **System audio**.
 - **Wake** toggles offline hands-free voice triggering on or off (off by default): say **“hey freefall”** to start a voice session and **“stop freefall”** to immediately stop it locally, release held input, and clear the overlay.
 - Pressing `Esc` twice while the bar is focused immediately stops the session, releases any held input, and clears the overlay.
 - Uses a light theme by default; pass `--bar-theme dark` for dark mode.
@@ -86,7 +86,7 @@ freefall.exe --mode windows --bar
 nix run . -- --mode linux --mic --interactive --timeout 300
 ```
 
-On Linux, add `--system-audio` to include playback from the default output monitor through `pacat` (PulseAudio or PipeWire-Pulse). Freefall leaves the system default devices unchanged. To prevent feedback, avoid playing Skydive responses through the captured output.
+On Linux and Windows, add `--system-audio` to include playback from the default output (PulseAudio or PipeWire-Pulse monitor through `pacat` on Linux, WASAPI loopback on Windows). Freefall leaves the system default devices unchanged. To prevent feedback, avoid playing Skydive responses through the captured output.
 
 With both inputs enabled, Freefall offers a separate Opus track for each source. If the server accepts just one, local speech detection switches that track to your microphone while you speak. Playback resumes after a short pause. Audio skipped during speech is discarded. The log shows which mode the server negotiated.
 
