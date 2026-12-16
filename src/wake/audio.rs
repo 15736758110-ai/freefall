@@ -187,6 +187,7 @@ pub enum MicEvent {
     Failed(String),
 }
 
+#[cfg(windows)]
 #[derive(Debug)]
 enum MicStatus {
     Reconnecting(String),
@@ -206,9 +207,15 @@ fn is_permanent_spawn_error(err: &anyhow::Error) -> bool {
 /// 16 kHz mono microphone capture stream with automatic bounded reconnection and
 /// immediate cancellation on drop or token cancel.
 pub struct MicStream {
+    #[cfg(not(windows))]
+    events_rx: mpsc::Receiver<MicEvent>,
+    #[cfg(windows)]
     samples_rx: mpsc::Receiver<Vec<f32>>,
+    #[cfg(windows)]
     status_rx: mpsc::UnboundedReceiver<MicStatus>,
+    #[cfg(windows)]
     samples_open: bool,
+    #[cfg(windows)]
     status_open: bool,
     cancel: CancellationToken,
     #[cfg(not(windows))]
@@ -249,8 +256,7 @@ impl MicStream {
             Err(err) => (None, Some(err)),
         };
 
-        let (samples_tx, samples_rx) = mpsc::channel::<Vec<f32>>(16);
-        let (status_tx, status_rx) = mpsc::unbounded_channel::<MicStatus>();
+        let (events_tx, events_rx) = mpsc::channel::<MicEvent>(16);
         let cancel_bg = cancel.clone();
 
         let task = tokio::spawn(async move {
@@ -262,7 +268,7 @@ impl MicStream {
             let mut raw = vec![0u8; MIC_CHUNK_SAMPLES * 2];
 
             loop {
-                if cancel_bg.is_cancelled() || samples_tx.is_closed() {
+                if cancel_bg.is_cancelled() || events_tx.is_closed() {
                     break;
                 }
 
@@ -278,9 +284,11 @@ impl MicStream {
                     Ok(child) => child,
                     Err(err) => {
                         if is_permanent_spawn_error(&err) {
-                            let _ = status_tx.send(MicStatus::Failed(format!(
-                                "Wake-word microphone unavailable: {err:#}"
-                            )));
+                            let _ = events_tx
+                                .send(MicEvent::Failed(format!(
+                                    "Wake-word microphone unavailable: {err:#}"
+                                )))
+                                .await;
                             break;
                         }
                         match retry.on_failure(Instant::now()) {
@@ -295,9 +303,9 @@ impl MicStream {
                                     "[WAKE] Microphone open failed ({err:#}); reconnecting in {} ms (attempt {attempt}/{max_retries})",
                                     delay.as_millis()
                                 );
-                                let _ = status_tx.send(MicStatus::Reconnecting(format!(
+                                let _ = events_tx.send(MicEvent::Reconnecting(format!(
                                     "Microphone unavailable — reconnecting ({attempt}/{max_retries})…"
-                                )));
+                                ))).await;
                                 tokio::select! {
                                     biased;
                                     _ = cancel_bg.cancelled() => break,
@@ -309,9 +317,9 @@ impl MicStream {
                                 eprintln!(
                                     "[WAKE] Microphone recovery exhausted after {attempts} attempts: {err:#}"
                                 );
-                                let _ = status_tx.send(MicStatus::Failed(format!(
+                                let _ = events_tx.send(MicEvent::Failed(format!(
                                     "Wake-word microphone unavailable after {attempts} reconnect attempts: {err:#}"
-                                )));
+                                ))).await;
                                 break;
                             }
                         }
@@ -321,9 +329,11 @@ impl MicStream {
                 let Some(mut stdout) = child.stdout.take() else {
                     let _ = child.kill().await;
                     let _ = child.wait().await;
-                    let _ = status_tx.send(MicStatus::Failed(
-                        "Missing pacat stdout for wake-word microphone".into(),
-                    ));
+                    let _ = events_tx
+                        .send(MicEvent::Failed(
+                            "Missing pacat stdout for wake-word microphone".into(),
+                        ))
+                        .await;
                     break;
                 };
 
@@ -352,9 +362,11 @@ impl MicStream {
                                         "[WAKE] Microphone recovered — resuming wake-word listener"
                                     );
                                 }
-                                let _ = status_tx.send(MicStatus::Ready {
-                                    recovered: was_recovering,
-                                });
+                                let _ = events_tx
+                                    .send(MicEvent::Ready {
+                                        recovered: was_recovering,
+                                    })
+                                    .await;
                             }
                             let samples: Vec<f32> = raw
                                 .as_chunks::<2>()
@@ -370,7 +382,7 @@ impl MicStream {
                                     let _ = child.wait().await;
                                     return;
                                 }
-                                res = samples_tx.send(samples) => {
+                                res = events_tx.send(MicEvent::Samples(samples)) => {
                                     if res.is_err() {
                                         drop(stdout);
                                         let _ = child.kill().await;
@@ -388,7 +400,7 @@ impl MicStream {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
 
-                if cancel_bg.is_cancelled() || samples_tx.is_closed() {
+                if cancel_bg.is_cancelled() || events_tx.is_closed() {
                     break;
                 }
 
@@ -404,9 +416,11 @@ impl MicStream {
                             "[WAKE] Microphone stream disconnected ({read_err}); reconnecting in {} ms (attempt {attempt}/{max_retries})",
                             delay.as_millis()
                         );
-                        let _ = status_tx.send(MicStatus::Reconnecting(format!(
-                            "Microphone disconnected — reconnecting ({attempt}/{max_retries})…"
-                        )));
+                        let _ = events_tx
+                            .send(MicEvent::Reconnecting(format!(
+                                "Microphone disconnected — reconnecting ({attempt}/{max_retries})…"
+                            )))
+                            .await;
                         tokio::select! {
                             biased;
                             _ = cancel_bg.cancelled() => break,
@@ -417,9 +431,9 @@ impl MicStream {
                         eprintln!(
                             "[WAKE] Microphone recovery exhausted after {attempts} attempts: {read_err}"
                         );
-                        let _ = status_tx.send(MicStatus::Failed(format!(
+                        let _ = events_tx.send(MicEvent::Failed(format!(
                             "Wake-word microphone stream failed after {attempts} reconnect attempts: {read_err}"
-                        )));
+                        ))).await;
                         break;
                     }
                 }
@@ -427,10 +441,7 @@ impl MicStream {
         });
 
         Ok(Self {
-            samples_rx,
-            status_rx,
-            samples_open: true,
-            status_open: true,
+            events_rx,
             cancel,
             task: Some(task),
         })
@@ -441,6 +452,12 @@ impl MicStream {
         windows_audio::open_mic(mic_device.map(str::to_owned), cancel, BackoffPolicy::WAKE)
     }
 
+    #[cfg(not(windows))]
+    pub async fn next_event(&mut self) -> Option<MicEvent> {
+        self.events_rx.recv().await
+    }
+
+    #[cfg(windows)]
     pub async fn next_event(&mut self) -> Option<MicEvent> {
         while self.status_open || self.samples_open {
             tokio::select! {
