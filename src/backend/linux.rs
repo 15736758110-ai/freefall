@@ -42,7 +42,7 @@ impl PortalInput {
     pub async fn key_code(&mut self, _: u32, _: bool) -> Result<()> {
         bail!("Portal input is only supported on Linux")
     }
-    pub async fn press_chord(&mut self, _: u32, _: &[u32]) -> Result<()> {
+    pub async fn press_chord(&mut self, _: u32, _: &[u32], _: Option<char>) -> Result<()> {
         bail!("Portal input is only supported on Linux")
     }
     pub async fn type_text(&mut self, _: &str) -> Result<()> {
