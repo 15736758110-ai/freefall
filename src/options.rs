@@ -170,8 +170,12 @@ pub struct Options {
     #[arg(long)]
     pub interactive: bool,
     /// Send the default system microphone (Rust: PulseAudio/PipeWire on Linux, WASAPI on Windows).
-    #[arg(long, conflicts_with = "audio_input")]
+    /// On by default for native desktop sessions when capture is available.
+    #[arg(long, conflicts_with_all = ["audio_input", "no_mic"])]
     mic: bool,
+    /// Do not send the microphone (overrides config.toml).
+    #[arg(long)]
+    no_mic: bool,
     /// Share the default Linux output. With --mic, use separate tracks or prioritize speech.
     #[cfg_attr(target_os = "linux", arg(long, conflicts_with = "audio_input"))]
     #[cfg_attr(not(target_os = "linux"), arg(skip))]
@@ -302,10 +306,21 @@ impl Options {
         if let Some(enabled) = self.session_mic {
             return enabled;
         }
+        if let Some(enabled) = self.configured_mic() {
+            return enabled;
+        }
+        self.native_audio_ok() && !self.demo() && default_mic_available()
+    }
+
+    fn configured_mic(&self) -> Option<bool> {
         if self.mic {
-            true
+            Some(true)
+        } else if self.no_mic {
+            Some(false)
+        } else if self.native_audio_ok() {
+            self.loaded_config.mic
         } else {
-            self.native_audio_ok() && self.loaded_config.mic.unwrap_or(false)
+            Some(false)
         }
     }
 
@@ -487,6 +502,7 @@ impl Options {
         [
             (self.bar_theme.is_some(), "--bar-theme"),
             (self.mic, "--mic"),
+            (self.no_mic, "--no-mic"),
             #[cfg(target_os = "linux")]
             (self.system_audio, "--system-audio"),
             (self.no_overlay, "--no-overlay"),
@@ -693,7 +709,7 @@ impl Options {
             && !self.bar
             && !self.ui
             && !self.interactive
-            && !self.mic()
+            && self.session_mic.or(self.configured_mic()) != Some(true)
             && !self.wake_word_enabled()
             && self.audio_input.is_none()
     }
@@ -734,6 +750,10 @@ pub(crate) fn default_data_dir() -> Option<PathBuf> {
             .filter(|p| p.is_absolute())
             .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
     }
+}
+
+pub(crate) fn default_mic_available() -> bool {
+    cfg!(windows) || executable("pacat").is_some()
 }
 
 #[cfg(unix)]
@@ -887,6 +907,19 @@ mod tests {
         std::fs::write(&path, r#"{"unknown_field":true}"#)?;
         assert!(parse().load_session_config().is_err());
         Ok(())
+    }
+
+    #[test]
+    fn mic_defaults_on_for_native_desktop_sessions() {
+        let desktop = Options::parse_from(["freefall", "--mode", "linux"]);
+        assert_eq!(desktop.mic(), default_mic_available());
+        assert!(!Options::parse_from(["freefall", "--mode", "linux", "--no-mic"]).mic());
+        assert!(Options::try_parse_from(["freefall", "--mic", "--no-mic"]).is_err());
+        assert!(!Options::parse_from(["freefall"]).mic());
+        assert!(!Options::parse_from(["freefall", "--ui"]).mic());
+        let mut opts = Options::parse_from(["freefall", "--mode", "linux"]);
+        opts.loaded_config.mic = Some(false);
+        assert!(!opts.mic());
     }
 
     #[test]

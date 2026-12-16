@@ -43,7 +43,7 @@
   ```sh
   ANDROID_SERIAL=emulator-5554 freefall --mode android --interactive --timeout 60
   ```
-- **Sandbox (default mode):** Running `freefall` with no flags starts a real Skydive session against a synthetic two-button task without sharing your desktop. With `--ui`, `--mic`, or `--interactive`, the sandbox waits for your request instead.
+- **Sandbox (default mode):** Running `freefall` with no flags starts a real Skydive session against a synthetic two-button task without sharing your desktop. With `--ui`, `--mic`, or `--interactive`, the sandbox waits for your request instead. The microphone is otherwise on by default for native desktop sessions when capture is available (`pacat` on Linux); pass `--no-mic` or set `mic = false` in `config.toml` to turn it off.
 
 ---
 
@@ -74,7 +74,8 @@ freefall.exe --mode windows --bar
 - The window is transparent around a rounded panel. On Hyprland, add a rule such as `float`, `decorate = false`, `no_shadow`, `no_blur` for class `freefall-bar` so the compositor does not frame it.
 - **Test overlay** works offline before connecting.
 - **Connect** starts a live session; the button turns into **Cancel** while connecting and **Stop** once connected.
-- **System audio** (native Linux only) shares everything playing on the default output, including notifications, calls and local speech playback. It is off by default. For desktop sound alone, turn **Mic** off and use **Connect**. **Wake** sessions always use the microphone and also share the desktop output if **System audio** is on. Stop the session before changing either input.
+- The mic button next to **Connect** is always visible and on by default. Before a session it picks whether the next session uses the microphone; during a session that started with the microphone it mutes and unmutes it live. A session started without the microphone picks it up on the next **Connect**.
+- **System audio** (native Linux only) shares everything playing on the default output, including notifications, calls and local speech playback. It is off by default. For desktop sound alone, turn the mic off and use **Connect**. **Wake** sessions always start with the microphone and also share the desktop output if **System audio** is on. Stop the session before changing **System audio**.
 - **Wake** toggles offline hands-free voice triggering on or off (off by default): say **“hey freefall”** to start a voice session and **“stop freefall”** to immediately stop it locally, release held input, and clear the overlay.
 - Pressing `Esc` twice while the bar is focused immediately stops the session, releases any held input, and clears the overlay.
 - Uses a light theme by default; pass `--bar-theme dark` for dark mode.
@@ -221,7 +222,7 @@ Pass `--context 'Keep answers brief.'` for extra instructions, `--prompt '...'` 
 bar_theme = "dark"
 reasoning_effort = "low"
 fps = 10.0
-mic = false
+mic = true
 overlay = true
 typewriter = false
 hyprland_bindings = true

@@ -1303,6 +1303,7 @@ mod linux {
             "--transport",
             "rust",
             "--no-overlay",
+            "--no-mic",
             "--trace",
         ])
         .arg(&trace)
@@ -1733,6 +1734,7 @@ mod linux {
             "--transport",
             "rust",
             "--no-overlay",
+            "--no-mic",
             "--trace",
         ])
         .arg(&trace)
@@ -1830,12 +1832,13 @@ mod linux {
         .args(["--timeout", &timeout_secs.to_string()]);
 
         if args.conversation {
-            cmd.arg("--interactive");
+            cmd.args(["--interactive", "--no-mic"]);
         } else if args.voice {
             cmd.args(["--mic", "--play-audio", "--speak-labels", "--audio-output"])
                 .arg(output.join("remote.wav"));
         } else {
-            cmd.args(["--prompt", app_prompt(app).context("missing app prompt")?]);
+            cmd.args(["--no-mic", "--prompt"])
+                .arg(app_prompt(app).context("missing app prompt")?);
         }
         cmd.stdin(if args.conversation {
             Stdio::piped()

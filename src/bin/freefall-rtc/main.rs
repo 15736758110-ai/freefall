@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use jpeg_decoder::{Decoder, PixelFormat};
 use openh264::OpenH264API;
@@ -224,8 +224,13 @@ async fn run(
             }
         } else {
             let msg: Value = serde_json::from_slice(&packet)?;
-            ensure!(msg["kind"] == "dc_send", "unknown parent message");
-            dc.send_text(msg["event"].to_string()).await?;
+            match msg["kind"].as_str() {
+                Some("dc_send") => {
+                    dc.send_text(msg["event"].to_string()).await?;
+                }
+                Some("mic") => sound.set_mic(msg["enabled"].as_bool().context("mic.enabled")?),
+                _ => bail!("unknown parent message"),
+            }
         }
     }
     Ok(())

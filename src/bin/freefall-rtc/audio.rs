@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering::Relaxed},
+    atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
 };
 use std::time::Duration;
 
@@ -614,6 +614,7 @@ impl Source {
         mut self,
         track: Arc<TrackLocalStaticSample>,
         stats: Arc<Stats>,
+        mic_muted: Arc<AtomicBool>,
     ) -> Result<()> {
         #[cfg(not(windows))]
         let mut readers = JoinSet::new();
@@ -645,6 +646,10 @@ impl Source {
         let mut clock = time::interval(PERIOD);
         clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut pcm = [0i16; FRAME];
+        #[cfg(target_os = "linux")]
+        let mic_source = matches!(self, Self::Mic | Self::MicPriority);
+        #[cfg(not(target_os = "linux"))]
+        let mic_source = matches!(self, Self::Mic);
         loop {
             clock.tick().await;
             match &mut self {
@@ -653,7 +658,10 @@ impl Source {
                     mic.as_mut()
                         .context("WASAPI mic unavailable")?
                         .read_frame(&mut pcm)
-                        .await?
+                        .await?;
+                    if mic_muted.load(Relaxed) {
+                        pcm.fill(0);
+                    }
                 }
                 Self::Wav(file) => {
                     pcm.fill(0);
@@ -672,6 +680,9 @@ impl Source {
                 _ => {
                     let capture = input.as_mut().context("Missing audio capture process")?;
                     pcm = capture.frame()?;
+                    if mic_source && mic_muted.load(Relaxed) {
+                        pcm.fill(0);
+                    }
                     #[cfg(target_os = "linux")]
                     if let Some((monitor, selector)) = &mut priority {
                         pcm = selector.select(pcm, monitor.frame()?);
@@ -781,6 +792,7 @@ pub struct Audio {
     sources: Vec<Source>,
     sink: Arc<Mutex<Sink>>,
     stats: Arc<Stats>,
+    mic_muted: Arc<AtomicBool>,
     tx: JoinSet<()>,
 }
 
@@ -790,8 +802,19 @@ impl Audio {
             sources: Source::open(options)?,
             sink: Arc::new(Mutex::new(Sink::open(options)?)),
             stats: Arc::default(),
+            mic_muted: Arc::default(),
             tx: JoinSet::new(),
         })
+    }
+
+    pub fn set_mic(&self, enabled: bool) {
+        if self.mic_muted.swap(!enabled, Relaxed) == enabled {
+            log(if enabled {
+                "[AUDIO] Microphone unmuted"
+            } else {
+                "[AUDIO] Microphone muted"
+            });
+        }
     }
 
     pub fn receive(&self, pc: &RTCPeerConnection) {
@@ -899,12 +922,13 @@ impl Audio {
         assert_eq!(tracks.len(), self.sources.len());
         for (source, track) in self.sources.drain(..).zip(tracks) {
             let stats = self.stats.clone();
+            let mic_muted = self.mic_muted.clone();
             let dc = dc.clone();
             self.tx.spawn(async move {
                 while dc.ready_state() != RTCDataChannelState::Open {
                     time::sleep(PERIOD).await;
                 }
-                if let Err(e) = source.transmit(track, stats).await {
+                if let Err(e) = source.transmit(track, stats, mic_muted).await {
                     send(json!({"kind":"fatal","message":format!("Audio input failed: {e:#}")}));
                 }
             });
@@ -1098,7 +1122,7 @@ while "$CAT" "$source.pcm"; do "$SLEEP" 0.095; done
         assert_eq!(tracks.len(), 2);
         let mut tasks = JoinSet::new();
         for (source, track) in sound.sources.drain(..).zip(tracks) {
-            tasks.spawn(source.transmit(track, Arc::default()));
+            tasks.spawn(source.transmit(track, Arc::default(), Arc::default()));
         }
         let mut received = std::collections::HashSet::new();
         for _ in 0..2 {
@@ -1244,7 +1268,7 @@ while "$CAT" "$source.pcm"; do "$SLEEP" 0.095; done
         sound.receive(&receiver);
         let track = add_track(&sender, opus, "audio", RTCRtpTransceiverDirection::Sendrecv).await?;
         connect(&sender, &receiver).await?;
-        let tx = tokio::spawn(source.transmit(track, Arc::default()));
+        let tx = tokio::spawn(source.transmit(track, Arc::default(), Arc::default()));
         while sound.stats.rx_samples.load(Relaxed) < 16_000 {
             if tx.is_finished() {
                 tx.await??;
