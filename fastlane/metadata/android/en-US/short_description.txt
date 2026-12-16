@@ -1,1 +1,1 @@
-Lightweight Android WebRTC client for OpenAI Skydive
+Use OpenAI Skydive by voice with Shizuku and on-screen annotations

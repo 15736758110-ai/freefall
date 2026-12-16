@@ -59,6 +59,7 @@ cp fdroid/config.yml "$out_dir/config.yml"
 cp fdroid/metadata/*.yml "$out_dir/metadata/"
 cp -r fastlane/metadata/android/en-US/. "$out_dir/metadata/$app_id/en-US/"
 cp fdroid/icon.png "$out_dir/icon.png"
+install -Dm644 fdroid/icon.png "$out_dir/metadata/$app_id/en-US/images/icon.png"
 
 download_dir="$(mktemp -d)"
 keystore="$out_dir/keystore.jks"
