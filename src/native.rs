@@ -124,6 +124,12 @@ async fn handshake(
     if opts.system_audio() {
         config["system_audio"] = json!(true);
     }
+    if let Some(mic_device) = opts.mic_device() {
+        config["mic_device"] = json!(mic_device);
+    }
+    if let Some(speaker_device) = opts.speaker_device() {
+        config["speaker_device"] = json!(speaker_device);
+    }
     send(worker.stdin()?, &serde_json::to_vec(&config)?).await?;
     let line = worker
         .reader

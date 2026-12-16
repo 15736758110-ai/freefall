@@ -3,30 +3,36 @@
 //! directly, without requiring Chrome.
 use std::{
     collections::VecDeque,
-    path::PathBuf,
+    io::Write,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Frame, Key, Layout, Margin, Pos2, RichText,
     ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Vec2, ViewportBuilder, ViewportCommand,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tempfile::NamedTempFile;
 use tokio::{runtime::Handle, sync::mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     actions::{Action, Actions},
+    audio_devices::{
+        AudioDevice, AudioDeviceList, enumerate_devices, normalize_device_name, selection_display,
+    },
     backend::{
         Backend,
         capture::{Compositor, WindowsMonitorInfo, current_compositor},
     },
     brand,
     config::{
-        ConfigFile, PlannerConfig, REASONING_EFFORTS, WakeWordSetting, WakeWordTable, display_path,
-        format_argv, parse_argv, resolve_load_path,
+        ConfigFile, PlannerConfig, REASONING_EFFORTS, WakeWordSetting, WakeWordTable,
+        default_state_dir, display_path, format_argv, parse_argv, resolve_load_path,
     },
     demo,
     ink::Tone,
@@ -38,6 +44,7 @@ use crate::{
 };
 
 pub const DOUBLE_ESCAPE_WINDOW: Duration = Duration::from_millis(800);
+pub const BAR_STATE_FILE_NAME: &str = "bar-state.json";
 const BAR_WIDTH_COLLAPSED: f32 = 480.0;
 const BAR_WIDTH_COMPACT: f32 = 340.0;
 const BAR_HEIGHT_INITIAL: f32 = 48.0;
@@ -72,6 +79,260 @@ pub const CONTEXT_PRESETS: &[ContextPreset] = &[
         instruction: "Keep replies very brief and concise.",
     },
 ];
+
+const POSITION_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+
+/// Saved outer window top-left position of the floating bar (logical points).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BarPosition {
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Ephemeral bar UI state stored under `$XDG_STATE_HOME/freefall/` (or `%LOCALAPPDATA%\freefall\`)
+/// so window movement never churns `config.toml`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BarWindowState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position: Option<BarPosition>,
+}
+
+impl BarWindowState {
+    pub fn load_from_path(path: &Path) -> Option<Self> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        let parsed: Self = serde_json::from_str(&raw).ok()?;
+        if let Some(pos) = parsed.position
+            && (!pos.x.is_finite() || !pos.y.is_finite())
+        {
+            return Some(Self { position: None });
+        }
+        Some(parsed)
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> Result<()> {
+        let mut rendered =
+            serde_json::to_string_pretty(self).context("Serializing bar window state")?;
+        rendered.push('\n');
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Creating state directory {}", parent.display()))?;
+        let mut temp = NamedTempFile::new_in(parent)
+            .with_context(|| format!("Creating temporary state file in {}", parent.display()))?;
+        temp.write_all(rendered.as_bytes())
+            .with_context(|| format!("Writing {}", path.display()))?;
+        temp.as_file()
+            .sync_all()
+            .with_context(|| format!("Syncing {}", path.display()))?;
+        temp.persist(path)
+            .map_err(|e| e.error)
+            .with_context(|| format!("Replacing {}", path.display()))?;
+        Ok(())
+    }
+}
+
+pub fn bar_state_path() -> Option<PathBuf> {
+    default_state_dir().map(|dir| dir.join(BAR_STATE_FILE_NAME))
+}
+
+/// Visible monitor rectangle in logical points matching egui viewport coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MonitorRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl MonitorRect {
+    pub fn is_valid(self) -> bool {
+        self.x.is_finite()
+            && self.y.is_finite()
+            && self.width.is_finite()
+            && self.height.is_finite()
+            && self.width > 0.0
+            && self.height > 0.0
+    }
+}
+
+/// Validate and clamp a saved floating bar position against currently visible monitors.
+///
+/// - Returns `None` (OS default) when coordinates are non-finite, no monitors are known,
+///   or the saved bar rectangle does not intersect any currently visible monitor (e.g. a
+///   secondary monitor was disconnected).
+/// - When the bar intersects one or more visible monitors, selects the monitor with the
+///   largest overlap and clamps the position so the entire bar fits safely inside it.
+pub fn clamp_bar_position(
+    saved: BarPosition,
+    bar_size: Vec2,
+    monitors: &[MonitorRect],
+) -> Option<Pos2> {
+    if !saved.x.is_finite()
+        || !saved.y.is_finite()
+        || !bar_size.x.is_finite()
+        || !bar_size.y.is_finite()
+        || bar_size.x <= 0.0
+        || bar_size.y <= 0.0
+    {
+        return None;
+    }
+
+    let bar_left = saved.x;
+    let bar_top = saved.y;
+    let bar_right = saved.x + bar_size.x;
+    let bar_bottom = saved.y + bar_size.y;
+
+    let mut best_monitor: Option<MonitorRect> = None;
+    let mut best_area = 0.0f32;
+    for &mon in monitors {
+        if !mon.is_valid() {
+            continue;
+        }
+        let mon_right = mon.x + mon.width;
+        let mon_bottom = mon.y + mon.height;
+        let overlap_w = (bar_right.min(mon_right) - bar_left.max(mon.x)).max(0.0);
+        let overlap_h = (bar_bottom.min(mon_bottom) - bar_top.max(mon.y)).max(0.0);
+        let area = overlap_w * overlap_h;
+        if area > best_area {
+            best_area = area;
+            best_monitor = Some(mon);
+        }
+    }
+
+    let mon = best_monitor?;
+    let max_x = (mon.x + mon.width - bar_size.x).max(mon.x);
+    let max_y = (mon.y + mon.height - bar_size.y).max(mon.y);
+    Some(Pos2::new(
+        saved.x.clamp(mon.x, max_x),
+        saved.y.clamp(mon.y, max_y),
+    ))
+}
+
+fn is_wayland_window_session() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(backend) = std::env::var_os("WINIT_UNIX_BACKEND")
+            && backend.eq_ignore_ascii_case("x11")
+        {
+            return false;
+        }
+        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn visible_monitor_rects() -> Vec<MonitorRect> {
+    if is_wayland_window_session() {
+        return Vec::new();
+    }
+    let Ok(monitors) = xcap::Monitor::all() else {
+        return Vec::new();
+    };
+    monitors
+        .into_iter()
+        .filter_map(|m| {
+            let x = m.x().ok()? as f32;
+            let y = m.y().ok()? as f32;
+            let width = m.width().ok()? as f32;
+            let height = m.height().ok()? as f32;
+            let rect = if cfg!(windows) {
+                let raw_scale = m.scale_factor().unwrap_or(1.0);
+                let scale = if raw_scale.is_finite() && raw_scale > 0.0 {
+                    raw_scale
+                } else {
+                    1.0
+                };
+                MonitorRect {
+                    x: x / scale,
+                    y: y / scale,
+                    width: width / scale,
+                    height: height / scale,
+                }
+            } else {
+                // On Linux X11, xcap already divides monitor coordinates and dimensions by scale_factor.
+                MonitorRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                }
+            };
+            rect.is_valid().then_some(rect)
+        })
+        .collect()
+}
+
+/// Debounced tracker for persisting the floating bar's last outer position.
+/// Safely ignores `None` outer rects (such as on Wayland or when minimized).
+#[derive(Debug)]
+struct PositionTracker {
+    path: Option<PathBuf>,
+    saved: Option<BarPosition>,
+    pending: Option<BarPosition>,
+    dirty_since: Option<Instant>,
+}
+
+impl PositionTracker {
+    fn new(path: Option<PathBuf>, initial: Option<BarPosition>) -> Self {
+        Self {
+            path,
+            saved: initial,
+            pending: None,
+            dirty_since: None,
+        }
+    }
+
+    fn observe(&mut self, outer_rect: Option<egui::Rect>, now: Instant) {
+        let Some(rect) = outer_rect else {
+            return;
+        };
+        let pos = BarPosition {
+            x: rect.min.x.round(),
+            y: rect.min.y.round(),
+        };
+        if !pos.x.is_finite() || !pos.y.is_finite() {
+            return;
+        }
+        let baseline = self.pending.or(self.saved);
+        let moved = baseline
+            .is_none_or(|prev| (prev.x - pos.x).abs() >= 1.0 || (prev.y - pos.y).abs() >= 1.0);
+        if moved {
+            self.pending = Some(pos);
+            self.dirty_since = Some(now);
+        }
+    }
+
+    fn should_flush(&self, now: Instant) -> bool {
+        self.dirty_since
+            .is_some_and(|t| now.saturating_duration_since(t) >= POSITION_SAVE_DEBOUNCE)
+    }
+
+    fn flush_now(&mut self) {
+        self.dirty_since = None;
+        let Some(pos) = self.pending.take() else {
+            return;
+        };
+        if self.saved == Some(pos) {
+            return;
+        }
+        if let Some(path) = &self.path {
+            let state = BarWindowState {
+                position: Some(pos),
+            };
+            if let Err(err) = state.save_to_path(path) {
+                eprintln!("[BAR] Could not save window position: {err:#}");
+                return;
+            }
+        }
+        self.saved = Some(pos);
+    }
+}
 
 fn expanded_bar_width(mode: Mode) -> f32 {
     if system_audio_supported(mode) {
@@ -267,6 +528,7 @@ pub enum BarAction {
     EmergencyStop,
     SetWakeWord(bool),
     ApplyConfig(Box<ConfigFile>),
+    RefreshAudioDevices,
     UpdatePrefs {
         system_audio: bool,
         overlay: bool,
@@ -321,8 +583,10 @@ pub struct SettingsEditor {
     pub monitors: Monitors,
     pub context: String,
     pub mic: bool,
+    pub mic_device: Option<String>,
     pub system_audio: bool,
     pub play_audio: bool,
+    pub speaker_device: Option<String>,
     pub speak_labels: bool,
     pub wake_enabled: bool,
     pub wake_chimes: bool,
@@ -378,8 +642,10 @@ impl SettingsEditor {
             monitors: cfg.monitors.clone().unwrap_or_default(),
             context: cfg.context.clone().unwrap_or_default(),
             mic: cfg.mic.unwrap_or(crate::config::DEFAULT_MIC),
+            mic_device: normalize_device_name(cfg.mic_device.as_deref()),
             system_audio: cfg.system_audio.unwrap_or(false),
             play_audio: cfg.play_audio.unwrap_or(false),
+            speaker_device: normalize_device_name(cfg.speaker_device.as_deref()),
             speak_labels: cfg.speak_labels.unwrap_or(false),
             wake_enabled: wake.enabled,
             wake_chimes: wake.chimes,
@@ -455,9 +721,22 @@ impl SettingsEditor {
         };
         wake.validate()?;
         let wake_word = merge_wake_setting(base.wake_word.as_ref(), &base_wake, &wake);
+        let base_mic_device = normalize_device_name(base.mic_device.as_deref());
+        let mic_device = if self.mic_device == base_mic_device {
+            base.mic_device.clone()
+        } else {
+            self.mic_device.clone()
+        };
+        let base_speaker_device = normalize_device_name(base.speaker_device.as_deref());
+        let speaker_device = if self.speaker_device == base_speaker_device {
+            base.speaker_device.clone()
+        } else {
+            self.speaker_device.clone()
+        };
         let cfg = ConfigFile {
             bar_theme: merge_setting(base.bar_theme, self.bar_theme, BarTheme::default()),
             mic: merge_setting(base.mic, self.mic, crate::config::DEFAULT_MIC),
+            mic_device,
             system_audio: merge_setting(base.system_audio, self.system_audio, false),
             overlay: merge_setting(base.overlay, self.overlay, true),
             typewriter: self.typewriter,
@@ -474,6 +753,7 @@ impl SettingsEditor {
             ),
             auto_connect: merge_setting(base.auto_connect, self.auto_connect, false),
             play_audio: merge_setting(base.play_audio, self.play_audio, false),
+            speaker_device,
             speak_labels: merge_setting(base.speak_labels, self.speak_labels, false),
             reasoning_effort: merge_setting(
                 base.reasoning_effort.clone(),
@@ -692,14 +972,26 @@ enum WakeUpdate {
     Stop,
 }
 
-fn wake_listener_changed(prev: &WakeConfig, next: &WakeConfig) -> bool {
+fn wake_listener_changed(
+    prev: &WakeConfig,
+    prev_mic_device: Option<&str>,
+    next: &WakeConfig,
+    next_mic_device: Option<&str>,
+) -> bool {
     prev.start_phrases != next.start_phrases
         || prev.stop_phrases != next.stop_phrases
         || (prev.threshold - next.threshold).abs() > 1e-6
         || prev.model_dir != next.model_dir
+        || prev_mic_device != next_mic_device
 }
 
-fn plan_wake_update(was_running: bool, prev: &WakeConfig, next: &WakeConfig) -> WakeUpdate {
+fn plan_wake_update(
+    was_running: bool,
+    prev: &WakeConfig,
+    prev_mic_device: Option<&str>,
+    next: &WakeConfig,
+    next_mic_device: Option<&str>,
+) -> WakeUpdate {
     let desired = if next.enabled != prev.enabled {
         next.enabled
     } else {
@@ -710,7 +1002,7 @@ fn plan_wake_update(was_running: bool, prev: &WakeConfig, next: &WakeConfig) -> 
         (false, true) => WakeUpdate::Start,
         (true, false) => WakeUpdate::Stop,
         (true, true) => {
-            if wake_listener_changed(prev, next) {
+            if wake_listener_changed(prev, prev_mic_device, next, next_mic_device) {
                 WakeUpdate::Restart
             } else {
                 WakeUpdate::Keep
@@ -777,6 +1069,7 @@ enum BarEvent {
     /// Normalized standby microphone level (`0.0..=1.0`) from the wake-word listener.
     WakeMicLevel(f32),
     DiagnosticsReport(Box<ProbeReport>),
+    AudioDevices(AudioDeviceList),
     #[cfg(target_os = "linux")]
     LayerShellSupport(bool),
 }
@@ -810,6 +1103,8 @@ pub struct BarState {
     pub settings_open: bool,
     pub settings: SettingsEditor,
     pub diagnostics: DiagnosticsState,
+    pub audio_devices: AudioDeviceList,
+    pub audio_devices_loading: bool,
     pub expanded: bool,
     pub logs: VecDeque<LogEntry>,
     pub log_copy_feedback: Option<(LogCopyFeedback, Instant)>,
@@ -864,6 +1159,8 @@ impl BarState {
             settings_open: false,
             settings,
             diagnostics: DiagnosticsState::default(),
+            audio_devices: AudioDeviceList::default(),
+            audio_devices_loading: false,
             expanded: false,
             logs: VecDeque::new(),
             log_copy_feedback: None,
@@ -883,6 +1180,7 @@ impl BarState {
         let prev_hyprland_bindings = self.base_opts.share_hyprland_bindings();
         let prev_monitors = self.base_opts.monitors();
         let prev_wake = self.base_opts.wake_config();
+        let prev_mic_device = self.base_opts.mic_device();
 
         self.base_opts.apply_config(cfg);
 
@@ -892,6 +1190,7 @@ impl BarState {
         let new_hyprland_bindings = self.base_opts.share_hyprland_bindings();
         let new_monitors = self.base_opts.monitors();
         let new_wake = self.base_opts.wake_config();
+        let new_mic_device = self.base_opts.mic_device();
 
         if !self.is_active() {
             if new_mic != prev_mic {
@@ -910,7 +1209,13 @@ impl BarState {
                 self.monitors = new_monitors;
             }
         }
-        match plan_wake_update(self.wake_word, &prev_wake, &new_wake) {
+        match plan_wake_update(
+            self.wake_word,
+            &prev_wake,
+            prev_mic_device.as_deref(),
+            &new_wake,
+            new_mic_device.as_deref(),
+        ) {
             WakeUpdate::Keep => {}
             WakeUpdate::Start => {
                 self.wake_word = true;
@@ -1534,6 +1839,10 @@ impl BarState {
                 self.diagnostics.running = false;
                 self.diagnostics.report = Some(*report);
             }
+            BarEvent::AudioDevices(list) => {
+                self.audio_devices = list;
+                self.audio_devices_loading = false;
+            }
             BarEvent::WakeError(err) => {
                 self.wake_word = false;
                 self.wake_ready = false;
@@ -1786,6 +2095,7 @@ fn spawn_driver(
         if base_opts.wake_word_enabled() {
             wake = Some(WakeHandle::start(
                 wake_cfg.clone(),
+                base_opts.mic_device(),
                 WakePhase::Standby,
                 wake_tx.clone(),
             ));
@@ -1827,7 +2137,7 @@ fn spawn_driver(
                                 if let Some(w) = &wake {
                                     w.set_phase(WakePhase::Active);
                                     if wake_cfg.chimes {
-                                        play_chime(Chime::Ready);
+                                        play_chime(Chime::Ready, base_opts.speaker_device());
                                     }
                                 }
                             }
@@ -1884,7 +2194,7 @@ fn spawn_driver(
                             WakeKind::Start if active.is_none() => {
                                 drop_preview(&mut preview).await;
                                 if wake_cfg.chimes {
-                                    play_chime(Chime::Wake);
+                                    play_chime(Chime::Wake, base_opts.speaker_device());
                                 }
                                 if let Some(w) = &wake {
                                     w.set_phase(WakePhase::Active);
@@ -1913,7 +2223,7 @@ fn spawn_driver(
                             }
                             WakeKind::Stop if active.is_some() => {
                                 if wake_cfg.chimes {
-                                    play_chime(Chime::Stop);
+                                    play_chime(Chime::Stop, base_opts.speaker_device());
                                 }
                                 stop_active(&mut active).await;
                                 prefs.on_session_disconnected();
@@ -2103,6 +2413,7 @@ fn spawn_driver(
                                     };
                                     wake = Some(WakeHandle::start(
                                         wake_cfg.clone(),
+                                        base_opts.mic_device(),
                                         phase,
                                         wake_tx.clone(),
                                     ));
@@ -2123,6 +2434,7 @@ fn spawn_driver(
                             let prev_hyprland_bindings = base_opts.share_hyprland_bindings();
                             let prev_monitors = base_opts.monitors();
                             let prev_wake = wake_cfg.clone();
+                            let prev_mic_device = base_opts.mic_device();
                             #[cfg(target_os = "linux")]
                             let old_typewriter = base_opts.typewriter_enabled();
                             base_opts.apply_config(&cfg);
@@ -2146,6 +2458,7 @@ fn spawn_driver(
                             let new_system_audio = base_opts.system_audio();
                             let new_hyprland_bindings = base_opts.share_hyprland_bindings();
                             let new_monitors = base_opts.monitors();
+                            let new_mic_device = base_opts.mic_device();
                             wake_cfg = base_opts.wake_config();
 
                             if active.is_none() {
@@ -2159,11 +2472,17 @@ fn spawn_driver(
                                     prefs.hyprland_bindings = new_hyprland_bindings;
                                 }
                                 if new_monitors != prev_monitors {
-                                    pref_monitors = new_monitors;
+                                    prefs.monitors = new_monitors;
                                     drop_preview(&mut preview).await;
                                 }
                             }
-                            match plan_wake_update(wake.is_some(), &prev_wake, &wake_cfg) {
+                            match plan_wake_update(
+                                wake.is_some(),
+                                &prev_wake,
+                                prev_mic_device.as_deref(),
+                                &wake_cfg,
+                                new_mic_device.as_deref(),
+                            ) {
                                 WakeUpdate::Keep => {}
                                 WakeUpdate::Start | WakeUpdate::Restart => {
                                     if let Some(old) = wake.take() {
@@ -2176,6 +2495,7 @@ fn spawn_driver(
                                     };
                                     wake = Some(WakeHandle::start(
                                         wake_cfg.clone(),
+                                        new_mic_device,
                                         phase,
                                         wake_tx.clone(),
                                     ));
@@ -2191,6 +2511,14 @@ fn spawn_driver(
                                     }
                                 }
                             }
+                        }
+                        BarAction::RefreshAudioDevices => {
+                            let tx = events.clone();
+                            let wake_ui = repaint.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let list = enumerate_devices();
+                                emit(&tx, &wake_ui, BarEvent::AudioDevices(list));
+                            });
                         }
                         BarAction::UpdatePrefs {
                             system_audio,
@@ -2351,6 +2679,7 @@ struct BarApp {
     actions: mpsc::UnboundedSender<BarAction>,
     events: mpsc::UnboundedReceiver<BarEvent>,
     repaint: Arc<Mutex<Option<egui::Context>>>,
+    position_tracker: PositionTracker,
     requested_size: Vec2,
     prompt_open: bool,
     mic_smoother: MicLevelSmoother,
@@ -2366,9 +2695,13 @@ impl BarApp {
         actions: mpsc::UnboundedSender<BarAction>,
         events: mpsc::UnboundedReceiver<BarEvent>,
         repaint: Arc<Mutex<Option<egui::Context>>>,
+        state_path: Option<PathBuf>,
+        initial_position: Option<BarPosition>,
     ) -> Self {
         let palette = Palette::for_theme(opts.bar_theme());
         let mut state = BarState::new(opts);
+        state.audio_devices_loading = true;
+        let _ = actions.send(BarAction::RefreshAudioDevices);
         if let Some(action) = state.initial_action() {
             let _ = actions.send(action);
         }
@@ -2381,6 +2714,7 @@ impl BarApp {
             actions,
             events,
             repaint,
+            position_tracker: PositionTracker::new(state_path, initial_position),
             requested_size: Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL),
             prompt_open: false,
             mic_smoother: MicLevelSmoother::default(),
@@ -2460,6 +2794,7 @@ impl BarApp {
         let close = button(ui, "×", p.ghost_tint(), Lead::None, true, ButtonSpec::CLOSE);
         if close.on_hover_text("Close control bar").clicked() {
             self.flush_settings(ctx);
+            self.position_tracker.flush_now();
             self.dispatch(BarAction::Shutdown);
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
@@ -3290,6 +3625,7 @@ impl BarApp {
         let mut mark_debounced = false;
         let mut trigger_reload = false;
         let mut trigger_refresh_monitors = false;
+        let mut refresh_audio = false;
 
         Frame::new()
             .fill(p.log_bg)
@@ -3430,7 +3766,12 @@ impl BarApp {
                                 );
                             }
                             SettingsTab::Audio => {
-                                self.settings_audio_tab(ui, &p, &mut save_immediate);
+                                self.settings_audio_tab(
+                                    ui,
+                                    &p,
+                                    &mut save_immediate,
+                                    &mut refresh_audio,
+                                );
                             }
                             SettingsTab::Wake => {
                                 self.settings_wake_tab(
@@ -3460,6 +3801,10 @@ impl BarApp {
 
         if trigger_refresh_monitors {
             self.dispatch(BarAction::RefreshMonitors);
+        }
+        if refresh_audio {
+            self.state.audio_devices_loading = true;
+            self.dispatch(BarAction::RefreshAudioDevices);
         }
         if trigger_reload {
             let reload_path = self.state.base_opts.resolve_reload_path();
@@ -3852,8 +4197,16 @@ impl BarApp {
         ui.label(RichText::new("During a session, type /planner pause or /planner resume. Open Log to see guidance.").size(12.0).color(p.muted));
     }
 
-    fn settings_audio_tab(&mut self, ui: &mut egui::Ui, p: &Palette, save_immediate: &mut bool) {
+    fn settings_audio_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        save_immediate: &mut bool,
+        refresh_audio: &mut bool,
+    ) {
         let s = &mut self.state.settings;
+        let audio_devices = &self.state.audio_devices;
+        let loading_devices = self.state.audio_devices_loading;
         ui.horizontal(|ui| {
             ui.label(RichText::new("Audio defaults").size(12.0).color(p.muted));
             if toggle_chip(ui, p, &mut s.mic, "Mic", true, false)
@@ -3870,7 +4223,7 @@ impl BarApp {
                 *save_immediate = true;
             }
             if toggle_chip(ui, p, &mut s.play_audio, "Play audio", true, false)
-                .on_hover_text("Play incoming WebRTC audio through the default speaker")
+                .on_hover_text("Play incoming WebRTC audio through the selected speaker")
                 .clicked()
             {
                 *save_immediate = true;
@@ -3883,9 +4236,61 @@ impl BarApp {
             }
         });
 
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Audio devices").size(12.0).color(p.muted));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let label = if loading_devices {
+                    "Refreshing…"
+                } else {
+                    "Refresh"
+                };
+                if button(
+                    ui,
+                    label,
+                    p.ghost_tint(),
+                    Lead::None,
+                    !loading_devices,
+                    ButtonSpec::GHOST,
+                )
+                .on_hover_text("Re-scan available microphones and speakers")
+                .clicked()
+                {
+                    *refresh_audio = true;
+                }
+            });
+        });
+
+        let combo_width = (ui.available_width() - 96.0).max(200.0);
+        if audio_device_picker(
+            ui,
+            p,
+            "Microphone",
+            "settings_mic_device",
+            combo_width,
+            &mut s.mic_device,
+            &audio_devices.inputs,
+        ) {
+            *save_immediate = true;
+        }
+        if audio_device_picker(
+            ui,
+            p,
+            "Speaker",
+            "settings_speaker_device",
+            combo_width,
+            &mut s.speaker_device,
+            &audio_devices.outputs,
+        ) {
+            *save_immediate = true;
+        }
+
+        if let Some(warning) = &audio_devices.warning {
+            ui.label(RichText::new(warning).size(11.5).color(p.amber));
+        }
+
         ui.label(
             RichText::new(
-                "Changes save immediately to config.toml and apply on the next connection.",
+                "Changes save immediately to config.toml. Microphone changes restart wake-word listening and apply on the next connection.",
             )
             .size(11.5)
             .color(p.muted),
@@ -4772,6 +5177,62 @@ fn button_raw(
     }
 }
 
+fn audio_device_picker(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    label: &str,
+    id_salt: &str,
+    width: f32,
+    selected: &mut Option<String>,
+    devices: &[AudioDevice],
+) -> bool {
+    let mut changed = false;
+    let (selected_text, unavailable) = selection_display(selected.as_deref(), devices);
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            Vec2::new(78.0, 20.0),
+            egui::Label::new(RichText::new(label).size(12.0).color(p.muted)),
+        );
+        let text_color = if unavailable { p.amber } else { p.text };
+        let combo = egui::ComboBox::from_id_salt(id_salt)
+            .width(width)
+            .selected_text(RichText::new(&selected_text).size(12.0).color(text_color))
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(selected.is_none(), "System default")
+                    .clicked()
+                    && selected.is_some()
+                {
+                    *selected = None;
+                    changed = true;
+                }
+                for dev in devices {
+                    let is_selected = selected.as_deref() == Some(dev.id.as_str())
+                        || selected.as_deref() == Some(dev.label.as_str());
+                    let item_text = if dev.is_default {
+                        format!("{} (default)", dev.label)
+                    } else {
+                        dev.label.clone()
+                    };
+                    let mut resp = ui.selectable_label(is_selected, item_text);
+                    if dev.label != dev.id {
+                        resp = resp.on_hover_text(&dev.id);
+                    }
+                    if resp.clicked() && selected.as_deref() != Some(dev.id.as_str()) {
+                        *selected = Some(dev.id.clone());
+                        changed = true;
+                    }
+                }
+            });
+        if unavailable {
+            combo.response.on_hover_text(
+                "Saved device is currently disconnected; Freefall will fall back to the system default.",
+            );
+        }
+    });
+    changed
+}
+
 fn toggle_chip(
     ui: &mut egui::Ui,
     palette: &Palette,
@@ -5095,6 +5556,13 @@ impl eframe::App for BarApp {
         self.drain_events();
 
         let now = Instant::now();
+        self.position_tracker
+            .observe(ctx.input(|i| i.viewport().outer_rect), now);
+        if self.position_tracker.should_flush(now) {
+            self.position_tracker.flush_now();
+        } else if self.position_tracker.dirty_since.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
         if self.state.settings.should_flush(now) {
             self.save_settings_now(&ctx);
         } else if self.state.settings.dirty_since.is_some() {
@@ -5165,6 +5633,7 @@ impl eframe::App for BarApp {
         if self.state.settings.dirty_since.is_some() {
             let _ = self.state.settings.save_now();
         }
+        self.position_tracker.flush_now();
         self.dispatch(BarAction::Shutdown);
     }
 }
@@ -5204,18 +5673,36 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
     );
 
     let initial_size = [BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL];
+    let state_path = bar_state_path();
+    let restored_position = if is_wayland_window_session() {
+        None
+    } else {
+        state_path
+            .as_deref()
+            .and_then(BarWindowState::load_from_path)
+            .and_then(|s| s.position)
+            .and_then(|pos| {
+                let monitors = visible_monitor_rects();
+                clamp_bar_position(pos, Vec2::from(initial_size), &monitors)
+            })
+    };
+    let initial_position = restored_position.map(|p| BarPosition { x: p.x, y: p.y });
+    let mut viewport = ViewportBuilder::default()
+        .with_title("freefall")
+        .with_app_id("freefall-bar")
+        .with_icon(icon)
+        .with_inner_size(initial_size)
+        .with_min_inner_size(initial_size)
+        .with_max_inner_size(initial_size)
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_resizable(false)
+        .with_always_on_top();
+    if let Some(pos) = restored_position {
+        viewport = viewport.with_position(pos);
+    }
     let native_options = eframe::NativeOptions {
-        viewport: ViewportBuilder::default()
-            .with_title("freefall")
-            .with_app_id("freefall-bar")
-            .with_icon(icon)
-            .with_inner_size(initial_size)
-            .with_min_inner_size(initial_size)
-            .with_max_inner_size(initial_size)
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_resizable(false)
-            .with_always_on_top(),
+        viewport,
         ..Default::default()
     };
 
@@ -5250,6 +5737,8 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
                 action_tx,
                 event_rx,
                 repaint,
+                state_path,
+                initial_position,
             )))
         }),
     );
@@ -6296,18 +6785,36 @@ mod tests {
         let mut on_new_phrase = on.clone();
         on_new_phrase.start_phrases = vec!["wake computer".into()];
 
-        assert_eq!(plan_wake_update(false, &off, &off), WakeUpdate::Keep);
-        assert_eq!(plan_wake_update(true, &off, &off), WakeUpdate::Keep);
-        assert_eq!(plan_wake_update(false, &off, &on), WakeUpdate::Start);
-        assert_eq!(plan_wake_update(true, &off, &on), WakeUpdate::Keep);
-        assert_eq!(plan_wake_update(true, &on, &off), WakeUpdate::Stop);
-        assert_eq!(plan_wake_update(false, &on, &on), WakeUpdate::Keep);
         assert_eq!(
-            plan_wake_update(true, &on, &on_chimes_off),
+            plan_wake_update(false, &off, None, &off, None),
             WakeUpdate::Keep
         );
         assert_eq!(
-            plan_wake_update(true, &on, &on_new_phrase),
+            plan_wake_update(true, &off, None, &off, None),
+            WakeUpdate::Keep
+        );
+        assert_eq!(
+            plan_wake_update(false, &off, None, &on, None),
+            WakeUpdate::Start
+        );
+        assert_eq!(
+            plan_wake_update(true, &off, None, &on, None),
+            WakeUpdate::Keep
+        );
+        assert_eq!(
+            plan_wake_update(true, &on, None, &off, None),
+            WakeUpdate::Stop
+        );
+        assert_eq!(
+            plan_wake_update(false, &on, None, &on, None),
+            WakeUpdate::Keep
+        );
+        assert_eq!(
+            plan_wake_update(true, &on, None, &on_chimes_off, None),
+            WakeUpdate::Keep
+        );
+        assert_eq!(
+            plan_wake_update(true, &on, None, &on_new_phrase, None),
             WakeUpdate::Restart
         );
         Ok(())
@@ -7104,5 +7611,295 @@ mod tests {
         state.settings.tab = SettingsTab::Diagnostics;
         assert_eq!(state.settings.status, SaveStatus::Clean);
         assert!(state.settings.dirty_since.is_none());
+    }
+
+    #[test]
+    fn audio_device_settings_autosave_reload_and_respect_cli_overrides() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_path = dir.path().join("freefall").join("config.toml");
+
+        let opts = Options::parse_from([
+            "freefall",
+            "--bar",
+            "--mode",
+            "linux",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]);
+        let mut state = BarState::new(opts);
+        assert_eq!(state.settings.mic_device, None);
+        assert_eq!(state.settings.speaker_device, None);
+
+        // Select specific mic and speaker and auto-save.
+        state.settings.mic_device = Some("alsa_input.usb-Yeti".into());
+        state.settings.speaker_device = Some("alsa_output.usb-DAC".into());
+        let saved = state.settings.save_now().expect("devices should save");
+        assert_eq!(saved.mic_device.as_deref(), Some("alsa_input.usb-Yeti"));
+        assert_eq!(saved.speaker_device.as_deref(), Some("alsa_output.usb-DAC"));
+
+        let _ = state.apply_saved_config(&saved);
+        assert_eq!(
+            state.session_options(None).mic_device().as_deref(),
+            Some("alsa_input.usb-Yeti")
+        );
+        assert_eq!(
+            state.session_options(None).speaker_device().as_deref(),
+            Some("alsa_output.usb-DAC")
+        );
+
+        let raw = std::fs::read_to_string(&config_path)?;
+        assert!(raw.contains("mic_device = \"alsa_input.usb-Yeti\""));
+        assert!(raw.contains("speaker_device = \"alsa_output.usb-DAC\""));
+
+        // Selecting system default omits the fields from config.toml.
+        state.settings.mic_device = None;
+        state.settings.speaker_device = None;
+        let cleared = state.settings.save_now().expect("default should save");
+        assert_eq!(cleared.mic_device, None);
+        assert_eq!(cleared.speaker_device, None);
+        let raw_cleared = std::fs::read_to_string(&config_path)?;
+        assert!(!raw_cleared.contains("mic_device"));
+        assert!(!raw_cleared.contains("speaker_device"));
+
+        // CLI overrides take precedence over saved config, including `--mic-device default`.
+        std::fs::write(
+            &config_path,
+            "mic_device = \"saved-mic\"\nspeaker_device = \"saved-speaker\"\n",
+        )?;
+        let mut cli_opts = Options::parse_from([
+            "freefall",
+            "--bar",
+            "--mode",
+            "linux",
+            "--config",
+            config_path.to_str().unwrap(),
+            "--mic-device",
+            "default",
+            "--speaker-device",
+            "cli-speaker",
+        ]);
+        cli_opts.load_session_config()?;
+        let cli_state = BarState::new(cli_opts);
+        assert_eq!(cli_state.settings.mic_device.as_deref(), Some("saved-mic"));
+        assert_eq!(
+            cli_state.settings.speaker_device.as_deref(),
+            Some("saved-speaker")
+        );
+        assert_eq!(cli_state.base_opts.mic_device(), None);
+        assert_eq!(
+            cli_state.base_opts.speaker_device().as_deref(),
+            Some("cli-speaker")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wake_listener_restarts_when_effective_mic_device_changes() {
+        let wake = WakeConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            plan_wake_update(true, &wake, None, &wake, None),
+            WakeUpdate::Keep
+        );
+        assert_eq!(
+            plan_wake_update(true, &wake, None, &wake, Some("alsa_input.usb")),
+            WakeUpdate::Restart
+        );
+        assert_eq!(
+            plan_wake_update(
+                true,
+                &wake,
+                Some("alsa_input.usb"),
+                &wake,
+                Some("alsa_input.headset")
+            ),
+            WakeUpdate::Restart
+        );
+        assert_eq!(
+            plan_wake_update(false, &wake, None, &wake, Some("alsa_input.usb")),
+            WakeUpdate::Keep
+        );
+    }
+
+    #[test]
+    fn bar_position_clamping_handles_valid_edge_multimonitor_and_disconnected_displays() {
+        let primary = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        let left = MonitorRect {
+            x: -1920.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        let right = MonitorRect {
+            x: 1920.0,
+            y: 0.0,
+            width: 2560.0,
+            height: 1440.0,
+        };
+        let bar_size = Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL);
+
+        // Completely inside primary monitor: restored verbatim.
+        assert_eq!(
+            clamp_bar_position(BarPosition { x: 240.0, y: 80.0 }, bar_size, &[primary]),
+            Some(Pos2::new(240.0, 80.0))
+        );
+
+        // Completely inside negative-offset left monitor: restored verbatim.
+        assert_eq!(
+            clamp_bar_position(
+                BarPosition {
+                    x: -600.0,
+                    y: 120.0
+                },
+                bar_size,
+                &[left, primary]
+            ),
+            Some(Pos2::new(-600.0, 120.0))
+        );
+
+        // Partially overhanging right and bottom edges: clamped fully inside monitor.
+        assert_eq!(
+            clamp_bar_position(
+                BarPosition {
+                    x: 1850.0,
+                    y: 1060.0
+                },
+                bar_size,
+                &[primary]
+            ),
+            Some(Pos2::new(
+                1920.0 - BAR_WIDTH_COMPACT,
+                1080.0 - BAR_HEIGHT_INITIAL
+            ))
+        );
+
+        // Partially overhanging top/left edge: clamped to monitor origin.
+        assert_eq!(
+            clamp_bar_position(BarPosition { x: -40.0, y: -12.0 }, bar_size, &[primary]),
+            Some(Pos2::new(0.0, 0.0))
+        );
+
+        // Straddling two monitors: clamps onto the monitor with larger overlap.
+        assert_eq!(
+            clamp_bar_position(
+                BarPosition {
+                    x: 1850.0,
+                    y: 200.0
+                },
+                bar_size,
+                &[primary, right]
+            ),
+            Some(Pos2::new(1920.0, 200.0))
+        );
+
+        // Secondary monitor disconnected: saved bar rect has zero overlap -> OS default (`None`).
+        assert_eq!(
+            clamp_bar_position(
+                BarPosition {
+                    x: 2400.0,
+                    y: 200.0
+                },
+                bar_size,
+                &[primary]
+            ),
+            None
+        );
+
+        // Empty monitors (e.g. Wayland / unavailable) or non-finite coordinates -> OS default.
+        assert_eq!(
+            clamp_bar_position(BarPosition { x: 100.0, y: 100.0 }, bar_size, &[]),
+            None
+        );
+        assert_eq!(
+            clamp_bar_position(
+                BarPosition {
+                    x: f32::NAN,
+                    y: 100.0
+                },
+                bar_size,
+                &[primary]
+            ),
+            None
+        );
+        assert_eq!(
+            clamp_bar_position(
+                BarPosition {
+                    x: f32::INFINITY,
+                    y: 100.0
+                },
+                bar_size,
+                &[primary]
+            ),
+            None
+        );
+
+        // Tiny monitor smaller than bar clamps cleanly to monitor origin without panicking.
+        let tiny = MonitorRect {
+            x: 50.0,
+            y: 40.0,
+            width: 200.0,
+            height: 30.0,
+        };
+        assert_eq!(
+            clamp_bar_position(BarPosition { x: 60.0, y: 45.0 }, bar_size, &[tiny]),
+            Some(Pos2::new(50.0, 40.0))
+        );
+    }
+
+    #[test]
+    fn bar_window_state_and_position_tracker_persist_and_handle_wayland_none() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state_path = dir.path().join("state").join(BAR_STATE_FILE_NAME);
+
+        // Missing and corrupt files return None cleanly.
+        assert_eq!(BarWindowState::load_from_path(&state_path), None);
+        std::fs::create_dir_all(state_path.parent().unwrap())?;
+        std::fs::write(&state_path, "{not valid json")?;
+        assert_eq!(BarWindowState::load_from_path(&state_path), None);
+        std::fs::remove_file(&state_path)?;
+
+        let mut tracker = PositionTracker::new(Some(state_path.clone()), None);
+        let t0 = Instant::now();
+
+        // Wayland reports `outer_rect = None`; tracker stays clean and writes nothing.
+        tracker.observe(None, t0);
+        assert!(!tracker.should_flush(t0 + POSITION_SAVE_DEBOUNCE));
+        tracker.flush_now();
+        assert!(!state_path.exists());
+
+        // Dragging the bar records a debounced pending position and writes on flush.
+        let rect1 = egui::Rect::from_min_size(Pos2::new(320.4, 95.6), Vec2::new(340.0, 48.0));
+        tracker.observe(Some(rect1), t0);
+        assert!(!tracker.should_flush(t0 + Duration::from_millis(100)));
+        assert!(tracker.should_flush(t0 + POSITION_SAVE_DEBOUNCE));
+        tracker.flush_now();
+
+        let loaded = BarWindowState::load_from_path(&state_path).expect("state file should load");
+        assert_eq!(loaded.position, Some(BarPosition { x: 320.0, y: 96.0 }));
+
+        // Observing Wayland `None` later does not clobber the saved position.
+        tracker.observe(None, t0 + Duration::from_secs(1));
+        tracker.flush_now();
+        assert_eq!(
+            BarWindowState::load_from_path(&state_path).and_then(|s| s.position),
+            Some(BarPosition { x: 320.0, y: 96.0 })
+        );
+
+        // Moving again and flushing immediately (simulating exit) updates the file.
+        let rect2 = egui::Rect::from_min_size(Pos2::new(800.0, 210.0), Vec2::new(340.0, 48.0));
+        tracker.observe(Some(rect2), t0 + Duration::from_secs(2));
+        tracker.flush_now();
+        assert_eq!(
+            BarWindowState::load_from_path(&state_path).and_then(|s| s.position),
+            Some(BarPosition { x: 800.0, y: 210.0 })
+        );
+        Ok(())
     }
 }

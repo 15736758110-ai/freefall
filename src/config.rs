@@ -12,6 +12,7 @@ use tempfile::NamedTempFile;
 
 use crate::{
     actions::Actions,
+    audio_devices::validate_device_name,
     options::{BarTheme, Monitors, PortalInputMode, WakeConfig},
 };
 
@@ -150,6 +151,8 @@ pub struct ConfigFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mic: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub mic_device: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub system_audio: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overlay: Option<bool>,
@@ -165,6 +168,8 @@ pub struct ConfigFile {
     pub auto_connect: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub play_audio: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker_device: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speak_labels: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -222,6 +227,12 @@ impl ConfigFile {
         }
         if let Some(monitors) = &self.monitors {
             monitors.validate()?;
+        }
+        if let Some(device) = &self.mic_device {
+            validate_device_name(device)?;
+        }
+        if let Some(device) = &self.speaker_device {
+            validate_device_name(device)?;
         }
         self.resolved_wake_config().validate()?;
         if let Some(planner) = &self.planner {
@@ -320,6 +331,31 @@ pub fn default_config_dir() -> Option<PathBuf> {
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
             .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    }
+}
+
+/// Directory for ephemeral per-user state files (`$XDG_STATE_HOME/freefall` on Unix,
+/// `%LOCALAPPDATA%\freefall` on Windows).
+pub fn default_state_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                env::var_os("USERPROFILE")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".local").join("state"))
+            })
+            .map(|dir| dir.join("freefall"))
+    }
+    #[cfg(not(windows))]
+    {
+        env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("state")))
+            .map(|dir| dir.join("freefall"))
     }
 }
 
@@ -486,6 +522,7 @@ mod tests {
         let mut cfg = ConfigFile {
             bar_theme: Some(BarTheme::Dark),
             mic: Some(true),
+            mic_device: Some("alsa_input.usb-Blue_Yeti-00.mono-fallback".into()),
             system_audio: Some(true),
             overlay: Some(false),
             typewriter: Some(true),
@@ -494,6 +531,7 @@ mod tests {
             monitors: Some(Monitors::All),
             auto_connect: Some(true),
             play_audio: Some(true),
+            speaker_device: Some("alsa_output.pci-0000_00_1f.3.analog-stereo".into()),
             speak_labels: Some(true),
             reasoning_effort: Some("medium".into()),
             fps: Some(15.0),
@@ -532,6 +570,10 @@ mod tests {
         cfg.save_to_path(&toml_path)?;
         let raw_toml = std::fs::read_to_string(&toml_path)?;
         assert!(raw_toml.contains("bar_theme = \"dark\""));
+        assert!(raw_toml.contains("mic_device = \"alsa_input.usb-Blue_Yeti-00.mono-fallback\""));
+        assert!(
+            raw_toml.contains("speaker_device = \"alsa_output.pci-0000_00_1f.3.analog-stereo\"")
+        );
         assert!(raw_toml.contains("portal_input = \"dbus\""));
         assert!(raw_toml.contains("monitors = \"all\""));
         assert!(raw_toml.contains("threshold = 0.35"));
@@ -565,6 +607,18 @@ mod tests {
             ..Default::default()
         };
         assert!(bad_timeout.validate().is_err());
+
+        let bad_mic_device = ConfigFile {
+            mic_device: Some("bad\ndevice".into()),
+            ..Default::default()
+        };
+        assert!(bad_mic_device.validate().is_err());
+
+        let bad_speaker_device = ConfigFile {
+            speaker_device: Some("bad\0speaker".into()),
+            ..Default::default()
+        };
+        assert!(bad_speaker_device.validate().is_err());
     }
 
     #[test]

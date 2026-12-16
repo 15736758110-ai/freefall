@@ -641,7 +641,10 @@ impl Session<'_> {
                                 if self.opts.speak_labels()
                                     && let Some(mut readback) = speech
                                 {
-                                    readback.get_or_insert_with(Readback::start).add(text);
+                                    let speaker_device = self.opts.speaker_device();
+                                    readback
+                                        .get_or_insert_with(|| Readback::start(speaker_device))
+                                        .add(text);
                                 }
                             }
                             (Ok(false), None) => {}

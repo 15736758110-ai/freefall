@@ -62,6 +62,7 @@ fn decode_phase(value: u8) -> WakePhase {
 impl WakeHandle {
     pub fn start(
         config: WakeConfig,
+        mic_device: Option<String>,
         initial_phase: WakePhase,
         events: mpsc::UnboundedSender<WakeEvent>,
     ) -> Self {
@@ -71,7 +72,9 @@ impl WakeHandle {
         let cancel_bg = cancel.clone();
 
         let task = tokio::spawn(async move {
-            if let Err(e) = run_listener(config, phase_bg, cancel_bg, events.clone()).await {
+            if let Err(e) =
+                run_listener(config, mic_device, phase_bg, cancel_bg, events.clone()).await
+            {
                 let _ = events.send(WakeEvent::Error(format!("{e:#}")));
             }
         });
@@ -95,6 +98,7 @@ impl WakeHandle {
 
 async fn run_listener(
     config: WakeConfig,
+    mic_device: Option<String>,
     phase: Arc<AtomicU8>,
     cancel: CancellationToken,
     events: mpsc::UnboundedSender<WakeEvent>,
@@ -138,7 +142,7 @@ async fn run_listener(
         return Ok(());
     }
 
-    let mut mic = audio::MicStream::open()?;
+    let mut mic = audio::MicStream::open(mic_device.as_deref())?;
     let (pcm_tx, mut pcm_rx) = mpsc::channel::<Vec<f32>>(16);
     let _ = events.send(WakeEvent::Listening);
 
@@ -207,7 +211,12 @@ pub async fn run_headless(opts: Options) -> Result<()> {
     let trace = Trace::open(opts.trace.as_deref())?;
 
     let (wake_tx, mut wake_rx) = mpsc::unbounded_channel();
-    let wake = WakeHandle::start(wake_cfg.clone(), WakePhase::Standby, wake_tx);
+    let wake = WakeHandle::start(
+        wake_cfg.clone(),
+        opts.mic_device(),
+        WakePhase::Standby,
+        wake_tx,
+    );
 
     struct Active {
         control: mpsc::Sender<ControlCommand>,
@@ -240,7 +249,7 @@ pub async fn run_headless(opts: Options) -> Result<()> {
                     match ev {
                         SessionEvent::State(ConnectionState::Connected) => {
                             if wake_cfg.chimes {
-                                play_chime(Chime::Ready);
+                                play_chime(Chime::Ready, opts.speaker_device());
                             }
                             println!("[WAKE] Live — say \"{}\" to stop", wake_cfg.primary_stop_phrase());
                         }
@@ -276,7 +285,7 @@ pub async fn run_headless(opts: Options) -> Result<()> {
                         WakeKind::Start if active.is_none() => {
                             println!("[WAKE] Heard \"{}\" ({:.2}) — connecting…", det.phrase, det.score);
                             if wake_cfg.chimes {
-                                play_chime(Chime::Wake);
+                                play_chime(Chime::Wake, opts.speaker_device());
                             }
                             wake.set_phase(WakePhase::Active);
 
@@ -316,7 +325,7 @@ pub async fn run_headless(opts: Options) -> Result<()> {
                         WakeKind::Stop if active.is_some() => {
                             println!("[WAKE] Heard \"{}\" ({:.2}) — stopping session", det.phrase, det.score);
                             if wake_cfg.chimes {
-                                play_chime(Chime::Stop);
+                                play_chime(Chime::Stop, opts.speaker_device());
                             }
                             if let Some(session) = active.take() {
                                 session.cancel.cancel();
