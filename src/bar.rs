@@ -31,7 +31,7 @@ use crate::{
     demo,
     ink::Tone,
     options::{BarTheme, Mode, Monitors, Options, PortalInputMode, WakeConfig},
-    protocol::{Screen, Trace},
+    protocol::{ProbeReport, ProbeSeverity, Screen, Trace},
     renderer::Renderer,
     session::{ConnectionState, ControlCommand, SessionEvent},
     wake::{Chime, WakeEvent, WakeHandle, WakeKind, WakePhase, play_chime},
@@ -45,6 +45,7 @@ const PANEL_RADIUS: u8 = 14;
 const LOG_HEIGHT: f32 = 132.0;
 const SETTINGS_HEIGHT: f32 = 300.0;
 const SETTINGS_DEBOUNCE: Duration = Duration::from_millis(250);
+const COPY_FEEDBACK_DURATION: Duration = Duration::from_secs(2);
 
 fn expanded_bar_width(mode: Mode) -> f32 {
     if cfg!(target_os = "linux") && mode == Mode::Linux {
@@ -118,6 +119,45 @@ pub struct LogEntry {
     pub text: String,
 }
 
+impl LogEntry {
+    pub fn format_line(&self) -> String {
+        match self.kind {
+            LogKind::Reply => format!("[Reply] {}", self.text),
+            LogKind::User => {
+                if self.text.starts_with("You: ") {
+                    self.text.clone()
+                } else {
+                    format!("You: {}", self.text)
+                }
+            }
+            LogKind::Status => format!("[Status] {}", self.text),
+            LogKind::Warning => format!("[Warn] {}", self.text),
+            LogKind::Error => format!("[Error] {}", self.text),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogCopyFeedback {
+    Entry(usize),
+    All,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiagnosticsState {
+    pub running: bool,
+    pub report: Option<ProbeReport>,
+    pub show_details: bool,
+    pub copied_at: Option<Instant>,
+}
+
+impl DiagnosticsState {
+    pub fn copied_recently(&self, now: Instant) -> bool {
+        self.copied_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= COPY_FEEDBACK_DURATION)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum BarAction {
     Connect {
@@ -142,6 +182,7 @@ pub enum BarAction {
         overlay: bool,
     },
     ClearOverlay,
+    RunDiagnostics,
     Shutdown,
 }
 
@@ -152,6 +193,7 @@ pub enum SettingsTab {
     Audio,
     Wake,
     Actions,
+    Diagnostics,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -588,6 +630,7 @@ enum BarEvent {
     WakeError(String),
     /// Live microphone state of the active session; `None` when it has no microphone track.
     LiveMic(Option<bool>),
+    DiagnosticsReport(Box<ProbeReport>),
     #[cfg(target_os = "linux")]
     LayerShellSupport(bool),
 }
@@ -612,8 +655,10 @@ pub struct BarState {
     pub log_open: bool,
     pub settings_open: bool,
     pub settings: SettingsEditor,
+    pub diagnostics: DiagnosticsState,
     pub expanded: bool,
     pub logs: VecDeque<LogEntry>,
+    pub log_copy_feedback: Option<(LogCopyFeedback, Instant)>,
     pub double_escape: DoubleEscape,
 }
 
@@ -655,8 +700,10 @@ impl BarState {
             log_open: false,
             settings_open: false,
             settings,
+            diagnostics: DiagnosticsState::default(),
             expanded: false,
             logs: VecDeque::new(),
+            log_copy_feedback: None,
             double_escape: DoubleEscape::new(),
         }
     }
@@ -777,6 +824,58 @@ impl BarState {
             kind,
             text: text.into(),
         });
+    }
+
+    pub fn clear_logs(&mut self) {
+        self.logs.clear();
+        self.log_copy_feedback = None;
+    }
+
+    pub fn format_logs_for_copy(&self) -> String {
+        self.logs
+            .iter()
+            .map(LogEntry::format_line)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub fn copy_log_entry(&mut self, index: usize, now: Instant) -> Option<String> {
+        let text = self.logs.get(index)?.text.clone();
+        self.log_copy_feedback = Some((LogCopyFeedback::Entry(index), now));
+        Some(text)
+    }
+
+    pub fn copy_all_logs(&mut self, now: Instant) -> Option<String> {
+        if self.logs.is_empty() {
+            return None;
+        }
+        self.log_copy_feedback = Some((LogCopyFeedback::All, now));
+        Some(self.format_logs_for_copy())
+    }
+
+    pub fn active_log_copy_feedback(&self, now: Instant) -> Option<LogCopyFeedback> {
+        self.log_copy_feedback.and_then(|(kind, at)| {
+            (now.saturating_duration_since(at) <= COPY_FEEDBACK_DURATION).then_some(kind)
+        })
+    }
+
+    pub fn request_diagnostics(&mut self) -> Option<BarAction> {
+        if self.diagnostics.running {
+            return None;
+        }
+        self.diagnostics.running = true;
+        Some(BarAction::RunDiagnostics)
+    }
+
+    pub fn diagnostics_copy_text(&self) -> Option<String> {
+        self.diagnostics
+            .report
+            .as_ref()
+            .map(ProbeReport::format_text)
+    }
+
+    pub fn mark_diagnostics_copied(&mut self, now: Instant) {
+        self.diagnostics.copied_at = Some(now);
     }
 
     /// Build session `Options` reflecting the bar's current toggles and optional prompt.
@@ -961,6 +1060,10 @@ impl BarState {
                 self.push_log(LogKind::Status, text);
             }
             BarEvent::LiveMic(mic) => self.live_mic = mic,
+            BarEvent::DiagnosticsReport(report) => {
+                self.diagnostics.running = false;
+                self.diagnostics.report = Some(*report);
+            }
             BarEvent::WakeError(err) => {
                 self.wake_word = false;
                 self.wake_ready = false;
@@ -1564,6 +1667,22 @@ fn spawn_driver(
                             clear_preview(&mut preview).await;
                             emit_session(&events, &repaint, SessionEvent::Cleared);
                         }
+                        BarAction::RunDiagnostics => {
+                            let wake_model_dir = base_opts.wake_config().model_dir;
+                            let events = events.clone();
+                            let repaint = repaint.clone();
+                            tokio::spawn(async move {
+                                let report = crate::protocol::probe_report_with_model_dir(
+                                    wake_model_dir.as_deref(),
+                                )
+                                .await;
+                                emit(
+                                    &events,
+                                    &repaint,
+                                    BarEvent::DiagnosticsReport(Box::new(report)),
+                                );
+                            });
+                        }
                         BarAction::Shutdown => {
                             if let Some(w) = wake.take() {
                                 w.stop().await;
@@ -2011,41 +2130,147 @@ impl BarApp {
         });
 
         if self.state.log_open {
-            Frame::new()
-                .fill(p.log_bg)
-                .stroke(Stroke::new(1.0, p.border))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(10, 8))
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    ScrollArea::vertical()
-                        .max_height(LOG_HEIGHT)
-                        .auto_shrink([false, false])
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            if self.state.logs.is_empty() {
-                                ui.label(
-                                    RichText::new("No Skydive replies or events yet.")
-                                        .size(12.0)
-                                        .color(p.muted),
-                                );
-                            }
-                            for entry in &self.state.logs {
-                                let color = match entry.kind {
-                                    LogKind::Reply => p.accent,
-                                    LogKind::User => p.text,
-                                    LogKind::Status => p.muted,
-                                    LogKind::Warning => p.amber,
-                                    LogKind::Error => p.red_text,
-                                };
-                                ui.label(RichText::new(&entry.text).size(12.0).color(color));
-                            }
-                        });
-                });
+            self.log_drawer_ui(ui, ctx, now);
         }
 
         if self.state.settings_open {
             self.settings_ui(ui, ctx, now);
+        }
+    }
+
+    fn log_drawer_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, now: Instant) {
+        let p = self.palette;
+        let has_logs = !self.state.logs.is_empty();
+        let copy_feedback = self.state.active_log_copy_feedback(now);
+        let mut copy_entry: Option<usize> = None;
+        let mut copy_all = false;
+        let mut clear_all = false;
+
+        Frame::new()
+            .fill(p.log_bg)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 5.0;
+
+                // Log drawer header bar
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Session log").size(11.5).color(p.muted));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let clear_tint = if has_logs {
+                            p.ghost_tint()
+                        } else {
+                            p.disabled(p.ghost_tint())
+                        };
+                        if button(
+                            ui,
+                            "Clear log",
+                            clear_tint,
+                            Lead::None,
+                            has_logs,
+                            ButtonSpec::TINY,
+                        )
+                        .on_hover_text("Clear all entries in the session log")
+                        .clicked()
+                        {
+                            clear_all = true;
+                        }
+                        let copied_all = copy_feedback == Some(LogCopyFeedback::All);
+                        let copy_all_label = if copied_all { "Copied all" } else { "Copy all" };
+                        let copy_all_tint = if copied_all {
+                            p.ok_tint()
+                        } else if has_logs {
+                            p.ghost_tint()
+                        } else {
+                            p.disabled(p.ghost_tint())
+                        };
+                        if button(
+                            ui,
+                            copy_all_label,
+                            copy_all_tint,
+                            Lead::None,
+                            has_logs,
+                            ButtonSpec::TINY,
+                        )
+                        .on_hover_text("Copy all log entries to clipboard")
+                        .clicked()
+                        {
+                            copy_all = true;
+                        }
+                    });
+                });
+
+                let (sep, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().rect_filled(sep, 0.0, p.border);
+
+                ScrollArea::vertical()
+                    .id_salt("log_scroll")
+                    .max_height(LOG_HEIGHT)
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        if self.state.logs.is_empty() {
+                            ui.label(
+                                RichText::new("No Skydive replies or events yet.")
+                                    .size(12.0)
+                                    .color(p.muted),
+                            );
+                        }
+                        for (idx, entry) in self.state.logs.iter().enumerate() {
+                            let color = match entry.kind {
+                                LogKind::Reply => p.accent,
+                                LogKind::User => p.text,
+                                LogKind::Status => p.muted,
+                                LogKind::Warning => p.amber,
+                                LogKind::Error => p.red_text,
+                            };
+                            let is_copied = copy_feedback == Some(LogCopyFeedback::Entry(idx));
+                            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                let btn_label = if is_copied { "Copied" } else { "Copy" };
+                                let btn_tint = if is_copied {
+                                    p.ok_tint()
+                                } else {
+                                    p.ghost_tint()
+                                };
+                                if button(
+                                    ui,
+                                    btn_label,
+                                    btn_tint,
+                                    Lead::None,
+                                    true,
+                                    ButtonSpec::TINY,
+                                )
+                                .on_hover_text("Copy this log entry")
+                                .clicked()
+                                {
+                                    copy_entry = Some(idx);
+                                }
+                                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&entry.text).size(12.0).color(color),
+                                        )
+                                        .selectable(true)
+                                        .wrap(),
+                                    );
+                                });
+                            });
+                        }
+                    });
+            });
+
+        if clear_all {
+            self.state.clear_logs();
+        } else if copy_all && let Some(text) = self.state.copy_all_logs(now) {
+            ctx.copy_text(text);
+        } else if let Some(idx) = copy_entry
+            && let Some(text) = self.state.copy_log_entry(idx, now)
+        {
+            ctx.copy_text(text);
         }
     }
 
@@ -2071,6 +2296,7 @@ impl BarApp {
                         (SettingsTab::Audio, "Audio"),
                         (SettingsTab::Wake, "Wake"),
                         (SettingsTab::Actions, actions_label.as_str()),
+                        (SettingsTab::Diagnostics, "Diagnostics"),
                     ];
                     for (tab, label) in tabs {
                         let active = self.state.settings.tab == tab;
@@ -2085,55 +2311,89 @@ impl BarApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let reload = button(
-                            ui,
-                            "Reload",
-                            p.ghost_tint(),
-                            Lead::None,
-                            true,
-                            ButtonSpec::GHOST,
-                        )
-                        .on_hover_text("Reload settings from disk");
-                        if reload.clicked() {
-                            trigger_reload = true;
-                        }
+                        if self.state.settings.tab == SettingsTab::Diagnostics {
+                            if self.state.diagnostics.running {
+                                ui.label(RichText::new("Checking…").size(11.0).color(p.amber));
+                            } else if let Some(report) = &self.state.diagnostics.report {
+                                let counts = report.counts();
+                                let (summary, color) = if counts.error > 0 {
+                                    (
+                                        format!(
+                                            "{} error{}",
+                                            counts.error,
+                                            if counts.error == 1 { "" } else { "s" }
+                                        ),
+                                        p.red_text,
+                                    )
+                                } else if counts.warn > 0 {
+                                    (
+                                        format!(
+                                            "{} warning{}",
+                                            counts.warn,
+                                            if counts.warn == 1 { "" } else { "s" }
+                                        ),
+                                        p.amber,
+                                    )
+                                } else {
+                                    ("All checks OK".into(), p.ok)
+                                };
+                                ui.label(RichText::new(summary).size(11.0).color(color));
+                            }
+                        } else {
+                            let reload = button(
+                                ui,
+                                "Reload",
+                                p.ghost_tint(),
+                                Lead::None,
+                                true,
+                                ButtonSpec::GHOST,
+                            )
+                            .on_hover_text("Reload settings from disk");
+                            if reload.clicked() {
+                                trigger_reload = true;
+                            }
 
-                        let (status_text, status_color) = match &self.state.settings.status {
-                            SaveStatus::Clean => ("Auto-save on", p.faint),
-                            SaveStatus::Pending => ("Saving…", p.amber),
-                            SaveStatus::Saved => ("Saved", p.accent),
-                            SaveStatus::Error(_) => ("Not saved", p.red_text),
-                        };
-                        ui.label(RichText::new(status_text).size(11.0).color(status_color));
+                            let (status_text, status_color) = match &self.state.settings.status {
+                                SaveStatus::Clean => ("Auto-save on", p.faint),
+                                SaveStatus::Pending => ("Saving…", p.amber),
+                                SaveStatus::Saved => ("Saved", p.accent),
+                                SaveStatus::Error(_) => ("Not saved", p.red_text),
+                            };
+                            ui.label(RichText::new(status_text).size(11.0).color(status_color));
+                        }
                     });
                 });
 
-                // Config file path & inline error banner
-                if let Some(path) = &self.state.settings.path {
-                    let short = display_path(path);
-                    let note = match &self.state.settings.loaded_from {
-                        Some(loaded) if loaded != path => {
-                            format!(
-                                "Loaded from {} — edits save to {short}",
-                                display_path(loaded)
-                            )
-                        }
-                        _ => short,
-                    };
-                    ui.label(RichText::new(note).size(11.0).color(p.muted))
-                        .on_hover_text(path.display().to_string());
-                }
-                let cli_overrides = self.state.base_opts.cli_config_override_flags();
-                if !cli_overrides.is_empty() {
-                    let list = cli_overrides.join(", ");
-                    ui.label(
-                        RichText::new(format!("This run uses command-line overrides ({list})."))
+                // Config file path & inline error banner (shown for config tabs)
+                if self.state.settings.tab != SettingsTab::Diagnostics {
+                    if let Some(path) = &self.state.settings.path {
+                        let short = display_path(path);
+                        let note = match &self.state.settings.loaded_from {
+                            Some(loaded) if loaded != path => {
+                                format!(
+                                    "Loaded from {} — edits save to {short}",
+                                    display_path(loaded)
+                                )
+                            }
+                            _ => short,
+                        };
+                        ui.label(RichText::new(note).size(11.0).color(p.muted))
+                            .on_hover_text(path.display().to_string());
+                    }
+                    let cli_overrides = self.state.base_opts.cli_config_override_flags();
+                    if !cli_overrides.is_empty() {
+                        let list = cli_overrides.join(", ");
+                        ui.label(
+                            RichText::new(format!(
+                                "This run uses command-line overrides ({list})."
+                            ))
                             .size(11.0)
                             .color(p.amber),
-                    );
-                }
-                if let SaveStatus::Error(err) = &self.state.settings.status {
-                    ui.label(RichText::new(err).size(11.5).color(p.red_text));
+                        );
+                    }
+                    if let SaveStatus::Error(err) = &self.state.settings.status {
+                        ui.label(RichText::new(err).size(11.5).color(p.red_text));
+                    }
                 }
 
                 let (sep, _) =
@@ -2169,6 +2429,9 @@ impl BarApp {
                             }
                             SettingsTab::Actions => {
                                 self.settings_actions_tab(ui, &p, &mut save_immediate);
+                            }
+                            SettingsTab::Diagnostics => {
+                                self.settings_diagnostics_tab(ui, ctx, &p, now);
                             }
                         }
                     });
@@ -2722,6 +2985,178 @@ impl BarApp {
         }
     }
 
+    fn settings_diagnostics_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        p: &Palette,
+        now: Instant,
+    ) {
+        let running = self.state.diagnostics.running;
+        let has_report = self.state.diagnostics.report.is_some();
+        let copied = self.state.diagnostics.copied_recently(now);
+        let mut run_clicked = false;
+        let mut copy_clicked = false;
+
+        ui.horizontal(|ui| {
+            let (run_label, run_tint, run_lead) = if running {
+                ("Checking…", p.warning_tint(), Lead::Spinner)
+            } else if has_report {
+                ("Refresh", p.primary_tint(), Lead::None)
+            } else {
+                ("Run check", p.primary_tint(), Lead::None)
+            };
+            if button(
+                ui,
+                run_label,
+                run_tint,
+                run_lead,
+                !running,
+                ButtonSpec::CHIP,
+            )
+            .on_hover_text(
+                "Run local diagnostics and ChatGPT/Skydive account checks (no WebRTC session)",
+            )
+            .clicked()
+            {
+                run_clicked = true;
+            }
+
+            let copy_label = if copied { "Copied" } else { "Copy diagnostics" };
+            let copy_tint = if copied {
+                p.ok_tint()
+            } else {
+                p.secondary_tint()
+            };
+            if action_button(ui, p, copy_label, copy_tint, has_report, ButtonSpec::CHIP)
+                .on_hover_text("Copy redacted diagnostics report for bug reports")
+                .clicked()
+            {
+                copy_clicked = true;
+            }
+
+            if has_report {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let details_label = if self.state.diagnostics.show_details {
+                        "Hide details"
+                    } else {
+                        "All details"
+                    };
+                    if button(
+                        ui,
+                        details_label,
+                        p.ghost_tint(),
+                        Lead::None,
+                        true,
+                        ButtonSpec::GHOST,
+                    )
+                    .clicked()
+                    {
+                        self.state.diagnostics.show_details = !self.state.diagnostics.show_details;
+                    }
+                });
+            }
+        });
+
+        if run_clicked && let Some(action) = self.state.request_diagnostics() {
+            self.dispatch(action);
+        }
+        if copy_clicked && let Some(text) = self.state.diagnostics_copy_text() {
+            ctx.copy_text(text);
+            self.state.mark_diagnostics_copied(now);
+        }
+
+        let Some(report) = &self.state.diagnostics.report else {
+            let msg = if self.state.diagnostics.running {
+                "Running local diagnostics and account checks…"
+            } else {
+                "Checks display & overlay support, helper binaries, local tools, wake-word model cache, and ChatGPT/Skydive account availability. No WebRTC session is started."
+            };
+            ui.label(RichText::new(msg).size(12.0).color(p.muted));
+            return;
+        };
+
+        let summary_rows = report.summary_rows();
+        let groups = [
+            "Display & Overlay",
+            "Helpers & Tools",
+            "Wake model",
+            "Auth & Account",
+        ];
+        for group in groups {
+            let rows: Vec<_> = summary_rows.iter().filter(|r| r.group == group).collect();
+            if rows.is_empty() {
+                continue;
+            }
+            Frame::new()
+                .fill(p.panel)
+                .stroke(Stroke::new(1.0, p.border))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    ui.label(RichText::new(group).size(11.5).strong().color(p.muted));
+                    for row in rows {
+                        ui.horizontal_top(|ui| {
+                            severity_badge(ui, p, row.severity);
+                            ui.label(RichText::new(row.label).size(12.0).strong().color(p.text));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&row.value)
+                                        .size(12.0)
+                                        .color(severity_text_color(p, row.severity)),
+                                )
+                                .selectable(true)
+                                .wrap(),
+                            );
+                        });
+                    }
+                });
+        }
+
+        if self.state.diagnostics.show_details {
+            for section in &report.sections {
+                Frame::new()
+                    .fill(p.panel)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
+                        ui.label(
+                            RichText::new(&section.title)
+                                .size(11.5)
+                                .strong()
+                                .color(p.muted),
+                        );
+                        for check in &section.checks {
+                            ui.horizontal_top(|ui| {
+                                severity_badge(ui, p, check.severity);
+                                ui.label(
+                                    RichText::new(&check.key)
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(p.muted),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&check.value)
+                                            .size(11.0)
+                                            .monospace()
+                                            .color(severity_text_color(p, check.severity)),
+                                    )
+                                    .selectable(true)
+                                    .wrap(),
+                                );
+                            });
+                        }
+                    });
+            }
+        }
+    }
+
     fn mode_badge(&self) -> &'static str {
         match self.state.base_opts.mode {
             Mode::Linux => "Linux",
@@ -2759,10 +3194,13 @@ struct Palette {
     on_primary: Color32,
     accent: Color32,
     accent_bg: Color32,
+    ok: Color32,
+    ok_bg: Color32,
     amber: Color32,
     warn_bg: Color32,
     red: Color32,
     red_text: Color32,
+    err_bg: Color32,
     log_bg: Color32,
 }
 
@@ -2780,10 +3218,13 @@ impl Palette {
         on_primary: Color32::WHITE,
         accent: Color32::from_rgb(10, 108, 208),
         accent_bg: Color32::from_rgb(221, 237, 255),
+        ok: Color32::from_rgb(20, 128, 68),
+        ok_bg: Color32::from_rgb(220, 245, 230),
         amber: Color32::from_rgb(178, 92, 0),
         warn_bg: Color32::from_rgb(255, 240, 212),
         red: Color32::from_rgb(217, 45, 45),
         red_text: Color32::from_rgb(186, 32, 32),
+        err_bg: Color32::from_rgb(253, 228, 228),
         log_bg: Color32::from_rgb(239, 244, 250),
     };
 
@@ -2800,10 +3241,13 @@ impl Palette {
         on_primary: Color32::WHITE,
         accent: Color32::from_rgb(64, 220, 240),
         accent_bg: Color32::from_rgb(16, 56, 62),
+        ok: Color32::from_rgb(76, 217, 132),
+        ok_bg: Color32::from_rgb(18, 56, 34),
         amber: Color32::from_rgb(242, 163, 58),
         warn_bg: Color32::from_rgb(66, 36, 14),
         red: Color32::from_rgb(214, 58, 58),
         red_text: Color32::from_rgb(255, 140, 140),
+        err_bg: Color32::from_rgb(72, 24, 24),
         log_bg: Color32::from_rgb(12, 16, 24),
     };
 
@@ -2843,6 +3287,22 @@ impl Palette {
             fill: self.warn_bg,
             stroke: mix(self.warn_bg, self.amber, 0.55),
             text: self.amber,
+        }
+    }
+
+    fn ok_tint(&self) -> Tint {
+        Tint {
+            fill: self.ok_bg,
+            stroke: mix(self.ok_bg, self.ok, 0.45),
+            text: self.ok,
+        }
+    }
+
+    fn error_tint(&self) -> Tint {
+        Tint {
+            fill: self.err_bg,
+            stroke: mix(self.err_bg, self.red_text, 0.55),
+            text: self.red_text,
         }
     }
 
@@ -2954,6 +3414,13 @@ impl ButtonSpec {
         min_width: 0.0,
         pad: 6.0,
         radius: 6,
+    };
+    const TINY: Self = Self {
+        font: 11.0,
+        height: 18.0,
+        min_width: 0.0,
+        pad: 5.0,
+        radius: 5,
     };
     const CLOSE: Self = Self {
         font: 17.0,
@@ -3134,6 +3601,38 @@ fn action_button(
     button(ui, label, tint, Lead::None, enabled, spec)
 }
 
+fn severity_text_color(p: &Palette, severity: ProbeSeverity) -> Color32 {
+    match severity {
+        ProbeSeverity::Ok => p.text,
+        ProbeSeverity::Warn => p.amber,
+        ProbeSeverity::Error => p.red_text,
+        ProbeSeverity::Info => p.muted,
+    }
+}
+
+fn severity_badge(ui: &mut egui::Ui, p: &Palette, severity: ProbeSeverity) {
+    let (label, tint) = match severity {
+        ProbeSeverity::Ok => ("OK", p.ok_tint()),
+        ProbeSeverity::Warn => ("WARN", p.warning_tint()),
+        ProbeSeverity::Error => ("ERR", p.error_tint()),
+        ProbeSeverity::Info => ("INFO", p.off_tint()),
+    };
+    Frame::new()
+        .fill(tint.fill)
+        .stroke(Stroke::new(1.0, tint.stroke))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(5, 1))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(label)
+                    .size(10.0)
+                    .strong()
+                    .monospace()
+                    .color(tint.text),
+            );
+        });
+}
+
 fn paint_mic(painter: &egui::Painter, center: Pos2, color: Color32, on: bool) {
     let stroke = Stroke::new(1.5, color);
     let capsule = egui::Rect::from_center_size(center + Vec2::new(0.0, -2.5), Vec2::new(6.0, 9.0));
@@ -3286,6 +3785,11 @@ impl eframe::App for BarApp {
         }
         if self.state.double_escape.armed_at(now) {
             ctx.request_repaint_after(Duration::from_millis(120));
+        }
+        if self.state.diagnostics.copied_recently(now)
+            || self.state.active_log_copy_feedback(now).is_some()
+        {
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
 
         let expanded = self.state.expanded;
@@ -4444,5 +4948,146 @@ mod tests {
         assert!(state.overlay);
         assert!(state.session_options(None).overlay());
         Ok(())
+    }
+
+    #[test]
+    fn diagnostics_state_deduplicates_requests_and_copies_redacted_report() {
+        let mut state = BarState::new(Options::parse_from([
+            "freefall", "--bar", "--mode", "linux",
+        ]));
+        assert!(!state.diagnostics.running);
+        assert!(state.diagnostics.report.is_none());
+        assert_eq!(state.diagnostics_copy_text(), None);
+
+        // Requesting diagnostics marks running and deduplicates concurrent clicks.
+        assert_eq!(state.request_diagnostics(), Some(BarAction::RunDiagnostics));
+        assert!(state.diagnostics.running);
+        assert_eq!(state.request_diagnostics(), None);
+
+        let secret = "sk-live-secret-token-999";
+        let creds = crate::auth::Credentials::new(secret, None, crate::auth::AuthSource::Env);
+        let mut report = ProbeReport {
+            sections: vec![crate::protocol::ProbeSection {
+                title: "Account".into(),
+                key_width: 16,
+                checks: vec![crate::protocol::ProbeCheck::new(
+                    "wham/usage",
+                    format!("HTTP 401: invalid {secret}"),
+                    ProbeSeverity::Error,
+                )],
+            }],
+            account: crate::protocol::AccountUsageSummary::default(),
+        };
+        report.redact_with(&creds);
+
+        state.apply_bar_event(BarEvent::DiagnosticsReport(Box::new(report.clone())));
+        assert!(!state.diagnostics.running);
+        assert_eq!(state.diagnostics.report.as_ref(), Some(&report));
+
+        let copied = state
+            .diagnostics_copy_text()
+            .expect("diagnostics report should be copyable");
+        assert_eq!(copied, report.format_text());
+        assert!(copied.contains("<redacted>"));
+        assert!(!copied.contains(secret));
+
+        let t0 = Instant::now();
+        state.mark_diagnostics_copied(t0);
+        assert!(state.diagnostics.copied_recently(t0));
+        assert!(
+            state
+                .diagnostics
+                .copied_recently(t0 + Duration::from_secs(1))
+        );
+        assert!(
+            !state
+                .diagnostics
+                .copied_recently(t0 + COPY_FEEDBACK_DURATION + Duration::from_millis(1))
+        );
+
+        // Refresh is allowed once the previous run finishes.
+        assert_eq!(state.request_diagnostics(), Some(BarAction::RunDiagnostics));
+        assert!(state.diagnostics.running);
+    }
+
+    #[test]
+    fn log_entries_support_single_copy_copy_all_and_clear() {
+        let mut state = BarState::new(Options::parse_from([
+            "freefall", "--bar", "--mode", "linux",
+        ]));
+        let t0 = Instant::now();
+        assert_eq!(state.copy_all_logs(t0), None);
+        assert_eq!(state.copy_log_entry(0, t0), None);
+
+        state.push_log(LogKind::User, "You: Open https://example.com");
+        state.apply_event(SessionEvent::Reply("Opened https://example.com".into()));
+        state.apply_event(SessionEvent::Status {
+            text: "Checking overlay…".into(),
+            tone: Tone::Warning,
+        });
+        state.apply_event(SessionEvent::Log("Backend error: socket closed".into()));
+
+        // Copying a single entry returns verbatim text without category prefixes.
+        let reply = state
+            .copy_log_entry(1, t0)
+            .expect("reply entry should be copyable");
+        assert_eq!(reply, "Opened https://example.com");
+        assert_eq!(
+            state.active_log_copy_feedback(t0),
+            Some(LogCopyFeedback::Entry(1))
+        );
+
+        let err = state
+            .copy_log_entry(3, t0 + Duration::from_millis(100))
+            .expect("error entry should be copyable");
+        assert_eq!(err, "Backend error: socket closed");
+        assert_eq!(
+            state.active_log_copy_feedback(t0 + Duration::from_millis(100)),
+            Some(LogCopyFeedback::Entry(3))
+        );
+
+        // Copy all formats every entry with clean role/severity prefixes.
+        let all = state
+            .copy_all_logs(t0 + Duration::from_millis(200))
+            .expect("non-empty log should copy all");
+        assert_eq!(
+            all,
+            concat!(
+                "You: Open https://example.com\n",
+                "[Reply] Opened https://example.com\n",
+                "[Warn] Checking overlay…\n",
+                "[Error] Backend error: socket closed"
+            )
+        );
+        assert_eq!(
+            state.active_log_copy_feedback(t0 + Duration::from_millis(200)),
+            Some(LogCopyFeedback::All)
+        );
+        assert_eq!(
+            state.active_log_copy_feedback(
+                t0 + Duration::from_millis(200) + COPY_FEEDBACK_DURATION + Duration::from_millis(1)
+            ),
+            None
+        );
+
+        // Clearing removes all entries and resets copy feedback.
+        state.clear_logs();
+        assert!(state.logs.is_empty());
+        assert_eq!(state.log_copy_feedback, None);
+        assert_eq!(state.copy_all_logs(t0), None);
+    }
+
+    #[test]
+    fn switching_to_diagnostics_tab_does_not_mark_settings_dirty() {
+        let mut state = BarState::new(Options::parse_from([
+            "freefall", "--bar", "--mode", "linux",
+        ]));
+        assert_eq!(state.settings.tab, SettingsTab::General);
+        assert_eq!(state.settings.status, SaveStatus::Clean);
+        assert!(state.settings.dirty_since.is_none());
+
+        state.settings.tab = SettingsTab::Diagnostics;
+        assert_eq!(state.settings.status, SaveStatus::Clean);
+        assert!(state.settings.dirty_since.is_none());
     }
 }
