@@ -533,7 +533,18 @@ class FreefallController(
         val attempt = current ?: return
         val session = attempt.session ?: return
         if (!owns(attempt) || !attempt.profile.virtualDisplay || mutableVirtualPreview.value == null) return
-        scope.launch { runCatching { session.perform(command) } }
+        scope.launch {
+            try {
+                session.perform(command) { owns(attempt) && mutableVirtualPreview.value != null }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (owns(attempt)) {
+                    Log.w(TAG, "Preview input failed: ${error.javaClass.simpleName}")
+                    Toast.makeText(app, "Could not control the virtual display.", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
     }
 
     fun interruptSession(reason: String) {
@@ -803,6 +814,6 @@ class FreefallController(
 
     private companion object {
         const val TAG = "FreefallController"
-        const val LOCKED_SETUP = "Unlock your phone and enable Allow while locked in Freefall’s Voice assistant settings."
+        const val LOCKED_SETUP = "Unlock your phone and enable Allow use while locked in Freefall’s Voice assistant settings."
     }
 }

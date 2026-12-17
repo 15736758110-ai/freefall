@@ -58,7 +58,10 @@ internal interface ShizukuBridge {
 
     fun bindUserService(connection: ServiceConnection)
 
-    fun unbindUserService(connection: ServiceConnection)
+    fun unbindUserService(
+        connection: ServiceConnection,
+        remove: Boolean = false,
+    )
 
     fun isServiceAlive(service: IDeviceControl): Boolean = service.asBinder().isBinderAlive
 }
@@ -73,7 +76,7 @@ private class AndroidShizukuBridge(
             .daemon(false)
             .processNameSuffix("device_control")
             .tag("freefall-device-control")
-            .version(4)
+            .version(5)
 
     private var permissionListener: rikka.shizuku.Shizuku.OnRequestPermissionResultListener? = null
     private var binderDeadListener: rikka.shizuku.Shizuku.OnBinderDeadListener? = null
@@ -130,8 +133,11 @@ private class AndroidShizukuBridge(
         rikka.shizuku.Shizuku.bindUserService(serviceArgs, connection)
     }
 
-    override fun unbindUserService(connection: ServiceConnection) {
-        rikka.shizuku.Shizuku.unbindUserService(serviceArgs, connection, true)
+    override fun unbindUserService(
+        connection: ServiceConnection,
+        remove: Boolean,
+    ) {
+        rikka.shizuku.Shizuku.unbindUserService(serviceArgs, connection, remove)
     }
 
     private companion object {
@@ -165,22 +171,28 @@ class ShizukuControlHost internal constructor(
 
     private val ipcExecutor = ipcDispatcher.asExecutor()
     private var surface: WeakReference<ComponentActivity>? = null
-    private var service: IDeviceControl? = null
+
+    @Volatile private var service: IDeviceControl? = null
     private var pendingPermission: CompletableDeferred<Boolean>? = null
     private var pendingBinding: CompletableDeferred<IDeviceControl>? = null
     private var permissionDenied = false
 
-    private val connection =
+    private var connection: ServiceConnection? = null
+
+    private fun newConnection(): ServiceConnection =
         object : ServiceConnection {
             override fun onServiceConnected(
                 name: ComponentName,
                 binder: IBinder,
             ) {
-                onHelperConnected(IDeviceControl.Stub.asInterface(binder))
+                if (connection === this) onHelperConnected(IDeviceControl.Stub.asInterface(binder))
             }
 
             override fun onServiceDisconnected(name: ComponentName) {
+                if (connection !== this) return
                 service = null
+                pendingBinding?.completeExceptionally(ShizukuUnavailableException(SERVER_STOPPED))
+                notifyAccessChanged()
             }
         }
 
@@ -193,6 +205,7 @@ class ShizukuControlHost internal constructor(
                 notifyAccessChanged()
             },
             onBinderDead = {
+                connection = null
                 service = null
                 pendingPermission?.completeExceptionally(ShizukuUnavailableException(SERVER_STOPPED))
                 pendingBinding?.completeExceptionally(ShizukuUnavailableException(SERVER_STOPPED))
@@ -290,7 +303,9 @@ class ShizukuControlHost internal constructor(
             service = null
             pendingBinding?.cancel()
             pendingBinding = null
-            runCatching { ipc(bindTimeoutMillis) { bridge.unbindUserService(connection) } }
+            val previous = connection ?: newConnection()
+            connection = null
+            ipc(bindTimeoutMillis) { bridge.unbindUserService(previous, remove = true) }
             delay(HELPER_EXIT_MILLIS)
             requireService(interactive = true)
         }
@@ -343,6 +358,7 @@ class ShizukuControlHost internal constructor(
 
         override suspend fun command(command: PortalCommand) {
             val bound = checkNotNull(helper) { "The virtual display is closed." }
+            if (bound !== service) throw ShizukuUnavailableException(SERVER_STOPPED)
             val raw =
                 call(bound, VIRTUAL_TIMEOUT_MILLIS) {
                     bound.virtualCommand(leaseId, command.method, command.params.toString(), VIRTUAL_TIMEOUT_MILLIS)
@@ -352,6 +368,7 @@ class ShizukuControlHost internal constructor(
 
         suspend fun frame(): ScreenFrame {
             val bound = checkNotNull(helper) { "The virtual display is closed." }
+            if (bound !== service) throw ShizukuUnavailableException(SERVER_STOPPED)
             return call(bound, VIRTUAL_TIMEOUT_MILLIS) {
                 val size = IntArray(2)
                 val meta = LongArray(4)
@@ -434,24 +451,31 @@ class ShizukuControlHost internal constructor(
         val binding = CompletableDeferred<IDeviceControl>()
         pendingBinding = binding
         binding.invokeOnCompletion { if (pendingBinding === binding) pendingBinding = null }
+        val requested = newConnection()
+        connection = requested
         try {
-            ipc(bindTimeoutMillis) { bridge.bindUserService(connection) }
-        } catch (error: CancellationException) {
-            binding.cancel()
-            throw error
+            ipc(bindTimeoutMillis) { bridge.bindUserService(requested) }
+            return awaitBinding(binding)
         } catch (error: Exception) {
-            binding.completeExceptionally(ShizukuUnavailableException(error.message ?: SERVER_STOPPED))
+            if (connection === requested && service == null) {
+                connection = null
+                ipcExecutor.execute {
+                    try {
+                        bridge.unbindUserService(requested)
+                    } catch (_: RuntimeException) {
+                        // Shizuku may have died before the detach arrived.
+                    }
+                }
+            }
+            val failure = if (error is ShizukuUnavailableException) error else ShizukuUnavailableException(error.message ?: SERVER_STOPPED)
+            binding.completeExceptionally(failure)
+            if (error is CancellationException) throw error
+            throw failure
         }
-        return awaitBinding(binding)
     }
 
-    private suspend fun awaitBinding(binding: CompletableDeferred<IDeviceControl>): IDeviceControl {
-        val connected = withTimeoutOrNull(bindTimeoutMillis) { binding.await() }
-        if (connected != null) return connected
-        binding.cancel()
-        runCatching { ipc(bindTimeoutMillis) { bridge.unbindUserService(connection) } }
-        throw ShizukuUnavailableException(HELPER_TIMEOUT)
-    }
+    private suspend fun awaitBinding(binding: CompletableDeferred<IDeviceControl>): IDeviceControl =
+        withTimeoutOrNull(bindTimeoutMillis) { binding.await() } ?: throw ShizukuUnavailableException(HELPER_TIMEOUT)
 
     private suspend fun requestPermission(replaceExisting: Boolean): Boolean {
         if (replaceExisting) {

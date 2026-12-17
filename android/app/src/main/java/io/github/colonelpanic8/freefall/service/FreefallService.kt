@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -53,6 +54,7 @@ class FreefallService : Service() {
     private var requestedMicrophone = false
     private var owner = 0L
     private var latestStart = 0
+    private var ownerStart = 0
     private var lastContent: NotificationSnapshot? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private val host get() = application as? FreefallServiceHost
@@ -89,6 +91,7 @@ class FreefallService : Service() {
         val ownsStart = gate.current?.id == id
         if (ownsStart) {
             owner = id
+            ownerStart = startId
             instance = this
         }
         if (ownsStart || coverage == ServiceCoverage.NONE) {
@@ -117,17 +120,21 @@ class FreefallService : Service() {
         val content = currentHost.notificationSnapshot()
         val wantedMic = currentHost.wantsMicrophone()
         syncWakeLock(currentHost.wantsWakeLock())
-        if (wantedMic != requestedMicrophone) {
-            runCatching {
+        try {
+            if (wantedMic != requestedMicrophone) {
                 bind(buildNotification(content), coverage, wantedMic)
-                lastContent = content
-            }
-        } else if (content != lastContent) {
-            runCatching {
+            } else if (content != lastContent) {
                 getSystemService(NotificationManager::class.java)
                     .notify(NOTIFICATION_ID, buildNotification(content))
             }
             lastContent = content
+        } catch (error: RuntimeException) {
+            Log.w("FreefallService", "Could not update foreground coverage", error)
+            if (wantedMic != requestedMicrophone) {
+                requestedMicrophone = wantedMic
+                boundMicrophone = false
+                gate.current?.takeIf { it.id == owner }?.binding = ServiceBinding(coverage, microphone = false)
+            }
         }
     }
 
@@ -252,7 +259,11 @@ class FreefallService : Service() {
     private fun releaseWakeLock() {
         val held = wakeLock ?: return
         wakeLock = null
-        runCatching { if (held.isHeld) held.release() }
+        try {
+            if (held.isHeld) held.release()
+        } catch (error: RuntimeException) {
+            Log.w("FreefallService", "Wake lock release failed", error)
+        }
     }
 
     private fun stopCoverage() {
@@ -282,7 +293,7 @@ class FreefallService : Service() {
     ) = timedOut(startId)
 
     private fun timedOut(startId: Int) {
-        if (startId != latestStart || gate.current?.id != owner) return
+        if (startId < ownerStart || gate.current?.id != owner || coverage == ServiceCoverage.NONE) return
         if (host?.isSessionActive() == true) {
             if (tryPromote(ServiceCoverage.LONG_RUNNING)) return
             host?.onServiceStoppedUnexpectedly(START_DENIED)

@@ -138,7 +138,9 @@ class SkydiveAgent(
                 if (isStopped || interrupted) return
                 interrupted = true
                 interruptedRevision = revision
-                while (corrections.tryReceive().isSuccess) Unit
+                while (corrections.tryReceive().isSuccess) {
+                    // Drop messages belonging to the interrupted conversation.
+                }
                 job
             }
         session.interrupt()

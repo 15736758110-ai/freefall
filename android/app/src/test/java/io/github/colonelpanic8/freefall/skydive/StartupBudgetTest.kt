@@ -11,6 +11,21 @@ import java.io.IOException
 
 class StartupBudgetTest {
     @Test
+    fun `a late synchronous return cannot report successful startup after a suspend`() =
+        runTest {
+            var elapsed = 0L
+            val budget = StartupBudget({ elapsed }, { _, _ -> }, 100L)
+            val result =
+                runCatching {
+                    budget.run("Connecting", 100L) {
+                        elapsed = 200L
+                        "late"
+                    }
+                }
+            assertTrue(result.exceptionOrNull() is SkydiveFailure)
+        }
+
+    @Test
     fun `stages share one deadline and report the stage that consumed it`() =
         runTest {
             val stages = mutableListOf<Pair<String, Long>>()

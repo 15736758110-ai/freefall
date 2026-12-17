@@ -149,6 +149,26 @@ class ShizukuControlHostTest {
         }
 
     @Test
+    fun `cancelled bind detaches without making the next attempt wait for the old timeout`() =
+        runTest {
+            val bridge = FakeShizukuBridge(installed = true, binderAlive = true, granted = true)
+            val host =
+                ShizukuControlHost(
+                    bridge = bridge,
+                    mainDispatcher = StandardTestDispatcher(testScheduler),
+                    foregroundSurfaceOverride = { true },
+                )
+            val first = async { host.requestAccess() }
+            runCurrent()
+            first.cancel()
+            runCurrent()
+            assertEquals(1, bridge.unbindCalls)
+            bridge.onBind = { host.onHelperConnected(FakeDeviceControl()) }
+            assertEquals(ShizukuControlHost.ALLOWED, host.requestAccess())
+            assertEquals(0L, testScheduler.currentTime)
+        }
+
+    @Test
     fun `virtual display lifecycle delegates open, command, and close to Shizuku helper`() =
         runTest {
             val dispatcher = StandardTestDispatcher(testScheduler)
@@ -170,6 +190,10 @@ class ShizukuControlHostTest {
             display.command(ScreenPrimitives.tap(ScreenPoint(120, 240)))
             assertEquals(listOf("tap"), fake.virtualCommands)
 
+            bridge.deliverBinderDead()
+            val late = runCatching { display.command(ScreenPrimitives.tap(ScreenPoint(4, 5))) }
+            assertTrue(late.isFailure)
+            assertEquals(listOf("tap"), fake.virtualCommands)
             display.close()
             assertEquals(listOf(42L, 42L, 42L), fake.leases)
             assertEquals(1, fake.closeVirtualDisplayCalls)
@@ -279,7 +303,10 @@ class ShizukuControlHostTest {
             onBind?.invoke()
         }
 
-        override fun unbindUserService(connection: ServiceConnection) {
+        override fun unbindUserService(
+            connection: ServiceConnection,
+            remove: Boolean,
+        ) {
             unbindCalls++
         }
 

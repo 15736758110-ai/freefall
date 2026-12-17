@@ -127,7 +127,10 @@ internal class ShizukuVirtualDisplay private constructor(
         val unlocked = Display::class.java.getField("FLAG_ALWAYS_UNLOCKED").getInt(null)
         check(virtualDisplay.display.flags and unlocked != 0) { "Android refused an unlocked virtual display." }
         ensureAwake(allowSharedWake)
-        check(injector.sendKeyCode(KeyEvent.KEYCODE_HOME)) { "Could not open Home on the virtual display." }
+        // Android starts secondary Home with system decorations. Sending HOME here also
+        // dismisses the assistant window on the physical display on some builds.
+        val decorations = Display::class.java.getField("FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS").getInt(null)
+        check(virtualDisplay.display.flags and decorations != 0) { "Android refused the virtual display launcher." }
         Log.i(TAG, "Virtual display ready id=$displayId group=$group")
     }
 
@@ -136,11 +139,15 @@ internal class ShizukuVirtualDisplay private constructor(
         metadata: LongArray,
     ): Bitmap {
         ensureAwake()
-        val deadline = SystemClock.uptimeMillis() + timeoutMillis.coerceAtMost(FIRST_FRAME_TIMEOUT_MILLIS)
+        val started = SystemClock.uptimeMillis()
+        val deadline = started + timeoutMillis.coerceAtMost(FIRST_FRAME_TIMEOUT_MILLIS)
         if (frameState.needsRedraw()) virtualDisplay.surface = frameState.newSurface(width, height, readerThread)
         synchronized(frameState.lock) {
-            while (frameState.image == null && !frameState.closed) {
-                val remaining = deadline - SystemClock.uptimeMillis()
+            while (!frameState.closed) {
+                val firstBuffer = frameState.sequence == 1L && frameState.image != null
+                if (frameState.image != null && !firstBuffer) break
+                val limit = if (firstBuffer) minOf(deadline, started + 300L) else deadline
+                val remaining = limit - SystemClock.uptimeMillis()
                 if (remaining <= 0) break
                 frameState.lock.wait(remaining)
             }
@@ -335,11 +342,10 @@ internal class ShizukuVirtualDisplay private constructor(
         private fun collectFlags(): Int {
             var combined = 0
             for (name in VIRTUAL_DISPLAY_FLAG_NAMES) {
-                runCatching {
-                    val field = DisplayManager::class.java.getDeclaredField(name)
-                    field.isAccessible = true
-                    combined = combined or field.getInt(null)
-                }.getOrNull()
+                combined = combined or
+                    runCatching {
+                        DisplayManager::class.java.getField(name).getInt(null)
+                    }.getOrDefault(0)
             }
             return combined
         }

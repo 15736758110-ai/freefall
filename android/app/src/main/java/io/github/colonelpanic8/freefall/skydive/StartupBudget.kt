@@ -32,6 +32,10 @@ internal class StartupBudget(
         action: suspend () -> T,
     ): T {
         mark(label)
-        return withTimeoutOrNull(minOf(remainingMillis, limitMillis)) { action() } ?: throw failure()
+        val limit = minOf(remainingMillis, limitMillis)
+        val deadline = now() + limit
+        val result = withTimeoutOrNull(limit) { action() } ?: throw failure()
+        if (now() >= deadline || remainingMillis == 0L) throw failure()
+        return result
     }
 }

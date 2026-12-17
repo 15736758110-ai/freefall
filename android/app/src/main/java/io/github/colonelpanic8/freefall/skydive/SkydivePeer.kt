@@ -121,7 +121,7 @@ internal class SkydivePeer(
                     }
 
                     else -> {
-                        Unit
+                        return
                     }
                 }
             }

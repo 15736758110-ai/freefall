@@ -259,7 +259,9 @@ internal class AndroidSkydiveSession(
                 val id = tts.activeId
                 bargeInDetector.arm(thresholdRms = threshold) {
                     main.post {
-                        if (!stopped && !userMuted && tts.activeId == id && bargeThreshold == threshold) onBargeIn()
+                        if (stopped || userMuted || tts.activeId != id) return@post
+                        refreshBargeIn()
+                        if (bargeThreshold == threshold) onBargeIn()
                     }
                 }
             }
@@ -760,7 +762,13 @@ internal class AndroidSkydiveSession(
             deactivate()
             hideOverlays(keepBanner = keepBannerOnClose)
         }
-        if (::route.isInitialized) runCatching { route.release() }
+        if (::route.isInitialized) {
+            try {
+                route.release()
+            } catch (error: Exception) {
+                Log.w("FreefallSession", "Could not release screen control", error)
+            }
+        }
         withContext(Dispatchers.IO) {
             try {
                 if (::peer.isInitialized) peer.close()

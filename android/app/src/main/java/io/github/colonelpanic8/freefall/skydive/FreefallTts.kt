@@ -23,7 +23,7 @@ internal class FreefallTts(
     private var ready = false
     private var closed = false
     private var latest: String? = null
-    private val playback = SpeechPlayback(scope, { runCatching { engine?.stop() } }, onSpeakingChanged)
+    private val playback = SpeechPlayback(scope, { withEngine { stop() } }, onSpeakingChanged)
     val activeId get() = playback.activeId
     val attributes: AudioAttributes =
         AudioAttributes
@@ -59,15 +59,23 @@ internal class FreefallTts(
         closed = true
         stop()
         scope.cancel()
-        runCatching { engine?.shutdown() }
+        withEngine { shutdown() }
         engine = null
+    }
+
+    private fun withEngine(action: TextToSpeech.() -> Unit) {
+        try {
+            engine?.action()
+        } catch (error: RuntimeException) {
+            Log.w(TAG, "TTS engine unavailable", error)
+        }
     }
 
     private fun initialize(status: Int) {
         val current = engine ?: return
         if (status != TextToSpeech.SUCCESS || current.setAudioAttributes(attributes) != TextToSpeech.SUCCESS) {
             Log.w(TAG, "TTS unavailable")
-            runCatching { current.shutdown() }
+            withEngine { shutdown() }
             engine = null
             latest = null
             return

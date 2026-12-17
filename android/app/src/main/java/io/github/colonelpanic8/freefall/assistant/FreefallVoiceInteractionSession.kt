@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.os.PowerManager
 import android.service.voice.VoiceInteractionSession
 import android.text.TextUtils
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -342,12 +343,14 @@ internal class AssistantCard(
     }
 
     private fun openMainApp() {
-        runCatching {
+        try {
             val intent =
                 Intent(context, MainActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
                 }
             context.startActivity(intent)
-        }.getOrNull()
+        } catch (error: RuntimeException) {
+            Log.w("FreefallAssistant", "Could not open Freefall", error)
+        }
     }
 }
