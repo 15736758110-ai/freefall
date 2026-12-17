@@ -64,7 +64,7 @@ private class AndroidShizukuBridge(
             .daemon(false)
             .processNameSuffix("device_control")
             .tag("freefall-device-control")
-            .version(2)
+            .version(3)
 
     private var permissionListener: rikka.shizuku.Shizuku.OnRequestPermissionResultListener? = null
     private var binderDeadListener: rikka.shizuku.Shizuku.OnBinderDeadListener? = null
@@ -269,6 +269,40 @@ class ShizukuControlHost internal constructor(
         }
     }
 
+    suspend fun openVirtualDisplay(
+        width: Int = VIRTUAL_WIDTH,
+        height: Int = VIRTUAL_HEIGHT,
+        densityDpi: Int = VIRTUAL_DENSITY_DPI,
+    ): Int {
+        val helper = withContext(mainDispatcher) { requireService(interactive = false) }
+        return withContext(Dispatchers.IO) { helper.openVirtualDisplay(width, height, densityDpi, TIMEOUT_MILLIS) }
+    }
+
+    suspend fun closeVirtualDisplay() {
+        val helper = withContext(mainDispatcher) { service?.takeIf { bridge.isServiceAlive(it) } } ?: return
+        withContext(Dispatchers.IO) {
+            runCatching { helper.closeVirtualDisplay() }
+        }
+    }
+
+    suspend fun virtualCommand(
+        method: String,
+        params: JsonObject,
+        timeoutMillis: Long = TIMEOUT_MILLIS,
+    ): String {
+        val helper = withContext(mainDispatcher) { requireService(interactive = false) }
+        return withContext(Dispatchers.IO) { helper.virtualCommand(method, params.toString(), timeoutMillis) }
+    }
+
+    internal suspend fun virtualVideoFrame(): ScreenFrame {
+        val helper = withContext(mainDispatcher) { requireService(interactive = false) }
+        return withContext(Dispatchers.IO) {
+            val size = IntArray(2)
+            val bitmap = helper.virtualVideoFrame(size, TIMEOUT_MILLIS)
+            ScreenFrame(bitmap, size[0], size[1])
+        }
+    }
+
     fun asTransport(): ScreenTransport =
         object : ScreenTransport {
             override suspend fun command(command: PortalCommand) {
@@ -281,6 +315,21 @@ class ShizukuControlHost internal constructor(
 
             override suspend fun screenshot(): ByteArray {
                 error("Use videoFrame() for Shizuku screen capture.")
+            }
+        }
+
+    fun asVirtualTransport(): ScreenTransport =
+        object : ScreenTransport {
+            override suspend fun command(command: PortalCommand) {
+                val raw = virtualCommand(command.method, command.params, TIMEOUT_MILLIS)
+                val reply = Json.parseToJsonElement(raw).jsonObject
+                if (reply["ok"]?.jsonPrimitive?.booleanOrNull != true) {
+                    throw PortalCommandFailure(reply["detail"]?.jsonPrimitive?.contentOrNull.orEmpty())
+                }
+            }
+
+            override suspend fun screenshot(): ByteArray {
+                error("Use virtualVideoFrame() for Shizuku virtual display capture.")
             }
         }
 
@@ -357,5 +406,8 @@ class ShizukuControlHost internal constructor(
         private const val HELPER_EXIT_MILLIS = 300L
         private const val BIND_TIMEOUT_MILLIS = 10_000L
         private const val TIMEOUT_MILLIS = 15_000L
+        private const val VIRTUAL_WIDTH = 720
+        private const val VIRTUAL_HEIGHT = 1600
+        private const val VIRTUAL_DENSITY_DPI = 320
     }
 }

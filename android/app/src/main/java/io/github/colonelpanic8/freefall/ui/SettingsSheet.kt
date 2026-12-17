@@ -77,9 +77,11 @@ internal fun SettingsSheet(
     screenControl: ScreenControlStatus,
     canDrawOverlay: Boolean,
     shizukuSupported: Boolean,
+    virtualDisplaySupported: Boolean,
     onDismiss: () -> Unit,
     onEffortChange: (String) -> Unit,
     onPreferredRouteChange: (String) -> Unit,
+    onVirtualDisplayChange: (Boolean) -> Unit,
     onRequestShizuku: () -> Unit,
     onOpenShizuku: () -> Unit,
     onRestartShizuku: () -> Unit,
@@ -139,6 +141,18 @@ internal fun SettingsSheet(
                 selected = primaryBackend,
                 onSelect = onPreferredRouteChange,
             )
+
+            if (virtualDisplaySupported) {
+                BorderedCard {
+                    SettingSwitchRow(
+                        title = "Virtual display (experimental)",
+                        subtitle =
+                            "Run apps on an offscreen display that keeps working while the phone is locked. Uses Shizuku and your app data.",
+                        checked = settings.virtualDisplay,
+                        onCheckedChange = onVirtualDisplayChange,
+                    )
+                }
+            }
 
             BorderedCard {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {

@@ -88,6 +88,7 @@ class MainActivity : ComponentActivity() {
                     screenControl = screenControl,
                     canDrawOverlay = canDrawOverlay,
                     shizukuSupported = freefall.shizukuHost != null,
+                    virtualDisplaySupported = controller.virtualDisplaySupported,
                     settingsOpen = settingsOpen,
                     onOpenSettings = { settingsOpen = true },
                     onCloseSettings = { settingsOpen = false },
@@ -106,6 +107,10 @@ class MainActivity : ComponentActivity() {
                     onEffortChange = controller.settings::setEffort,
                     onPreferredRouteChange = { first ->
                         controller.settings.setBackends(if (first == "portal") listOf("portal", "shizuku") else listOf("shizuku", "portal"))
+                        controller.refreshScreenControl()
+                    },
+                    onVirtualDisplayChange = { enabled ->
+                        controller.settings.setVirtualDisplay(enabled)
                         controller.refreshScreenControl()
                     },
                     onFloatingPillChange = controller.settings::setFloatingPill,

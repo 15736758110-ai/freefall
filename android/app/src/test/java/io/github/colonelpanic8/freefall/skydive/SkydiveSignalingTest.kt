@@ -53,6 +53,24 @@ class SkydiveSignalingTest {
         )
         assertTrue(session.str("context").orEmpty().contains(SkydivePrompts.LIVE_IN_APP))
         assertFalse(session.str("context").orEmpty().contains("@ff zoom in"))
+        assertFalse(session.str("context").orEmpty().contains(SkydivePrompts.LIVE_VIRTUAL_DISPLAY))
+    }
+
+    @Test
+    fun `virtual display sessions advertise the offscreen display prompt`() {
+        val access = SubscriptionAccess { error("No network") }
+        val signaling =
+            SkydiveSignaling(
+                access = access,
+                effort = "low",
+                replies = SkydiveSignaling.Replies.IN_APP,
+                virtualDisplay = true,
+            )
+        val session =
+            signaling.payload("offer", "", SkydiveDisplay(720, 1600, 720, 1600), supportsPinch = true).getValue("session").jsonObject
+        val context = session.str("context").orEmpty()
+        assertTrue(context.contains(SkydivePrompts.LIVE_VIRTUAL_DISPLAY))
+        assertTrue(context.contains(SkydivePrompts.LIVE_IN_APP.substringBefore("Use computer.text")))
     }
 
     @Test

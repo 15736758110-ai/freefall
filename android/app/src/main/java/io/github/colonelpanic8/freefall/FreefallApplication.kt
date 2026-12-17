@@ -49,6 +49,8 @@ class FreefallApplication :
 
     override fun wantsMicrophone(): Boolean = controller.wantsMicrophone()
 
+    override fun wantsWakeLock(): Boolean = controller.wantsWakeLock()
+
     override fun notificationSnapshot(): NotificationSnapshot = controller.notificationSnapshot()
 
     override fun onEndFromNotification() = controller.endSession()

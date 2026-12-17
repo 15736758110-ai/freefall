@@ -51,6 +51,9 @@ internal class ScreenRoute(
         ScreenFrame.scaled(checkNotNull(BitmapFactory.decodeByteArray(png, 0, png.size)))
     },
     val supportsPinch: Boolean = false,
+    val virtualDisplay: Boolean = false,
+    val prepare: suspend () -> Unit = {},
+    val release: suspend () -> Unit = {},
 )
 
 internal class AndroidSkydiveSession(
@@ -91,6 +94,8 @@ internal class AndroidSkydiveSession(
         private set
     override val backend get() = route.name
     override val supportsPinch get() = ::route.isInitialized && route.supportsPinch
+    private val isVirtual get() = ::route.isInitialized && route.virtualDisplay
+    private val virtualSince = System.currentTimeMillis()
 
     @Volatile private var silent: String? = null
     override val microphoneProblem
@@ -106,10 +111,12 @@ internal class AndroidSkydiveSession(
     @Volatile private var cursor: ScreenPoint? = null
 
     @Volatile private var frameFor: Long? = null
-    override val visibleSinceMillis: Long? get() = backgroundSince.value?.takeIf { it == frameFor }
+    override val visibleSinceMillis: Long?
+        get() = if (isVirtual) virtualSince.takeIf { it == frameFor } else backgroundSince.value?.takeIf { it == frameFor }
     override val overlayProblem: String?
         get() =
             when {
+                isVirtual -> "Freefall is running on a virtual display"
                 backgroundSince.value == null -> "Freefall is open"
                 !overlayPermissionGranted(app) -> "allow Freefall to display over other apps to see drawings"
                 else -> null
@@ -153,10 +160,10 @@ internal class AndroidSkydiveSession(
     fun toggleMute() {
         if (silent != null) return
         userMuted = !userMuted
-        val active = microphoneProblem == null && backgroundSince.value != null
+        val active = microphoneProblem == null && (isVirtual || backgroundSince.value != null)
         if (::peer.isInitialized) peer.listen(active)
         onMuteChanged(!active)
-        if (Build.VERSION.SDK_INT >= 26 && backgroundSince.value != null) {
+        if (!isVirtual && Build.VERSION.SDK_INT >= 26 && backgroundSince.value != null) {
             updateHud(listening = active)
         }
     }
@@ -172,35 +179,49 @@ internal class AndroidSkydiveSession(
         serviceLabel = null
     }
 
-    private fun checkScreen() {
+    private fun checkScreen(allowLocked: Boolean = isVirtual) {
         unavailable()?.let { throw SkydiveFailure(it) }
-        if (keyguard.isKeyguardLocked || !power.isInteractive) throw SkydiveFailure("Unlock the phone before using Freefall.")
+        if (!allowLocked && (keyguard.isKeyguardLocked || !power.isInteractive)) {
+            throw SkydiveFailure("Unlock the phone before using Freefall.")
+        }
     }
 
     override suspend fun connect(goal: String): SkydiveDisplay =
         withContext(Dispatchers.Default) {
-            checkScreen()
+            val anyVirtual = routes.any { it.virtualDisplay }
+            checkScreen(allowLocked = anyVirtual)
             val problems = mutableListOf<String>()
-            backgroundSince.filterNotNull().first()
+            if (!anyVirtual) backgroundSince.filterNotNull().first()
             for (candidate in routes) {
                 val problem = candidate.problem()
                 if (problem != null) {
                     problems += "${candidate.name}: $problem"
                     continue
                 }
+                if (!candidate.virtualDisplay) {
+                    checkScreen(allowLocked = false)
+                    backgroundSince.filterNotNull().first()
+                }
+                var prepared = false
                 try {
+                    candidate.prepare()
+                    prepared = true
                     candidate.capture().use { display = it.display }
                     candidate.report(null)
                     route = candidate
                     break
                 } catch (error: CancellationException) {
+                    if (prepared) runCatching { candidate.release() }
                     throw error
                 } catch (error: CaptureRejected) {
+                    if (prepared) runCatching { candidate.release() }
                     if (error.secure) throw SkydiveFailure("The current app protects its screen from capture.")
                     problems += "${candidate.name} refused screen capture."
-                } catch (_: Exception) {
-                    candidate.report("Screen capture failed.")
-                    problems += "${candidate.name} could not capture the screen."
+                } catch (error: Exception) {
+                    if (prepared) runCatching { candidate.release() }
+                    val detail = error.message?.takeIf { it.isNotBlank() } ?: "Screen capture failed."
+                    candidate.report(detail)
+                    problems += "${candidate.name}: $detail"
                 }
             }
             if (!::route.isInitialized) throw SkydiveFailure("Freefall could not read the screen. ${problems.joinToString(" ")}")
@@ -214,21 +235,30 @@ internal class AndroidSkydiveSession(
 
     override suspend fun stream(): Unit =
         withContext(Dispatchers.Default) {
-            val video = ScreenVideo(display, overlayPermissionGranted(app))
+            val video = ScreenVideo(display, !isVirtual && overlayPermissionGranted(app))
             val pauses =
-                launch(Dispatchers.Main.immediate) {
-                    backgroundSince.collect { background ->
-                        if (background == null) {
-                            peer.listen(false)
-                            frameFor = null
-                            hideOverlays()
+                if (isVirtual) {
+                    null
+                } else {
+                    launch(Dispatchers.Main.immediate) {
+                        backgroundSince.collect { background ->
+                            if (background == null) {
+                                peer.listen(false)
+                                frameFor = null
+                                hideOverlays()
+                            }
                         }
                     }
                 }
             var missedFrame = false
             try {
                 while (isActive) {
-                    val background = backgroundSince.value ?: backgroundSince.filterNotNull().first()
+                    val background =
+                        if (isVirtual) {
+                            virtualSince
+                        } else {
+                            backgroundSince.value ?: backgroundSince.filterNotNull().first()
+                        }
                     val generation = inputGeneration
                     val started = SystemClock.elapsedRealtime()
                     checkScreen()
@@ -253,7 +283,8 @@ internal class AndroidSkydiveSession(
                         currentCoroutineContext().ensureActive()
                         checkScreen()
                         if (it.display != display) throw SkydiveFailure("The display size changed. Start a new Freefall session.")
-                        if (backgroundSince.value == background && inputGeneration == generation) {
+                        val currentToken = if (isVirtual) virtualSince else backgroundSince.value
+                        if (currentToken == background && inputGeneration == generation) {
                             detail = video.send(it.bitmap, cursor, peer)
                             sentGeneration = generation
                             updateStream(background, started)
@@ -263,7 +294,7 @@ internal class AndroidSkydiveSession(
                     delay(period - (SystemClock.elapsedRealtime() - started))
                 }
             } finally {
-                pauses.cancel()
+                pauses?.cancel()
                 video.close()
             }
         }
@@ -292,13 +323,14 @@ internal class AndroidSkydiveSession(
         val warning = stats?.problem(problem == null, factory.screenLevel.hasSignal)
         if (!changed && streamProblem == warning) return
         withContext(Dispatchers.Main.immediate) {
-            if (backgroundSince.value != background) return@withContext
+            val currentToken = if (isVirtual) virtualSince else backgroundSince.value
+            if (currentToken != background) return@withContext
             frameFor = background
             streamProblem = warning
             peer.listen(problem == null)
             onMuteChanged(problem != null)
-            val shown = updateHud(listening = problem == null)
-            if (announceListening && (!shown || problem != null)) {
+            val shown = if (isVirtual) false else updateHud(listening = problem == null)
+            if (announceListening && (!shown || problem != null) && !isVirtual) {
                 val cue = problem ?: "Freefall is listening. Read replies in Freefall or its notification."
                 Toast.makeText(app, cue, Toast.LENGTH_LONG).show()
             }
@@ -492,6 +524,7 @@ internal class AndroidSkydiveSession(
         }
         withContext(Dispatchers.Default) {
             if (::peer.isInitialized) peer.close()
+            if (::route.isInitialized) runCatching { route.release() }
         }
     }
 }

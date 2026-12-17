@@ -22,6 +22,7 @@ data class SettingsSnapshot(
     val liveMic: Boolean = true,
     val effort: String = "low",
     val backends: List<String> = listOf("shizuku", "portal"),
+    val virtualDisplay: Boolean = false,
     val portalPort: Int = 8080,
     val hasPortalToken: Boolean = false,
     val floatingPill: Boolean = true,
@@ -57,6 +58,11 @@ class FreefallSettings(
         val clean = backends.filter { it == "shizuku" || it == "portal" }.distinct().ifEmpty { listOf("shizuku", "portal") }
         prefs.edit { putString(KEY_BACKENDS, clean.joinToString(",")) }
         mutable.value = mutable.value.copy(backends = clean)
+    }
+
+    fun setVirtualDisplay(enabled: Boolean) {
+        prefs.edit { putBoolean(KEY_VIRTUAL_DISPLAY, enabled) }
+        mutable.value = mutable.value.copy(virtualDisplay = enabled)
     }
 
     fun setPortalPort(port: Int) {
@@ -147,6 +153,7 @@ class FreefallSettings(
             liveMic = prefs.getBoolean(KEY_LIVE_MIC, true),
             effort = effort,
             backends = backends,
+            virtualDisplay = prefs.getBoolean(KEY_VIRTUAL_DISPLAY, false),
             portalPort = prefs.getInt(KEY_PORTAL_PORT, 8080).coerceIn(1, 65535),
             hasPortalToken = !portalToken().isNullOrBlank(),
             floatingPill = prefs.getBoolean(KEY_FLOATING_PILL, true),
@@ -164,6 +171,7 @@ class FreefallSettings(
         private const val KEY_LIVE_MIC = "live_mic"
         private const val KEY_EFFORT = "effort"
         private const val KEY_BACKENDS = "backends"
+        private const val KEY_VIRTUAL_DISPLAY = "virtual_display"
         private const val KEY_PORTAL_PORT = "portal_port"
         private const val KEY_FLOATING_PILL = "floating_pill"
         private const val KEY_REST_MODE = "rest_mode"

@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -39,6 +40,8 @@ interface FreefallServiceHost {
 
     fun wantsMicrophone(): Boolean
 
+    fun wantsWakeLock(): Boolean = false
+
     fun notificationSnapshot(): NotificationSnapshot
 
     fun onEndFromNotification()
@@ -53,6 +56,7 @@ class FreefallService : Service() {
     private var coverage = ServiceCoverage.NONE
     private var boundMicrophone = false
     private var lastContent: NotificationSnapshot? = null
+    private var wakeLock: PowerManager.WakeLock? = null
     private val host get() = application as? FreefallServiceHost
 
     private val ticker =
@@ -103,6 +107,7 @@ class FreefallService : Service() {
         }
         val content = currentHost.notificationSnapshot()
         val wantedMic = currentHost.wantsMicrophone()
+        syncWakeLock(currentHost.wantsWakeLock())
         if (wantedMic != boundMicrophone) {
             runCatching {
                 bind(buildNotification(content), coverage, wantedMic)
@@ -139,6 +144,7 @@ class FreefallService : Service() {
         }
         coverage = mode
         promotion.value = mode
+        syncWakeLock(host?.wantsWakeLock() == true)
         return true
     }
 
@@ -220,7 +226,28 @@ class FreefallService : Service() {
         return builder.build()
     }
 
+    private fun syncWakeLock(needed: Boolean) {
+        if (needed) {
+            if (wakeLock?.isHeld == true) return
+            val pm = getSystemService(PowerManager::class.java) ?: return
+            wakeLock =
+                pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
+                    setReferenceCounted(false)
+                    acquire(WAKE_LOCK_MAX_MILLIS)
+                }
+        } else {
+            releaseWakeLock()
+        }
+    }
+
+    private fun releaseWakeLock() {
+        val held = wakeLock ?: return
+        wakeLock = null
+        runCatching { if (held.isHeld) held.release() }
+    }
+
     private fun stopCoverage() {
+        releaseWakeLock()
         coverage = ServiceCoverage.NONE
         promotion.value = ServiceCoverage.NONE
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -228,6 +255,7 @@ class FreefallService : Service() {
     }
 
     override fun onDestroy() {
+        releaseWakeLock()
         handler.removeCallbacks(ticker)
         val unexpected = coverage != ServiceCoverage.NONE && host?.isSessionActive() == true
         coverage = ServiceCoverage.NONE
@@ -261,6 +289,8 @@ class FreefallService : Service() {
         private const val ACTION_END = "io.github.colonelpanic8.freefall.END"
         private const val ACTION_TOGGLE_MIC = "io.github.colonelpanic8.freefall.TOGGLE_MIC"
         private const val START_DENIED = "Android did not allow Freefall to keep running in the background."
+        private const val WAKE_LOCK_TAG = "freefall:virtual_display"
+        private const val WAKE_LOCK_MAX_MILLIS = 60L * 60L * 1000L
 
         @Volatile var microphoneRefused = false
             private set

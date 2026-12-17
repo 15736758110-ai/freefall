@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.app.UiAutomation
 import android.graphics.Bitmap
 import android.os.Binder
+import android.os.Build
 import android.os.HandlerThread
 import android.os.Looper
 import android.os.Process
@@ -36,12 +37,18 @@ class ShizukuControlUserService : IDeviceControl.Stub() {
 
     private var connection: Connection? = null
     private var pendingRelease: ScheduledFuture<*>? = null
+    private var virtualDisplay: ShizukuVirtualDisplay? = null
+    private var pendingVirtualRelease: ScheduledFuture<*>? = null
     private val reaper =
         Executors.newSingleThreadScheduledExecutor { runnable ->
             Thread(runnable, "freefall-device-control-idle").apply { isDaemon = true }
         }
 
     override fun destroy() {
+        synchronized(this) {
+            releaseVirtualDisplay()
+            release()
+        }
         exitProcess(0)
     }
 
@@ -67,6 +74,108 @@ class ShizukuControlUserService : IDeviceControl.Stub() {
             screenSize[1] = bitmap.height
             ScreenFrame.scaled(bitmap).bitmap
         }
+
+    @Synchronized
+    override fun openVirtualDisplay(
+        width: Int,
+        height: Int,
+        densityDpi: Int,
+        timeoutMillis: Long,
+    ): Int {
+        require(Process.myUid() == SHELL_UID) { "Device control must run as Android's shell user" }
+        if (Build.VERSION.SDK_INT < 33) throw IllegalArgumentException("Virtual display mode requires Android 13 or later.")
+        require(timeoutMillis in 1..MAX_TIMEOUT_MILLIS) { "Invalid timeout" }
+        pendingVirtualRelease?.cancel(false)
+        val identity = Binder.clearCallingIdentity()
+        return try {
+            releaseVirtualDisplay()
+            val created = ShizukuVirtualDisplay.open(width, height, densityDpi)
+            virtualDisplay = created
+            scheduleVirtualRelease()
+            created.displayId
+        } finally {
+            Binder.restoreCallingIdentity(identity)
+        }
+    }
+
+    @Synchronized
+    override fun closeVirtualDisplay() {
+        val identity = Binder.clearCallingIdentity()
+        try {
+            releaseVirtualDisplay()
+        } finally {
+            Binder.restoreCallingIdentity(identity)
+        }
+    }
+
+    @Synchronized
+    override fun virtualCommand(
+        method: String,
+        params: String,
+        timeoutMillis: Long,
+    ): String =
+        try {
+            if (Build.VERSION.SDK_INT < 33) throw IllegalArgumentException("Virtual display mode requires Android 13 or later.")
+            withVirtualDisplay(timeoutMillis) { display ->
+                display.runCommand(method, controlJson.parseToJsonElement(params).jsonObject)
+                buildJsonObject { put("ok", true) }
+            }
+        } catch (error: Exception) {
+            buildJsonObject {
+                put("ok", false)
+                put("reason", "error")
+                put("detail", "${error.javaClass.simpleName}: ${error.message.orEmpty()}".take(MAX_DETAIL_CHARS))
+            }
+        }.toString()
+
+    @Synchronized
+    override fun virtualVideoFrame(
+        screenSize: IntArray,
+        timeoutMillis: Long,
+    ): Bitmap {
+        if (Build.VERSION.SDK_INT < 33) throw IllegalArgumentException("Virtual display mode requires Android 13 or later.")
+        return withVirtualDisplay(timeoutMillis) { display ->
+            val bitmap = display.captureFrame(timeoutMillis)
+            screenSize[0] = bitmap.width
+            screenSize[1] = bitmap.height
+            ScreenFrame.scaled(bitmap).bitmap
+        }
+    }
+
+    private fun <T> withVirtualDisplay(
+        timeoutMillis: Long,
+        block: (ShizukuVirtualDisplay) -> T,
+    ): T {
+        require(Process.myUid() == SHELL_UID) { "Device control must run as Android's shell user" }
+        if (Build.VERSION.SDK_INT < 33) throw IllegalArgumentException("Virtual display mode requires Android 13 or later.")
+        require(timeoutMillis in 1..MAX_TIMEOUT_MILLIS) { "Invalid timeout" }
+        pendingVirtualRelease?.cancel(false)
+        val identity = Binder.clearCallingIdentity()
+        try {
+            val active = virtualDisplay ?: error("No virtual display is active")
+            return block(active)
+        } finally {
+            Binder.restoreCallingIdentity(identity)
+            if (virtualDisplay != null) scheduleVirtualRelease()
+        }
+    }
+
+    private fun scheduleVirtualRelease() {
+        pendingVirtualRelease?.cancel(false)
+        pendingVirtualRelease =
+            reaper.schedule({ synchronized(this) { releaseVirtualDisplay() } }, VIRTUAL_IDLE_MILLIS, TimeUnit.MILLISECONDS)
+    }
+
+    private fun releaseVirtualDisplay() {
+        pendingVirtualRelease?.cancel(false)
+        pendingVirtualRelease = null
+        val current = virtualDisplay ?: return
+        virtualDisplay = null
+        if (Build.VERSION.SDK_INT >= 33) {
+            runCatching { current.close() }
+                .onFailure { Log.w(TAG, "Virtual display did not close cleanly", it) }
+        }
+    }
 
     private fun session(
         timeoutMillis: Long,
@@ -149,6 +258,7 @@ class ShizukuControlUserService : IDeviceControl.Stub() {
         const val MAX_TIMEOUT_MILLIS = 30_000L
         const val MAX_DETAIL_CHARS = 300
         const val IDLE_MILLIS = 20_000L
+        const val VIRTUAL_IDLE_MILLIS = 60_000L
         const val FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES = 0x1
     }
 }

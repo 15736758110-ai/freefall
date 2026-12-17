@@ -53,10 +53,16 @@ object SkydivePrompts {
             "@ff zoom out x,y = pinch to zoom out centered at image pixels x,y\n" +
             "Optionally append small or large for a smaller or larger zoom (for example: @ff zoom in 320,540 large)."
 
+    const val LIVE_VIRTUAL_DISPLAY =
+        "You are operating an offscreen virtual display on the user's Android phone with access to " +
+            "their apps. The taskbar at the bottom has an app drawer button on the left; tap it or " +
+            "press Home to open apps."
+
     fun context(
         display: SkydiveDisplay,
         replies: SkydiveSignaling.Replies,
         supportsPinch: Boolean,
+        virtualDisplay: Boolean = false,
     ): String {
         val base =
             LIVE_BASE
@@ -75,10 +81,11 @@ object SkydivePrompts {
             } else {
                 replies.instruction
             }
-        return if (supportsPinch) {
-            "$base\n$replyInstruction\n$LIVE_PINCH"
-        } else {
-            "$base\n$replyInstruction"
-        }
+        return buildList {
+            add(base)
+            if (virtualDisplay) add(LIVE_VIRTUAL_DISPLAY)
+            add(replyInstruction)
+            if (supportsPinch) add(LIVE_PINCH)
+        }.joinToString("\n")
     }
 }

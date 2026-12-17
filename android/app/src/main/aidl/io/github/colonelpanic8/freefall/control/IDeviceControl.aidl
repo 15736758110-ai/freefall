@@ -11,4 +11,12 @@ interface IDeviceControl {
     String command(String method, String params, long timeoutMillis) = 1;
     /** Scaled screen pixels plus the unscaled physical dimensions of that same capture. */
     Bitmap videoFrame(out int[] screenSize, long timeoutMillis) = 2;
+    /** Open an offscreen virtual display (returns displayId > 0 or throws). */
+    int openVirtualDisplay(int width, int height, int densityDpi, long timeoutMillis) = 3;
+    /** Close the active virtual display and restore display power if needed. */
+    void closeVirtualDisplay() = 4;
+    /** One Portal-shaped primitive command targeted at the active virtual display. */
+    String virtualCommand(String method, String params, long timeoutMillis) = 5;
+    /** Scaled virtual display pixels plus the unscaled virtual dimensions of that capture. */
+    Bitmap virtualVideoFrame(out int[] screenSize, long timeoutMillis) = 6;
 }

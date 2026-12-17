@@ -43,6 +43,7 @@ import okhttp3.OkHttpClient
 
 data class SessionUiState(
     val active: Boolean = false,
+    val virtualDisplay: Boolean = false,
     val phase: SessionPhase = SessionPhase.CONNECTING,
     val statusLine: String = "",
     val latestReply: String? = null,
@@ -74,6 +75,7 @@ class FreefallController(
 
     val account: StateFlow<ChatGptAccount?> = accountStore.account
     val signInState: StateFlow<SignInState> = signInHelper.state
+    val virtualDisplaySupported: Boolean get() = shizukuHost != null && Build.VERSION.SDK_INT >= 33
 
     private var activeJob: Job? = null
     private var activeAgent: SkydiveAgent? = null
@@ -117,6 +119,7 @@ class FreefallController(
             val result = host.requestAccess()
             if (result == ShizukuControlHost.ALLOWED) {
                 routeErrors.remove("shizuku")
+                routeErrors.remove("shizuku-virtual")
                 mutableSession.value = mutableSession.value.copy(errorBanner = null)
             } else {
                 if (host.accessStatus() == ShizukuControlHost.ALLOWED) {
@@ -146,6 +149,7 @@ class FreefallController(
             val outcome = runCatching { host.restartHelper() }
             if (outcome.isSuccess) {
                 routeErrors.remove("shizuku")
+                routeErrors.remove("shizuku-virtual")
                 mutableSession.value = mutableSession.value.copy(errorBanner = null)
                 Toast.makeText(app, "Shizuku helper restarted.", Toast.LENGTH_SHORT).show()
             } else {
@@ -172,18 +176,20 @@ class FreefallController(
             if (clean.isNotEmpty()) {
                 runningAgent.sendFollowUp(clean)
             }
-            returnToSharedApp()
+            if (!mutableSession.value.virtualDisplay) returnToSharedApp()
             return
         }
         if (!accountStore.signedIn) {
             mutableSession.value = mutableSession.value.copy(errorBanner = "Sign in to ChatGPT before starting Freefall.")
             return
         }
+        val virtual = settings.current.virtualDisplay && virtualDisplaySupported
         mutableSession.value =
             SessionUiState(
                 active = true,
+                virtualDisplay = virtual,
                 phase = SessionPhase.CONNECTING,
-                statusLine = "Starting Freefall…",
+                statusLine = if (virtual) "Starting virtual display…" else "Starting Freefall…",
                 micMuted = !settings.current.liveMic || !hasMicPermission(),
             )
         activeJob =
@@ -197,11 +203,11 @@ class FreefallController(
                         )
                     return@launch
                 }
-                val session = createSession()
+                val session = createSession(virtual)
                 val agent = SkydiveAgent(session)
                 activeSession = session
                 activeAgent = agent
-                returnToSharedApp()
+                if (!virtual) returnToSharedApp()
                 try {
                     val result =
                         agent.run(clean) { progress ->
@@ -264,20 +270,25 @@ class FreefallController(
 
     fun wantsMicrophone(): Boolean = settings.current.liveMic && hasMicPermission() && mutableSession.value.active
 
+    fun wantsWakeLock(): Boolean = mutableSession.value.active && mutableSession.value.virtualDisplay
+
     fun notificationSnapshot(): NotificationSnapshot {
         val state = mutableSession.value
-        val paused = backgroundSince.value == null
+        val virtual = state.virtualDisplay
+        val paused = !virtual && backgroundSince.value == null
+        val suffix = if (virtual) "Virtual display" else "Freefall"
         val title =
             when {
                 paused -> "Paused · open in Freefall"
-                state.phase == SessionPhase.CONNECTING -> "Connecting · Freefall"
-                state.phase == SessionPhase.ACTING -> "Acting · Freefall"
-                state.micMuted -> "Mic off · Freefall"
-                else -> "Listening · Freefall"
+                state.phase == SessionPhase.CONNECTING -> "Connecting · $suffix"
+                state.phase == SessionPhase.ACTING -> "Acting · $suffix"
+                state.micMuted -> "Mic off · $suffix"
+                else -> "Listening · $suffix"
             }
         val details =
             when {
                 paused -> state.latestReply ?: "Sharing paused while Freefall is open."
+                virtual -> state.latestReply ?: state.statusLine.ifBlank { "Operating apps on a virtual display." }
                 else -> state.latestReply ?: state.statusLine.ifBlank { "Sharing your screen with Skydive." }
             }
         return NotificationSnapshot(
@@ -300,25 +311,55 @@ class FreefallController(
             else -> null
         }
 
-    private fun createSession(): AndroidSkydiveSession {
+    private fun createSession(virtual: Boolean): AndroidSkydiveSession {
         val current = settings.current
         val routes =
-            current.backends.mapNotNull { name ->
-                val report: (String?) -> Unit = { err ->
-                    if (err == null) routeErrors.remove(name) else routeErrors[name] = err
-                }
-                if (name == "portal") {
-                    ScreenRoute(name, portalClient(), ::portalProblem, report)
+            if (virtual) {
+                val host = shizukuHost
+                if (host != null) {
+                    val report: (String?) -> Unit = { err ->
+                        if (err == null) routeErrors.remove("shizuku-virtual") else routeErrors["shizuku-virtual"] = err
+                    }
+                    listOf(
+                        ScreenRoute(
+                            name = "shizuku-virtual",
+                            transport = host.asVirtualTransport(),
+                            problem = host::unavailableReason,
+                            report = report,
+                            capture = host::virtualVideoFrame,
+                            supportsPinch = true,
+                            virtualDisplay = true,
+                            prepare = { host.openVirtualDisplay() },
+                            release = host::closeVirtualDisplay,
+                        ),
+                    )
                 } else {
-                    val host = shizukuHost ?: return@mapNotNull null
-                    ScreenRoute(name, host.asTransport(), host::unavailableReason, report, host::videoFrame, supportsPinch = true)
+                    emptyList()
+                }
+            } else {
+                current.backends.mapNotNull { name ->
+                    val report: (String?) -> Unit = { err ->
+                        if (err == null) routeErrors.remove(name) else routeErrors[name] = err
+                    }
+                    if (name == "portal") {
+                        ScreenRoute(name, portalClient(), ::portalProblem, report)
+                    } else {
+                        val host = shizukuHost ?: return@mapNotNull null
+                        ScreenRoute(name, host.asTransport(), host::unavailableReason, report, host::videoFrame, supportsPinch = true)
+                    }
                 }
             }
         val signaling =
             SkydiveSignaling(
                 access = SubscriptionAccess(accountStore),
                 effort = current.effort,
-                replies = if (overlayPermissionGranted(app)) SkydiveSignaling.Replies.OVERLAY else SkydiveSignaling.Replies.IN_APP,
+                replies =
+                    if (!virtual && overlayPermissionGranted(app)) {
+                        SkydiveSignaling.Replies.OVERLAY
+                    } else {
+                        SkydiveSignaling.Replies.IN_APP
+                    },
+                virtualDisplay = virtual,
             )
         return AndroidSkydiveSession(
             context = app,
@@ -372,7 +413,8 @@ class FreefallController(
             return ScreenRouteStatus("shizuku", "Shizuku", ScreenRouteStatus.Health.SETUP_NEEDED, "Requires Android 11 or later.")
         }
         val status = host.accessStatus()
-        val lastErr = routeErrors["shizuku"]
+        val errorKey = if (settings.current.virtualDisplay && virtualDisplaySupported) "shizuku-virtual" else "shizuku"
+        val lastErr = routeErrors[errorKey]
         return when {
             status != ShizukuControlHost.ALLOWED -> {
                 ScreenRouteStatus("shizuku", "Shizuku", ScreenRouteStatus.Health.SETUP_NEEDED, status)

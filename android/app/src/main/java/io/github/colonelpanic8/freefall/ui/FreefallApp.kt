@@ -90,6 +90,7 @@ internal fun FreefallApp(
     screenControl: ScreenControlStatus,
     canDrawOverlay: Boolean,
     shizukuSupported: Boolean,
+    virtualDisplaySupported: Boolean,
     settingsOpen: Boolean,
     onOpenSettings: () -> Unit,
     onCloseSettings: () -> Unit,
@@ -104,6 +105,7 @@ internal fun FreefallApp(
     onLiveMicChange: (Boolean) -> Unit,
     onEffortChange: (String) -> Unit,
     onPreferredRouteChange: (String) -> Unit,
+    onVirtualDisplayChange: (Boolean) -> Unit,
     onFloatingPillChange: (Boolean) -> Unit,
     onRestModeChange: (OverlayRestMode) -> Unit,
     onTapFeedbackChange: (Boolean) -> Unit,
@@ -164,6 +166,7 @@ internal fun FreefallApp(
                             screenControl = screenControl,
                             canDrawOverlay = canDrawOverlay,
                             shizukuSupported = shizukuSupported,
+                            virtualDisplaySupported = virtualDisplaySupported,
                             lastReply = session.latestReply,
                             lastSummary = session.lastResult?.summary,
                             onStartSignIn = onStartSignIn,
@@ -198,14 +201,16 @@ internal fun FreefallApp(
                                 Spacer(Modifier.width(8.dp))
                                 Text("End Freefall", style = MaterialTheme.typography.labelLarge)
                             }
-                            Button(
-                                onClick = onResume,
-                                modifier = Modifier.weight(1f).heightIn(min = 52.dp),
-                                shape = CircleShape,
-                            ) {
-                                Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Resume", style = MaterialTheme.typography.labelLarge)
+                            if (!session.virtualDisplay) {
+                                Button(
+                                    onClick = onResume,
+                                    modifier = Modifier.weight(1f).heightIn(min = 52.dp),
+                                    shape = CircleShape,
+                                ) {
+                                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Resume", style = MaterialTheme.typography.labelLarge)
+                                }
                             }
                         }
                     } else if (ready) {
@@ -249,9 +254,11 @@ internal fun FreefallApp(
             screenControl = screenControl,
             canDrawOverlay = canDrawOverlay,
             shizukuSupported = shizukuSupported,
+            virtualDisplaySupported = virtualDisplaySupported,
             onDismiss = onCloseSettings,
             onEffortChange = onEffortChange,
             onPreferredRouteChange = onPreferredRouteChange,
+            onVirtualDisplayChange = onVirtualDisplayChange,
             onRequestShizuku = onRequestShizuku,
             onOpenShizuku = onOpenShizuku,
             onRestartShizuku = onRestartShizuku,
@@ -289,9 +296,15 @@ private fun FreefallTopBar(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             if (session.active) {
+                val activeVirtual = session.virtualDisplay && session.phase != SessionPhase.CONNECTING
                 Surface(
                     shape = CircleShape,
-                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    color =
+                        if (activeVirtual) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.tertiaryContainer
+                        },
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 ) {
                     Row(
@@ -301,12 +314,22 @@ private fun FreefallTopBar(
                     ) {
                         LeadGlyph(
                             kind = if (session.phase == SessionPhase.CONNECTING) LeadGlyphKind.SPINNER else LeadGlyphKind.FILLED,
-                            color = extra.amber,
+                            color = if (activeVirtual) MaterialTheme.colorScheme.primary else extra.amber,
                         )
                         Text(
-                            text = if (session.phase == SessionPhase.CONNECTING) "Connecting" else "Paused",
+                            text =
+                                when {
+                                    session.phase == SessionPhase.CONNECTING -> "Connecting"
+                                    session.virtualDisplay -> "Virtual"
+                                    else -> "Paused"
+                                },
                             style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            color =
+                                if (activeVirtual) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onTertiaryContainer
+                                },
                         )
                     }
                 }
@@ -333,6 +356,7 @@ private fun ReadyAndSetupContent(
     screenControl: ScreenControlStatus,
     canDrawOverlay: Boolean,
     shizukuSupported: Boolean,
+    virtualDisplaySupported: Boolean,
     lastReply: String?,
     lastSummary: String?,
     onStartSignIn: () -> Unit,
@@ -375,6 +399,14 @@ private fun ReadyAndSetupContent(
                 if (!canDrawOverlay && Build.VERSION.SDK_INT >= 26) context.openOverlayPermissionSettings() else onOpenSettings()
             },
         )
+        if (virtualDisplaySupported && settings.virtualDisplay) {
+            StatusChip(
+                label = "Virtual display",
+                active = true,
+                accent = colors.primary,
+                onClick = onOpenSettings,
+            )
+        }
     }
 
     // Account sign-in flow when not signed in
@@ -655,15 +687,30 @@ private fun ActiveSessionContent(session: SessionUiState) {
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Text(
-                text = if (session.phase == SessionPhase.CONNECTING) "Connecting…" else "Sharing paused",
+                text =
+                    when {
+                        session.phase == SessionPhase.CONNECTING -> "Connecting…"
+                        session.virtualDisplay -> "Virtual display active"
+                        else -> "Sharing paused"
+                    },
                 style = MaterialTheme.typography.headlineSmall,
             )
             Text(
                 text =
-                    if (session.phase == SessionPhase.CONNECTING) {
-                        session.statusLine.ifBlank { "Connecting to OpenAI Skydive…" }
-                    } else {
-                        "Skydive can't see your screen or hear you while Freefall is open. Tap Resume or send a follow-up to return to your app."
+                    when {
+                        session.phase == SessionPhase.CONNECTING -> {
+                            session.statusLine.ifBlank { "Connecting to OpenAI Skydive…" }
+                        }
+
+                        session.virtualDisplay -> {
+                            session.statusLine.ifBlank {
+                                "Skydive is operating an offscreen virtual display with your apps. You can stay here, switch apps, or lock your phone."
+                            }
+                        }
+
+                        else -> {
+                            "Skydive can't see your screen or hear you while Freefall is open. Tap Resume or send a follow-up to return to your app."
+                        }
                     },
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.onSurfaceVariant,

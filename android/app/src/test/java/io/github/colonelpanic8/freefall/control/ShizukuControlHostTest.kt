@@ -148,6 +148,30 @@ class ShizukuControlHostTest {
             assertEquals(ShizukuControlHost.ALLOWED, host.requestAccess())
         }
 
+    @Test
+    fun `virtual display lifecycle delegates open, command, and close to Shizuku helper`() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val bridge = FakeShizukuBridge(installed = true, binderAlive = true, granted = true)
+            val fake = FakeDeviceControl()
+            val host =
+                ShizukuControlHost(
+                    bridge = bridge,
+                    mainDispatcher = dispatcher,
+                    foregroundSurfaceOverride = { true },
+                )
+            bridge.onBind = { host.onHelperConnected(fake) }
+
+            assertEquals(7, host.openVirtualDisplay(720, 1600, 320))
+            assertEquals(Triple(720, 1600, 320), fake.openedVirtualDisplay)
+
+            host.asVirtualTransport().command(ScreenPrimitives.tap(ScreenPoint(120, 240)))
+            assertEquals(listOf("tap"), fake.virtualCommands)
+
+            host.closeVirtualDisplay()
+            assertEquals(1, fake.closeVirtualDisplayCalls)
+        }
+
     private class FakeShizukuBridge(
         var installed: Boolean = true,
         var binderAlive: Boolean = true,
@@ -207,6 +231,10 @@ class ShizukuControlHostTest {
     }
 
     private class FakeDeviceControl : IDeviceControl {
+        var openedVirtualDisplay: Triple<Int, Int, Int>? = null
+        var closeVirtualDisplayCalls = 0
+        val virtualCommands = mutableListOf<String>()
+
         override fun asBinder(): IBinder? = null
 
         override fun destroy() = Unit
@@ -218,6 +246,34 @@ class ShizukuControlHostTest {
         ): String = """{"ok":true}"""
 
         override fun videoFrame(
+            screenSize: IntArray?,
+            timeoutMillis: Long,
+        ): Bitmap? = null
+
+        override fun openVirtualDisplay(
+            width: Int,
+            height: Int,
+            densityDpi: Int,
+            timeoutMillis: Long,
+        ): Int {
+            openedVirtualDisplay = Triple(width, height, densityDpi)
+            return 7
+        }
+
+        override fun closeVirtualDisplay() {
+            closeVirtualDisplayCalls++
+        }
+
+        override fun virtualCommand(
+            method: String?,
+            params: String?,
+            timeoutMillis: Long,
+        ): String {
+            if (method != null) virtualCommands += method
+            return """{"ok":true}"""
+        }
+
+        override fun virtualVideoFrame(
             screenSize: IntArray?,
             timeoutMillis: Long,
         ): Bitmap? = null
