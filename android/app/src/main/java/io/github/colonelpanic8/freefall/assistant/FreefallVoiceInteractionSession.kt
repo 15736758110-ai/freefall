@@ -225,11 +225,14 @@ internal class AssistantCard(
         return root
     }
 
-    fun show(fromKeyguard: Boolean = false) {
+    fun show(
+        fromKeyguard: Boolean = false,
+        headset: HeadsetRequest? = null,
+    ) {
         dismiss()
         setupMessage = null
         val locked = fromKeyguard || keyguard?.isKeyguardLocked == true || keyguard?.isDeviceLocked == true || power?.isInteractive == false
-        when (val result = controller.startFromAssistant(locked)) {
+        when (val result = controller.startFromAssistant(locked, headset)) {
             is AssistantLaunchResult.Started -> {
                 if (!locked && !result.virtualDisplay && !result.assistantMode) {
                     hide()

@@ -75,6 +75,19 @@
             </intent-filter>
         </activity>
 
+        <!-- Bluetooth sends VOICE_COMMAND independently of the digital assistant role. -->
+        <activity-alias
+            android:name=".assistant.HeadsetAssistantActivity"
+            android:targetActivity=".assistant.AssistantActivity"
+            android:exported="true"
+            android:permission="android.permission.BLUETOOTH_PRIVILEGED">
+            <intent-filter>
+                <action android:name="android.intent.action.VOICE_COMMAND" />
+                <action android:name="android.speech.action.VOICE_SEARCH_HANDS_FREE" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity-alias>
+
         <activity
             android:name=".notifications.VirtualNotificationsActivity"
             android:excludeFromRecents="true"

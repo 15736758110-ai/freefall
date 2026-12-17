@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.speech.RecognizerIntent
 import android.view.WindowManager
 
 /** A separate task keeps the app, its settings and its preview behind the keyguard. */
@@ -35,7 +36,12 @@ class AssistantActivity : Activity() {
         if (restoring) {
             card.observe()
         } else {
-            card.show(intent.getBooleanExtra(EXTRA_FROM_KEYGUARD, false))
+            card.show(
+                fromKeyguard =
+                    intent.getBooleanExtra(EXTRA_FROM_KEYGUARD, false) ||
+                        intent.getBooleanExtra(RecognizerIntent.EXTRA_SECURE, false),
+                headset = HeadsetRequest.from(intent),
+            )
         }
     }
 

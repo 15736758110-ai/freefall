@@ -13,6 +13,7 @@ import android.widget.Toast
 import androidx.core.content.ContextCompat
 import io.github.colonelpanic8.freefall.assistant.AssistantCuePlayer
 import io.github.colonelpanic8.freefall.assistant.AssistantCueTracker
+import io.github.colonelpanic8.freefall.assistant.HeadsetRequest
 import io.github.colonelpanic8.freefall.auth.ChatGptAccount
 import io.github.colonelpanic8.freefall.auth.ChatGptAccountStore
 import io.github.colonelpanic8.freefall.auth.ChatGptSignIn
@@ -67,6 +68,7 @@ internal data class SessionProfile(
     val virtualDisplay: Boolean,
     val forceLiveMic: Boolean,
     val forceTts: Boolean,
+    val headset: HeadsetRequest? = null,
 )
 
 sealed interface AssistantLaunchResult {
@@ -115,8 +117,15 @@ private class SessionAttempt(
     var agent: SkydiveAgent? = null
     var session: AndroidSkydiveSession? = null
     var muted = false
+    var releaseHeadset: (() -> Unit)? = null
     val followUps = mutableListOf<String>()
     lateinit var job: Job
+
+    fun clearHeadsetRoute() {
+        val release = releaseHeadset ?: return
+        releaseHeadset = null
+        release()
+    }
 }
 
 class FreefallController(
@@ -352,6 +361,7 @@ class FreefallController(
                         throw SkydiveFailure("Android did not allow microphone access. Open Freefall and check the microphone permission.")
                     }
                     if (!owns(attempt)) return@launch
+                    attempt.releaseHeadset = profile.headset?.select(app)
                     val session = createSession(attempt, budget)
                     val agent = SkydiveAgent(session)
                     attempt.session = session
@@ -405,6 +415,7 @@ class FreefallController(
                     }
                 } finally {
                     watchdog.cancel()
+                    attempt.clearHeadsetRoute()
                     if (current === attempt) {
                         current = null
                         mutableSession.value = mutableSession.value.copy(lifecycle = SessionLifecycle.IDLE, speaking = false)
@@ -426,6 +437,7 @@ class FreefallController(
         mutableVirtualPreview.value = null
         attempt.agent?.cancel() ?: attempt.job.cancel()
         attempt.session?.deactivate()
+        attempt.clearHeadsetRoute()
         FreefallService.stop(app, attempt.id)
     }
 
@@ -459,7 +471,10 @@ class FreefallController(
     fun allowsVirtualNotifications(displayId: Int): Boolean =
         mutableSession.value.active && isSessionDisplay(displayId) && lockedOperationAllowed()
 
-    fun startFromAssistant(fromKeyguard: Boolean): AssistantLaunchResult {
+    internal fun startFromAssistant(
+        fromKeyguard: Boolean,
+        headset: HeadsetRequest?,
+    ): AssistantLaunchResult {
         val locked = fromKeyguard || keyguard.isKeyguardLocked || keyguard.isDeviceLocked || !power.isInteractive
         if (locked && !settings.current.allowLockedAssistant) return AssistantLaunchResult.NeedsSetup(LOCKED_SETUP)
         if (mutableSession.value.active) return AssistantLaunchResult.AlreadyActive
@@ -497,6 +512,7 @@ class FreefallController(
                 virtualDisplay = useVirtual,
                 forceLiveMic = handsFree,
                 forceTts = handsFree,
+                headset = headset,
             )
         startSession(cleanPrompt = "", profile = profile, returnToSharedApp = {})
         return AssistantLaunchResult.Started(virtualDisplay = useVirtual, assistantMode = handsFree)

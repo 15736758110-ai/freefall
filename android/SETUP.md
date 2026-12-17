@@ -52,6 +52,19 @@ On 0.12.4 and later, listen for a rising chime when the assistant becomes ready
 and a falling chime when the session ends. The on-screen status also works when
 audio is muted.
 
+## Use the headphone button
+
+From 0.12.6, Freefall handles Bluetooth voice commands. Android can remember
+the headphone button separately from the Power gesture. With the phone
+unlocked, hold the headset's assistant button. If Android asks which app to
+use, select **Freefall** and tap **Always**. This starts a live session.
+Wait for **Listening**, check the microphone and spoken reply, then tap
+**End**. The same **Allow use while locked** setting applies to both shortcuts.
+
+If another app opens without a prompt, clear that app's saved default for this
+action in Android's app settings and try again. Some accessories use their
+own assistant instead of sending a voice command to Android.
+
 ## Start Shizuku without a computer
 
 On a trusted Wi-Fi network, enable Developer options by tapping **Build number**
@@ -218,6 +231,8 @@ alone does not prove a live connection to Shizuku.
 
 ```bash
 freefall_adb shell cmd role get-role-holders android.app.role.ASSISTANT
+freefall_adb shell cmd package query-activities --brief -a android.intent.action.VOICE_COMMAND
+freefall_adb shell cmd package resolve-activity --brief -a android.intent.action.VOICE_COMMAND
 freefall_adb shell settings get secure voice_interaction_service
 freefall_adb shell dumpsys voiceinteraction |
   grep -E 'mComponent=|mBound=true mService=|mShown='
@@ -231,7 +246,11 @@ freefall_adb shell dumpsys deviceidle whitelist | grep -F ",$pkg,"
 ```
 
 The role should name the release package and the service should end in
-`.assistant.FreefallVoiceInteractionService`. Allow a few seconds to rebind
+`.assistant.FreefallVoiceInteractionService`. For Bluetooth, the query should
+list Freefall's `.assistant.HeadsetAssistantActivity`. If resolution returns
+`ResolverActivity`, use the [headphone button](#use-the-headphone-button) to
+choose the app. Querying is safe while idle. Starting the intent or saving
+**Always** can turn on the mic. Allow a few seconds to rebind
 after installation. An empty battery match is normal without the optional
 exemption. For a live test, agree on a time to use the mic, note the start time
 and use the real gesture. On a Pixel configured with
