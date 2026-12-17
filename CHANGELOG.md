@@ -2,6 +2,20 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.12.3]
+
+### Changed
+- Android locked use and automatic notification summaries are separate opt-ins in Settings → Voice assistant. Anyone who invokes Freefall while locked can use your apps and hear replies.
+- Interrupt opens a fresh conversation on the same display, drops queued commands and preserves mute.
+
+### Fixed
+- Android voice startup has a 20-second deadline and checks microphone access. Freefall no longer powers off physical panels.
+- Freefall waits for a usable WebRTC address when Android reports that network discovery finished too early.
+- The assistant handles the keyguard launch callback, reports setup problems and keeps its controls accessible on narrow screens.
+- Stale display requests, callbacks and cached frames can no longer take over a new session or satisfy a post-input frame check.
+- Headphone interruptions use the selected audio route. Speech failures and missing playback callbacks release the microphone gate.
+- Notification actions that require authentication are blocked while the phone is locked.
+
 ## [0.12.2]
 
 ### Added

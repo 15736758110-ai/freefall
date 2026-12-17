@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.12.3" date="2026-12-17">
+      <description>
+        <p>Improved Android voice assistant startup and interruption. Locked use and automatic notification sharing now require separate opt-ins. Freefall preserves microphone mute and leaves physical display power to Android.</p>
+      </description>
+    </release>
     <release version="0.12.2" date="2026-12-17">
       <description>
         <p>Improved Windows desktop reliability and performance: fixed shifted chords, non-Latin shortcuts, punctuation holds, positional scroll, modifier drags, UTF-8 local speech, and 24/32-bit WASAPI output formats; added native raw frame capture, display-change tracking, and --list-displays.</p>

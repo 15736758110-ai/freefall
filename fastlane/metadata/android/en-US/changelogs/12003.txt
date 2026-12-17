@@ -1,0 +1,4 @@
+* Changed: Android locked use and automatic notification summaries are separate opt-ins in Settings → Voice assistant. Anyone who invokes Freefall while locked can use your apps and hear replies.
+* Changed: Interrupt opens a fresh conversation on the same display, drops queued commands and preserves mute.
+* Fixed: Android voice startup has a 20-second deadline and checks microphone access. Freefall no longer powers off physical panels.
+* ...see CHANGELOG.md for the rest.

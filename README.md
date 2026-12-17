@@ -291,6 +291,15 @@ Windows releases statically link the MSVC runtime (`+crt-static`), so no separat
 - **Direct APK:** Download `freefall.apk` from the [latest GitHub Release](https://github.com/colonelpanic8/freefall/releases/latest).
 - Sign in with ChatGPT device-code login, grant **Shizuku** (or configure local Portal), and allow **Display over other apps**.
 
+#### Voice assistant on Android
+
+Open **Settings → Voice assistant** in Freefall. Check your ChatGPT sign-in, microphone permission and Shizuku status. Choose Freefall as the default digital assistant to use Android's assistant gesture. Hands-free mode uses the microphone, spoken replies and a separate display with your signed-in apps. It requires Android 13 or later and Shizuku. The display shares your app data.
+
+- **Allow use while locked** starts off, including after an upgrade. Anyone who can invoke Freefall can use your apps and hear replies without unlocking. Android may light the lock screen on phones where both displays share a power group. Freefall leaves physical panel power under Android's control.
+- **Share notification summaries** is a separate opt-in. With notification access, it includes up to ten recent notifications in the starting prompt for a virtual session. Opening the notification list also shows its contents to Skydive. Actions that require authentication are unavailable while locked.
+- **Interrupt** cuts off speech and pending actions. It opens a new Skydive conversation on the same display, preserving mute. A command already sent to Android can finish. Wait until **Listening** appears to speak again. **End** closes the session.
+- Android must deliver the gesture. After a reboot, unlock the phone once and restart Shizuku if needed. A battery exemption may help network recovery from sleep. Startup stops after 20 seconds if the required services or network remain unavailable.
+
 The [release workflow](.github/workflows/release.yml) publishes automatically whenever a push to `main` bumps the version in `Cargo.toml`, uploading all packages, `freefall.apk`, and `SHA256SUMS`.
 
 <details>
