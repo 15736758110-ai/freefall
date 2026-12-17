@@ -2,6 +2,11 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.12.1]
+
+### Fixed
+- Windows `computer.hold` and `computer.release` now accept the `character` field, track held keys so repeated holds and single-key releases work, keep `button` holds separate from arrow keys, and release held keys on errors and session reset.
+
 ## [0.12.0]
 
 ### Added
