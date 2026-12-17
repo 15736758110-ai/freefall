@@ -65,6 +65,8 @@ pub struct Windows {
     held_keys: Vec<EnigoKey>,
     #[cfg(test)]
     key_events: Option<Vec<(EnigoKey, Direction)>>,
+    #[cfg(test)]
+    fail_input: bool,
     pub modifiers: Vec<String>,
     pending_keys: Vec<EnigoKey>,
 }
@@ -79,6 +81,8 @@ impl Windows {
             held_keys: vec![],
             #[cfg(test)]
             key_events: None,
+            #[cfg(test)]
+            fail_input: false,
             modifiers: vec![],
             pending_keys: vec![],
         }
@@ -89,8 +93,11 @@ impl Windows {
         F: FnOnce(&mut Enigo) -> Result<()> + Send + 'static,
     {
         #[cfg(test)]
-        if self.key_events.is_some() {
-            return Ok(());
+        {
+            ensure!(!self.fail_input, "Injected Windows input failure");
+            if self.key_events.is_some() {
+                return Ok(());
+            }
         }
         let enigo = if let Some(existing) = &self.enigo {
             existing.clone()
@@ -490,6 +497,8 @@ impl Windows {
         for key in self.held_keys.clone().into_iter().rev() {
             result = result.and(self.key_edge(key, false).await);
         }
+        // A stale entry would turn the next hold of that key into a no-op.
+        self.held_keys.clear();
         result
     }
 
@@ -517,7 +526,6 @@ impl Windows {
         if let Err(e) = self.release_held_keys().await {
             eprintln!("[INPUT] Releasing keys: {e:#}");
         }
-        self.held_keys.clear();
         if let Some(enigo) = self.enigo.take() {
             let _ = tokio::task::spawn_blocking(move || drop(enigo)).await;
         }
@@ -701,6 +709,28 @@ mod tests {
             assert!(win.execute("computer.hold", &invalid).await.is_err());
             assert!(win.held_keys.is_empty());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_cleanup_does_not_leave_stale_held_keys() -> Result<()> {
+        let mut win = recording_input();
+        let hold = json!({"character": "a"});
+        win.fail_input = true;
+        assert!(win.execute("computer.hold", &hold).await.is_err());
+        assert!(win.held_keys.is_empty());
+        win.fail_input = false;
+        win.execute("computer.hold", &hold).await?;
+        let a = EnigoKey::Other(u32::from(b'A'));
+        assert_eq!(win.held_keys, [a]);
+        assert_eq!(
+            win.key_events.unwrap(),
+            [
+                (a, Direction::Press),
+                (a, Direction::Release),
+                (a, Direction::Press)
+            ]
+        );
         Ok(())
     }
 
