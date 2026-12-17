@@ -242,6 +242,20 @@ async fn exercise() -> Result<()> {
         }
         Ok(windows)
     };
+    // An unprefixed text1 inside a pen box belongs to the drawing. A later
+    // floating reply must leave its glyphs visible on the desktop.
+    live.execute(&json!({"type":"computer.ink","tool":"pen","size":4,
+        "points":["80,400","360,400","360,500","80,500","80,400"]}))
+        .await?;
+    live.execute(
+        &json!({"type":"computer.ink","tool":"text1","color":"white",
+        "points":["105,420"],"text":"Review"}),
+    )
+    .await?;
+    assert!(
+        replies()?.is_empty(),
+        "Diagram label was sent to the reply window"
+    );
     for point in ["2100,900", "815,344"] {
         live.execute(&json!({"type":"computer.ink","tool":"text1","points":[point],"size":60,"text":"This is a full reply. ".repeat(12)})).await?;
         let captions = replies()?;
@@ -258,6 +272,16 @@ async fn exercise() -> Result<()> {
         assert!(shape.rectangles.is_empty());
         assert_eq!(conn.get_input_focus()?.reply()?.focus, id);
     }
+    let interior = conn
+        .get_image(ImageFormat::Z_PIXMAP, root, 90, 410, 260, 80, u32::MAX)?
+        .reply()?;
+    assert!(
+        interior
+            .data
+            .chunks_exact(4)
+            .any(|p| p[..3].iter().all(|&c| c > 150)),
+        "Missing text inside the box after a reply"
+    );
     // Exercise the same wire events as a live session, without credentials.
     let read_caption = || -> Result<Vec<u8>> {
         let captions = replies()?;

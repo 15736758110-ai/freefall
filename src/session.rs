@@ -1249,6 +1249,13 @@ impl Session<'_> {
                             }
                             (Ok(false), None) if reply => {
                                 let text = cmd["text"].as_str().unwrap_or_default();
+                                // Keep X11 placement instructions out of the bar and speech.
+                                #[cfg(target_os = "linux")]
+                                let text = if self.opts.replies.is_some() {
+                                    ink::x11_caption_text(text)
+                                } else {
+                                    text
+                                };
                                 if self.opts.transport() == Transport::Rust {
                                     println!("[SKYDIVE TEXT] {}", marker_text(text));
                                 }

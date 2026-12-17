@@ -287,6 +287,75 @@ fn one_ink_canvas_clips_gaps_crosses_seams_and_keeps_labels_visible() -> Result<
 }
 
 #[test]
+fn diagram_labels_stay_in_their_boxes_while_replies_float() -> Result<()> {
+    let layout = Layout::resolve(&fixture(), &Monitors::All)?;
+    let mut ink = Ink::new(layout.screen.width, layout.screen.height);
+    // Video pixels on the portrait output. Draw all four boxes and an arrow
+    // before sending any text, so the last stroke isn't the label's target.
+    let nodes = [
+        (40, 144, "Plan"),
+        (235, 144, "@label Build"),
+        (235, 244, "Test\nchanges"),
+        (40, 244, "Review"),
+    ];
+    for (x, y, _) in nodes {
+        ink.apply(&json!({"type":"computer.ink","tool":"pen","size":4,
+            "points":[[x,y],"+114,+0","+0,+45","-114,+0","+0,-45"]}))?;
+    }
+    ink.apply(&json!({"type":"computer.ink","tool":"pen2",
+        "points":["173,166","219,166","209,158","219,166","209,174"]}))?;
+    let caption = |x, y, text: &str| {
+        json!({"type":"computer.ink","tool":"text1",
+        "color":"white","points":[[x,y]],"text":text})
+    };
+    for (x, y, text) in nodes {
+        assert_eq!(ink.caption(&caption(x + 12, y + 10, text), &layout)?, None);
+    }
+    for (x, y) in [(190, 166), (600, 170)] {
+        assert_eq!(ink.caption(&caption(x, y, "Done"), &layout)?, Some("Done"));
+    }
+    let image = layout.paint(&ink)?;
+    for (x, y, text) in nodes {
+        let (cx, cy) = layout.position(Cursor {
+            x: x + 57,
+            y: y + 22,
+        })?;
+        // Count bright glyph pixels inside the box, away from the outline.
+        let white = (cy - 30..cy + 30)
+            .flat_map(|row| (cx - 90..cx + 90).map(move |col| (col, row)))
+            .filter(|&(col, row)| image.pixel(col as u32, row as u32).unwrap().red() > 150)
+            .count();
+        assert!(white > 10, "No readable text in {text}");
+    }
+    ink.apply(&json!({"type":"annotations.clear"}))?;
+    assert!(ink.is_empty());
+    assert_eq!(
+        ink.caption(&caption(52, 154, "Done"), &layout)?,
+        Some("Done")
+    );
+    Ok(())
+}
+
+#[test]
+fn only_compact_text_inside_intact_boxes_becomes_ink() -> Result<()> {
+    let layout = Layout::resolve(&[output(1, "test", 0, 0, 1280, 720)], &Monitors::All)?;
+    let mut ink = Ink::new(layout.screen.width, layout.screen.height);
+    ink.apply(
+        &json!({"type":"pen","size":4,"points":["80,80","260,80","260,125","80,125","80,80"]}),
+    )?;
+    let long = "This is a conversation, not a label. ".repeat(8);
+    let reply = json!({"type":"text1","points":["100,95"],"text":long});
+    assert_eq!(ink.caption(&reply, &layout)?, Some(long.as_str()));
+    let label = json!({"type":"text1","points":["+5,+0"],"text":"Review"});
+    assert_eq!(ink.caption(&label, &layout)?, None);
+    // Erase the label and break the top edge. The old bounds should no
+    // longer capture a short reply at the same point.
+    assert!(ink.apply(&json!({"type":"eraser","size":105,"points":[[170,100]]}))?);
+    assert_eq!(ink.caption(&label, &layout)?, Some("Review"));
+    Ok(())
+}
+
+#[test]
 fn replies_survive_missing_points_and_gaps_and_callouts_stay_on_one_screen() -> Result<()> {
     let layout = Layout::resolve(&fixture(), &Monitors::All)?;
     let mut ink = Ink::new(layout.screen.width, layout.screen.height);
