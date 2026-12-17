@@ -14,10 +14,7 @@ use bytes::Bytes;
 use image::{RgbImage, codecs::jpeg::JpegEncoder};
 
 use super::capture::{ActionBanner, WindowsMonitorInfo};
-use crate::{
-    frame::{FrameEncoding, VideoFrame},
-    protocol::Screen,
-};
+use crate::frame::{FrameEncoding, VideoFrame};
 
 const MAX_CAPTURE_PIXELS: u64 = 64 * 1024 * 1024;
 const DXGI_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
@@ -562,61 +559,23 @@ impl FrameEncoder {
         Ok(&mut self.rgb)
     }
 
-    #[cfg(test)]
-    pub(crate) fn encode_bgra(
+    fn finish_frame(
         &mut self,
-        src_bgra: &[u8],
-        src_stride: usize,
-        src_w: u32,
-        src_h: u32,
-        screen: Screen,
-        banner: Option<&ActionBanner>,
-    ) -> Result<Vec<u8>> {
-        match self.encode_bgra_frame(
-            src_bgra,
-            src_stride,
-            src_w,
-            src_h,
-            screen,
-            banner,
-            FrameEncoding::Jpeg,
-        )? {
-            VideoFrame::Jpeg(bytes) => Ok(bytes.to_vec()),
-            VideoFrame::Raw { .. } => unreachable!("Jpeg encoding always returns VideoFrame::Jpeg"),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn encode_bgra_frame(
-        &mut self,
-        src_bgra: &[u8],
-        src_stride: usize,
-        src_w: u32,
-        src_h: u32,
-        screen: Screen,
         banner: Option<&ActionBanner>,
         encoding: FrameEncoding,
     ) -> Result<VideoFrame> {
-        let cap = self.last_jpeg_len.max(64 * 1024);
-        let rgb = self.resample_bgra_to_rgb(
-            src_bgra,
-            src_stride,
-            src_w,
-            src_h,
-            screen.width,
-            screen.height,
-        )?;
+        let rgb = &mut self.rgb;
         if let Some(banner) = banner {
             banner.blend_rgb(rgb);
         }
         match encoding {
             FrameEncoding::NativeRaw => VideoFrame::rgb24(
-                screen.width,
-                screen.height,
+                rgb.width(),
+                rgb.height(),
                 Bytes::copy_from_slice(rgb.as_raw()),
             ),
             FrameEncoding::Jpeg => {
-                let mut jpeg = Vec::with_capacity(cap);
+                let mut jpeg = Vec::with_capacity(self.last_jpeg_len.max(64 * 1024));
                 JpegEncoder::new_with_quality(&mut jpeg, 80).encode_image(rgb)?;
                 self.last_jpeg_len = jpeg.len();
                 Ok(VideoFrame::jpeg(jpeg))
@@ -718,7 +677,7 @@ mod platform {
         reconcile_monitor_target, restore_patch, select_dxgi_output,
     };
     use crate::{
-        backend::capture::{ActionBanner, Monitor, prepare_frame_from_rgba},
+        backend::capture::{ActionBanner, Monitor, resize_rgba_to_rgb},
         frame::{FrameEncoding, VideoFrame},
         protocol::Screen,
     };
@@ -1012,9 +971,7 @@ mod platform {
             &mut self,
             encoder: &mut FrameEncoder,
             screen: Screen,
-            banner: Option<&ActionBanner>,
-            encoding: FrameEncoding,
-        ) -> std::result::Result<CapturedFrame, DxgiError> {
+        ) -> std::result::Result<(u32, u32), DxgiError> {
             let max_attempts = if self.has_frame { 1 } else { 3 };
             let timeout_ms = if self.has_frame { 0 } else { 100 };
 
@@ -1174,19 +1131,23 @@ mod platform {
                 None
             };
 
-            let encoded = encoder
-                .encode_bgra_frame(&self.desktop_bgra, stride, w, h, screen, banner, encoding)
+            let resized = encoder
+                .resample_bgra_to_rgb(
+                    &self.desktop_bgra,
+                    stride,
+                    w,
+                    h,
+                    screen.width,
+                    screen.height,
+                )
                 .map_err(DxgiError::Transient);
 
             if let Some(rect) = saved {
                 restore_patch(&mut self.desktop_bgra, w, rect, &self.saved_patch);
             }
 
-            Ok(CapturedFrame {
-                frame: encoded?,
-                dimensions: (w, h),
-                offset: self.desktop_offset,
-            })
+            resized?;
+            Ok((w, h))
         }
     }
 
@@ -1357,9 +1318,7 @@ mod platform {
             target: MonitorTarget,
             encoder: &mut FrameEncoder,
             screen: Screen,
-            banner: Option<&ActionBanner>,
-            encoding: FrameEncoding,
-        ) -> Result<CapturedFrame> {
+        ) -> Result<()> {
             self.ensure_surface(target.dimensions)?;
             let (width, height) = target.dimensions;
             unsafe {
@@ -1403,20 +1362,15 @@ mod platform {
                 GdiFlush();
             }
             let bgra = unsafe { slice::from_raw_parts(self.bits, self.byte_len) };
-            let frame = encoder.encode_bgra_frame(
+            encoder.resample_bgra_to_rgb(
                 bgra,
                 width as usize * 4,
                 width,
                 height,
-                screen,
-                banner,
-                encoding,
+                screen.width,
+                screen.height,
             )?;
-            Ok(CapturedFrame {
-                frame,
-                dimensions: target.dimensions,
-                offset: target.offset,
-            })
+            Ok(())
         }
     }
 
@@ -1492,13 +1446,7 @@ mod platform {
             }
         }
 
-        fn try_dxgi(
-            &mut self,
-            screen: Screen,
-            banner: Option<&ActionBanner>,
-            encoding: FrameEncoding,
-            now: Instant,
-        ) -> Result<CapturedFrame> {
+        fn try_dxgi(&mut self, screen: Screen, now: Instant) -> Result<(u32, u32)> {
             if self.dxgi.is_none() {
                 match DxgiCapturer::open(self.target) {
                     Ok(capturer) => {
@@ -1524,12 +1472,12 @@ mod platform {
                 .dxgi
                 .as_mut()
                 .expect("DXGI capturer initialized")
-                .capture(&mut self.encoder, screen, banner, encoding);
+                .capture(&mut self.encoder, screen);
 
             match result {
-                Ok(frame) => {
+                Ok(dimensions) => {
                     self.dxgi_policy.on_success();
-                    Ok(frame)
+                    Ok(dimensions)
                 }
                 Err(DxgiError::AccessLost(_)) => {
                     self.dxgi = None;
@@ -1539,13 +1487,12 @@ mod platform {
                     match DxgiCapturer::open(self.target) {
                         Ok(mut reopened) => {
                             self.target.offset = reopened.desktop_offset;
-                            let retry =
-                                reopened.capture(&mut self.encoder, screen, banner, encoding);
+                            let retry = reopened.capture(&mut self.encoder, screen);
                             match retry {
-                                Ok(frame) => {
+                                Ok(dimensions) => {
                                     self.dxgi = Some(reopened);
                                     self.dxgi_policy.on_success();
-                                    Ok(frame)
+                                    Ok(dimensions)
                                 }
                                 Err(DxgiError::Permanent(e)) => {
                                     self.dxgi_policy.on_permanent_failure();
@@ -1582,12 +1529,7 @@ mod platform {
             }
         }
 
-        fn capture_xcap_fallback(
-            &mut self,
-            screen: Screen,
-            banner: Option<&ActionBanner>,
-            encoding: FrameEncoding,
-        ) -> Result<CapturedFrame> {
+        fn capture_xcap_fallback(&mut self, screen: Screen) -> Result<()> {
             let (cx, cy) = self.target.center();
             let id = self.target.id;
             let xcap_monitor = xcap::Monitor::from_point(cx, cy)
@@ -1610,12 +1552,8 @@ mod platform {
                 self.target.offset = (mx, my);
             }
             self.target.dimensions = dims;
-            let frame = prepare_frame_from_rgba(&image, screen, None, banner, encoding)?;
-            Ok(CapturedFrame {
-                frame,
-                dimensions: dims,
-                offset: self.target.offset,
-            })
+            self.encoder.rgb = resize_rgba_to_rgb(&image, screen)?;
+            Ok(())
         }
 
         pub(crate) fn capture_frame(
@@ -1624,15 +1562,61 @@ mod platform {
             banner: Option<&ActionBanner>,
             encoding: FrameEncoding,
         ) -> Result<CapturedFrame> {
+            self.capture_rgb(screen)?;
+            Ok(CapturedFrame {
+                frame: self.encoder.finish_frame(banner, encoding)?,
+                dimensions: self.target.dimensions,
+                offset: self.target.offset,
+            })
+        }
+
+        /// Tiles can have odd dimensions. Borrow their scaled RGB buffers
+        /// directly and encode only the final even-sized desktop.
+        pub(crate) fn capture_tile(
+            &mut self,
+            screen: Screen,
+            rect: (i32, i32, u32, u32),
+        ) -> Result<&image::RgbImage> {
+            let (x, y, w, h) = rect;
+            // A disconnected output must never be replaced with a duplicate of
+            // the primary display at the old monitor's pointer coordinates.
+            let (cx, cy) = (
+                x.saturating_add((w / 2) as i32),
+                y.saturating_add((h / 2) as i32),
+            );
+            let live = xcap::Monitor::from_point(cx, cy)?;
+            if let Some(name) = &self.device_name {
+                ensure!(
+                    live.name()?.eq_ignore_ascii_case(name),
+                    "Display {name} moved or disconnected"
+                );
+            }
+            if self.target.offset != (x, y) || self.target.dimensions != (w, h) {
+                self.dxgi = None;
+                self.target = MonitorTarget {
+                    id: live.id()?,
+                    offset: (x, y),
+                    dimensions: (w, h),
+                };
+                self.last_target_refresh = None;
+            }
+            self.capture_rgb(screen)?;
+            ensure!(
+                self.target.offset == (x, y) && self.target.dimensions == (w, h),
+                "Windows monitor layout changed"
+            );
+            Ok(&self.encoder.rgb)
+        }
+
+        fn capture_rgb(&mut self, screen: Screen) -> Result<()> {
             let now = Instant::now();
             let mut dxgi_err = None;
             if self.dxgi_policy.should_try_dxgi(now) {
-                match self.try_dxgi(screen, banner, encoding, now) {
-                    Ok(captured) => {
-                        self.target.dimensions = captured.dimensions;
-                        self.target.offset = captured.offset;
+                match self.try_dxgi(screen, now) {
+                    Ok(dimensions) => {
+                        self.target.dimensions = dimensions;
                         self.note_backend(ActiveBackend::Dxgi);
-                        return Ok(captured);
+                        return Ok(());
                     }
                     Err(e) => dxgi_err = Some(e),
                 }
@@ -1645,18 +1629,15 @@ mod platform {
                 self.refresh_target(now);
             }
 
-            match self
-                .gdi
-                .capture(self.target, &mut self.encoder, screen, banner, encoding)
-            {
-                Ok(frame) => {
+            match self.gdi.capture(self.target, &mut self.encoder, screen) {
+                Ok(()) => {
                     self.note_backend(ActiveBackend::Gdi);
-                    Ok(frame)
+                    Ok(())
                 }
-                Err(gdi_err) => match self.capture_xcap_fallback(screen, banner, encoding) {
-                    Ok(frame) => {
+                Err(gdi_err) => match self.capture_xcap_fallback(screen) {
+                    Ok(()) => {
                         self.note_backend(ActiveBackend::Xcap);
-                        Ok(frame)
+                        Ok(())
                     }
                     Err(xcap_err) => {
                         if let Some(dxgi_err) = dxgi_err {
@@ -2009,7 +1990,10 @@ mod tests {
         assert_eq!(same.get_pixel(10, 10).0, [240, 120, 20]);
 
         // Bilinear resized path preserves solid color and produces valid JPEG.
-        let jpeg = encoder.encode_bgra(&bgra, stride, src_w, src_h, screen, None)?;
+        encoder.resample_bgra_to_rgb(&bgra, stride, src_w, src_h, screen.width, screen.height)?;
+        let VideoFrame::Jpeg(jpeg) = encoder.finish_frame(None, FrameEncoding::Jpeg)? else {
+            panic!("Expected JPEG");
+        };
         assert!(jpeg.starts_with(&[0xff, 0xd8]));
         let decoded = image::load_from_memory(&jpeg)?.into_rgb8();
         assert_eq!(decoded.dimensions(), (screen.width, screen.height));
@@ -2065,15 +2049,8 @@ mod tests {
             *px = [30, 140, 250, 255]; // B=30, G=140, R=250
         }
 
-        let frame = encoder.encode_bgra_frame(
-            &bgra,
-            stride,
-            src_w,
-            src_h,
-            screen,
-            None,
-            FrameEncoding::NativeRaw,
-        )?;
+        encoder.resample_bgra_to_rgb(&bgra, stride, src_w, src_h, screen.width, screen.height)?;
+        let frame = encoder.finish_frame(None, FrameEncoding::NativeRaw)?;
         match frame {
             VideoFrame::Raw {
                 format: crate::frame::RawPixelFormat::Rgb24,

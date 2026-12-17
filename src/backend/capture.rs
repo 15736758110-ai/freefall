@@ -515,11 +515,39 @@ pub(crate) fn select_windows_monitors(
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct WindowsCaptureTarget {
-    pub(crate) id: u32,
-    pub(crate) device_name: String,
-    pub(crate) rect: Rect,
+struct WindowsCaptureTarget {
+    device_name: String,
+    #[cfg(windows)]
+    rect: Rect,
+    #[cfg(windows)]
+    capturer: Mutex<WinCapturer>,
+}
+
+impl WindowsCaptureTarget {
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    fn new(device_name: String, id: u32, rect: Rect) -> Self {
+        Self {
+            #[cfg(windows)]
+            capturer: Mutex::new(WinCapturer::new(
+                MonitorTarget {
+                    id,
+                    offset: (rect.0, rect.1),
+                    dimensions: (rect.2, rect.3),
+                },
+                Some(device_name.clone()),
+            )),
+            #[cfg(windows)]
+            rect,
+            device_name,
+        }
+    }
+
+    #[cfg(windows)]
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, WinCapturer>> {
+        self.capturer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Windows capture lock poisoned"))
+    }
 }
 
 #[derive(Clone)]
@@ -536,11 +564,9 @@ pub struct Monitor {
     /// Live virtual-desktop origin for single-monitor Windows capture after display changes.
     windows_offset: Option<Arc<RwLock<(i32, i32)>>>,
     /// Windows display targets (one for single-monitor, multiple for `--monitors all`).
-    pub(crate) windows_targets: Vec<WindowsCaptureTarget>,
+    windows_targets: Arc<[WindowsCaptureTarget]>,
     #[cfg(not(windows))]
     xcap: Option<xcap::Monitor>,
-    #[cfg(windows)]
-    win_capturer: Option<Arc<Mutex<WinCapturer>>>,
     #[cfg(target_os = "linux")]
     portal: Option<PortalCapture>,
     #[cfg(target_os = "linux")]
@@ -564,11 +590,9 @@ impl Monitor {
             },
             outputs: Vec::new(),
             windows_offset: None,
-            windows_targets: Vec::new(),
+            windows_targets: Arc::default(),
             #[cfg(not(windows))]
             xcap: None,
-            #[cfg(windows)]
-            win_capturer: None,
             #[cfg(target_os = "linux")]
             portal: None,
             #[cfg(target_os = "linux")]
@@ -590,7 +614,7 @@ impl Monitor {
             screen: opened.screen,
             outputs: Vec::new(),
             windows_offset: None,
-            windows_targets: Vec::new(),
+            windows_targets: Arc::default(),
             xcap: None,
             portal: Some(opened.capture.clone()),
             #[cfg(target_os = "linux")]
@@ -742,22 +766,13 @@ impl Monitor {
                 screen,
                 outputs: Vec::new(),
                 windows_offset: Some(Arc::new(RwLock::new((x, y)))),
-                windows_targets: vec![WindowsCaptureTarget {
-                    id: target.id,
-                    device_name: target.device_name.clone(),
-                    rect: target.rect,
-                }],
+                windows_targets: Arc::new([WindowsCaptureTarget::new(
+                    target.device_name.clone(),
+                    target.id,
+                    target.rect,
+                )]),
                 #[cfg(not(windows))]
                 xcap: None,
-                #[cfg(windows)]
-                win_capturer: Some(Arc::new(Mutex::new(WinCapturer::new(
-                    MonitorTarget {
-                        id: target.id,
-                        offset: (x, y),
-                        dimensions: (w, h),
-                    },
-                    Some(target.device_name.clone()),
-                )))),
                 #[cfg(target_os = "linux")]
                 portal: None,
                 #[cfg(target_os = "linux")]
@@ -800,11 +815,7 @@ impl Monitor {
             .collect();
         let windows_targets = selected
             .iter()
-            .map(|m| WindowsCaptureTarget {
-                id: m.id,
-                device_name: m.device_name.clone(),
-                rect: m.rect,
-            })
+            .map(|m| WindowsCaptureTarget::new(m.device_name.clone(), m.id, m.rect))
             .collect();
         Ok(Self {
             compositor: Compositor::Windows,
@@ -819,8 +830,6 @@ impl Monitor {
             windows_targets,
             #[cfg(not(windows))]
             xcap: None,
-            #[cfg(windows)]
-            win_capturer: None,
             #[cfg(target_os = "linux")]
             portal: None,
             #[cfg(target_os = "linux")]
@@ -894,24 +903,16 @@ impl Monitor {
             "[{tag}] {label} monitor {name}: {w}x{h} at {offset:?} -> {}x{}",
             screen.width, screen.height
         );
-        let windows_targets = if compositor == Compositor::Windows {
-            vec![WindowsCaptureTarget {
-                id: target.id().unwrap_or(0),
-                device_name: name.clone(),
-                rect: (offset.0, offset.1, w, h),
-            }]
-        } else {
-            Vec::new()
-        };
-        #[cfg(windows)]
-        let win_capturer = Some(Arc::new(Mutex::new(WinCapturer::new(
-            MonitorTarget {
-                id: target.id().unwrap_or(0),
-                offset,
-                dimensions: (w, h),
-            },
-            Some(name),
-        ))));
+        let windows_targets: Arc<[WindowsCaptureTarget]> =
+            if cfg!(windows) || compositor == Compositor::Windows {
+                Arc::new([WindowsCaptureTarget::new(
+                    name,
+                    target.id().unwrap_or(0),
+                    (offset.0, offset.1, w, h),
+                )])
+            } else {
+                Arc::default()
+            };
         Ok(Self {
             compositor,
             output: None,
@@ -926,8 +927,6 @@ impl Monitor {
             windows_targets,
             #[cfg(not(windows))]
             xcap: Some(target),
-            #[cfg(windows)]
-            win_capturer,
             #[cfg(target_os = "linux")]
             portal: None,
             #[cfg(target_os = "linux")]
@@ -1360,11 +1359,9 @@ impl Monitor {
             screen,
             outputs: Vec::new(),
             windows_offset: None,
-            windows_targets: Vec::new(),
+            windows_targets: Arc::default(),
             #[cfg(not(windows))]
             xcap: None,
-            #[cfg(windows)]
-            win_capturer: None,
             #[cfg(target_os = "linux")]
             portal: None,
             #[cfg(target_os = "linux")]
@@ -1380,7 +1377,7 @@ impl Monitor {
         }
         #[cfg(windows)]
         {
-            !self.windows_targets.is_empty() || self.win_capturer.is_some()
+            !self.windows_targets.is_empty()
         }
     }
 
@@ -1927,69 +1924,6 @@ async fn capture_grim(
     Ok(Some(frame))
 }
 
-#[cfg(windows)]
-fn resolve_windows_xcap_monitor(
-    target: &WindowsCaptureTarget,
-    cached_list: Option<&[xcap::Monitor]>,
-    allow_fallback: bool,
-) -> Option<xcap::Monitor> {
-    let (x, y, w, h) = target.rect;
-    let cx = x.saturating_add((w / 2) as i32);
-    let cy = y.saturating_add((h / 2) as i32);
-    if cached_list.is_none()
-        && let Ok(found) = xcap::Monitor::from_point(cx, cy)
-    {
-        let name_matches = found
-            .name()
-            .ok()
-            .is_some_and(|n| n.eq_ignore_ascii_case(&target.device_name));
-        let id_matches = target.id != 0 && found.id().ok() == Some(target.id);
-        if name_matches || id_matches {
-            return Some(found);
-        }
-    }
-    let owned_list;
-    let list = match cached_list {
-        Some(existing) => existing,
-        None => {
-            owned_list = xcap::Monitor::all().ok()?;
-            &owned_list
-        }
-    };
-    list.iter()
-        .find(|m| {
-            m.name()
-                .ok()
-                .is_some_and(|n| n.eq_ignore_ascii_case(&target.device_name))
-        })
-        .or_else(|| {
-            (target.id != 0)
-                .then(|| list.iter().find(|m| m.id().ok() == Some(target.id)))
-                .flatten()
-        })
-        .or_else(|| {
-            list.iter().find(|m| {
-                let (Ok(mx), Ok(my), Ok(mw), Ok(mh)) = (m.x(), m.y(), m.width(), m.height()) else {
-                    return false;
-                };
-                cx >= mx
-                    && cy >= my
-                    && i64::from(cx) < i64::from(mx) + i64::from(mw)
-                    && i64::from(cy) < i64::from(my) + i64::from(mh)
-            })
-        })
-        .or_else(|| {
-            allow_fallback
-                .then(|| {
-                    list.iter()
-                        .find(|m| m.is_primary().unwrap_or(false))
-                        .or_else(|| list.first())
-                })
-                .flatten()
-        })
-        .cloned()
-}
-
 #[cfg(any(windows, test))]
 pub(crate) fn output_video_bounds(
     logical_rect: Rect,
@@ -2019,72 +1953,39 @@ pub(crate) fn output_video_bounds(
 }
 
 #[cfg(any(windows, test))]
-pub(crate) fn composite_multi_monitor_rgb(
+fn composite_multi_monitor_rgb<T>(
     screen: Screen,
     logical_rect: Rect,
-    captures: &[(Rect, RgbaImage)],
+    outputs: impl IntoIterator<Item = (Rect, T)>,
+    mut draw: impl FnMut(T, Screen, &mut RgbImage, (u32, u32)) -> Result<()>,
 ) -> Result<RgbImage> {
     ensure!(
         screen.width > 0 && screen.height > 0,
         "Invalid capture screen dimensions"
     );
-    let mut canvas = RgbImage::from_pixel(screen.width, screen.height, image::Rgb([0, 0, 0]));
+    let mut canvas = RgbImage::new(screen.width, screen.height);
     let mut drew_any = false;
-    for (rect, rgba) in captures {
-        let src = rgba.dimensions();
-        ensure!(
-            src.0 > 0 && src.1 > 0 && u64::from(src.0) * u64::from(src.1) <= 64 * 1024 * 1024,
-            "Invalid capture dimensions"
-        );
-        let Some((dx, dy, dw, dh)) = output_video_bounds(logical_rect, screen, *rect) else {
+    let mut last_err = None;
+    for (rect, output) in outputs {
+        let Some((x, y, width, height)) = output_video_bounds(logical_rect, screen, rect) else {
             continue;
         };
-        let resized = if src == (dw, dh) {
-            image::DynamicImage::ImageRgba8(rgba.clone()).into_rgb8()
-        } else {
-            image::DynamicImage::ImageRgba8(rgba.clone())
-                .resize_exact(dw, dh, FilterType::Triangle)
-                .into_rgb8()
+        let tile = Screen {
+            width,
+            height,
+            ..screen
         };
-        image::imageops::replace(&mut canvas, &resized, i64::from(dx), i64::from(dy));
-        drew_any = true;
+        match draw(output, tile, &mut canvas, (x, y)) {
+            Ok(()) => drew_any = true,
+            Err(err) => last_err = Some(err),
+        }
     }
-    ensure!(drew_any, "No monitor image fit inside layout bounds");
+    // Keep holes and disconnected monitors black. Never reuse a previous image.
+    if !drew_any {
+        return Err(last_err
+            .unwrap_or_else(|| anyhow::anyhow!("No monitor image fit inside layout bounds")));
+    }
     Ok(canvas)
-}
-
-#[cfg(test)]
-pub(crate) fn encode_multi_monitor_rgba(
-    screen: Screen,
-    logical_rect: Rect,
-    captures: &[(Rect, RgbaImage)],
-    banner: Option<&ActionBanner>,
-) -> Result<Vec<u8>> {
-    let mut rgb = composite_multi_monitor_rgb(screen, logical_rect, captures)?;
-    if let Some(banner) = banner {
-        banner.blend_rgb(&mut rgb);
-    }
-    let mut jpeg = Vec::new();
-    JpegEncoder::new_with_quality(&mut jpeg, 80).encode_image(&rgb)?;
-    Ok(jpeg)
-}
-
-#[cfg(windows)]
-fn prepare_multi_monitor_frame(
-    screen: Screen,
-    logical_rect: Rect,
-    captures: &[(Rect, RgbaImage)],
-    banner: Option<&ActionBanner>,
-    encoding: FrameEncoding,
-) -> Result<VideoFrame> {
-    let mut rgb = composite_multi_monitor_rgb(screen, logical_rect, captures)?;
-    if let Some(banner) = banner {
-        banner.blend_rgb(&mut rgb);
-    }
-    match encoding {
-        FrameEncoding::Jpeg => Ok(VideoFrame::jpeg(encode_rgb_jpeg(&rgb, 80)?)),
-        FrameEncoding::NativeRaw => VideoFrame::from_rgb_image(rgb),
-    }
 }
 
 async fn capture_xcap(
@@ -2110,75 +2011,39 @@ async fn capture_xcap(
     }
     #[cfg(windows)]
     {
-        if monitor.windows_targets.len() >= 2 {
-            let targets = monitor.windows_targets.clone();
-            let logical_rect = monitor
-                .logical_rect
-                .context("Missing multi-monitor layout bounds")?;
-            return tokio::task::spawn_blocking(move || {
-                let list = xcap::Monitor::all().context("Failed to enumerate Windows monitors")?;
-                let mut captures = Vec::with_capacity(targets.len());
-                let mut last_err = None;
-                for target in &targets {
-                    let Some(xcap_monitor) =
-                        resolve_windows_xcap_monitor(target, Some(&list), false)
-                    else {
-                        continue;
-                    };
-                    match xcap_monitor.capture_image() {
-                        Ok(image) => captures.push((target.rect, image)),
-                        Err(e) => last_err = Some(e),
-                    }
-                }
-                if captures.is_empty() {
-                    if let Some(err) = last_err {
-                        return Err(err).context("xcap multi-monitor capture failed");
-                    }
-                    bail!("No configured Windows monitors are currently available for capture");
-                }
-                prepare_multi_monitor_frame(
-                    screen,
-                    logical_rect,
-                    &captures,
-                    banner.as_ref(),
-                    encoding,
-                )
-            })
-            .await?;
-        }
-        if let Some(capturer) = monitor.win_capturer.clone() {
-            let live_offset = monitor.windows_offset.clone();
-            return tokio::task::spawn_blocking(move || {
-                let mut guard = capturer
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("Windows capture lock poisoned"))?;
-                let captured = guard.capture_frame(screen, banner.as_ref(), encoding)?;
-                *dimensions.write().unwrap() = captured.dimensions;
-                if let Some(offset_lock) = &live_offset {
-                    *offset_lock.write().unwrap() = captured.offset;
-                }
-                Ok(captured.frame)
-            })
-            .await?;
-        }
-        let target = monitor
-            .windows_targets
-            .first()
-            .cloned()
-            .context("No Windows monitor available for screen capture")?;
+        let targets = monitor.windows_targets.clone();
         let live_offset = monitor.windows_offset.clone();
+        let logical_rect = monitor.logical_rect;
         tokio::task::spawn_blocking(move || {
-            let xcap_monitor = resolve_windows_xcap_monitor(&target, None, true)
-                .context("Windows monitor no longer available for capture")?;
-            let image = xcap_monitor
-                .capture_image()
-                .context("xcap monitor capture failed")?;
-            if let Some(offset_lock) = &live_offset
-                && let (Ok(mx), Ok(my)) = (xcap_monitor.x(), xcap_monitor.y())
-            {
-                *offset_lock.write().unwrap() = (mx, my);
+            use image::GenericImage;
+            match targets.as_ref() {
+                [] => bail!("No Windows monitor available for screen capture"),
+                [target] => {
+                    let captured =
+                        target
+                            .lock()?
+                            .capture_frame(screen, banner.as_ref(), encoding)?;
+                    *dimensions.write().unwrap() = captured.dimensions;
+                    if let Some(offset_lock) = live_offset {
+                        *offset_lock.write().unwrap() = captured.offset;
+                    }
+                    Ok(captured.frame)
+                }
+                targets => {
+                    let rgb = composite_multi_monitor_rgb(
+                        screen,
+                        logical_rect.context("Missing multi-monitor layout bounds")?,
+                        targets.iter().map(|target| (target.rect, target)),
+                        |target, tile, canvas, (x, y)| {
+                            let mut capturer = target.lock()?;
+                            let image = capturer.capture_tile(tile, target.rect)?;
+                            canvas.copy_from(image, x, y)?;
+                            Ok(())
+                        },
+                    )?;
+                    finish_rgb_frame(rgb, banner.as_ref(), encoding)
+                }
             }
-            prepare_frame_from_rgba(&image, screen, Some(dimensions), banner.as_ref(), encoding)
         })
         .await?
     }
@@ -2260,13 +2125,7 @@ fn encode_rgb_jpeg(rgb: &RgbImage, quality: u8) -> Result<Vec<u8>> {
     Ok(jpeg)
 }
 
-pub(crate) fn prepare_frame_from_rgba(
-    image: &RgbaImage,
-    screen: Screen,
-    dimensions: Option<Dimensions>,
-    banner: Option<&ActionBanner>,
-    encoding: FrameEncoding,
-) -> Result<VideoFrame> {
+pub(super) fn resize_rgba_to_rgb(image: &RgbaImage, screen: Screen) -> Result<RgbImage> {
     let source = image.dimensions();
     ensure!(
         source.0 > 0
@@ -2274,27 +2133,44 @@ pub(crate) fn prepare_frame_from_rgba(
             && u64::from(source.0) * u64::from(source.1) <= 64 * 1024 * 1024,
         "Invalid capture dimensions"
     );
-    let mut rgb = if source == (screen.width, screen.height) {
+    Ok(if source == (screen.width, screen.height) {
         rgba_to_rgb(image)
     } else {
         let resized =
             image::imageops::resize(image, screen.width, screen.height, FilterType::Triangle);
         rgba_to_rgb(&resized)
-    };
+    })
+}
+
+fn finish_rgb_frame(
+    mut rgb: RgbImage,
+    banner: Option<&ActionBanner>,
+    encoding: FrameEncoding,
+) -> Result<VideoFrame> {
     if let Some(banner) = banner {
         banner.blend_rgb(&mut rgb);
     }
-    let frame = match encoding {
-        FrameEncoding::NativeRaw => VideoFrame::from_rgb_image(rgb)?,
-        FrameEncoding::Jpeg => VideoFrame::jpeg(encode_rgb_jpeg(&rgb, 80)?),
-    };
+    match encoding {
+        FrameEncoding::NativeRaw => VideoFrame::from_rgb_image(rgb),
+        FrameEncoding::Jpeg => Ok(VideoFrame::jpeg(encode_rgb_jpeg(&rgb, 80)?)),
+    }
+}
+
+#[cfg(any(not(windows), test))]
+pub(crate) fn prepare_frame_from_rgba(
+    image: &RgbaImage,
+    screen: Screen,
+    dimensions: Option<Dimensions>,
+    banner: Option<&ActionBanner>,
+    encoding: FrameEncoding,
+) -> Result<VideoFrame> {
+    let frame = finish_rgb_frame(resize_rgba_to_rgb(image, screen)?, banner, encoding)?;
     if let Some(size) = dimensions {
-        *size.write().unwrap() = source;
+        *size.write().unwrap() = image.dimensions();
     }
     Ok(frame)
 }
 
-#[cfg(any(windows, test))]
 #[cfg(test)]
 pub(crate) fn encode_rgba(
     image: RgbaImage,
@@ -3342,8 +3218,16 @@ mod tests {
                 RgbaImage::from_pixel(32, 18, image::Rgba([40, 80, 220, 255])),
             ),
         ];
-        let composite =
-            composite_multi_monitor_rgb(all.screen, all.logical_rect.unwrap(), &captures)?;
+        let composite = composite_multi_monitor_rgb(
+            all.screen,
+            all.logical_rect.unwrap(),
+            captures,
+            |rgba, tile, canvas, (x, y)| {
+                use image::GenericImage;
+                canvas.copy_from(&resize_rgba_to_rgb(&rgba, tile)?, x, y)?;
+                Ok(())
+            },
+        )?;
         // Top-left dead zone (-1920, -1440) has no monitor -> pure black.
         assert_eq!(*composite.get_pixel(10, 10), image::Rgb([0, 0, 0]));
         // Center of DISPLAY1 (primary, red): x = 384..1152, y = 288..720 -> (768, 504)
@@ -3353,8 +3237,9 @@ mod tests {
         // Center of DISPLAY3 (top, blue): x = 512..1024, y = 0..288 -> (768, 144)
         assert_eq!(*composite.get_pixel(768, 144), image::Rgb([40, 80, 220]));
 
-        let jpeg =
-            encode_multi_monitor_rgba(all.screen, all.logical_rect.unwrap(), &captures, None)?;
+        let VideoFrame::Jpeg(jpeg) = finish_rgb_frame(composite, None, FrameEncoding::Jpeg)? else {
+            panic!("Expected JPEG");
+        };
         assert!(jpeg.starts_with(&[0xff, 0xd8]));
 
         // Single-monitor --monitors all degrades cleanly to single-monitor mode.
@@ -3362,6 +3247,83 @@ mod tests {
         let mon = Monitor::from_windows_monitors(&single, &Monitors::All)?;
         assert!(mon.outputs.is_empty());
         assert!(mon.describe_layout().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn windows_multi_monitor_keeps_missing_tiles_black_and_allows_odd_tile_widths() -> Result<()> {
+        use image::GenericImage;
+        let screen = Screen {
+            width: 10,
+            height: 4,
+            ink: false,
+        };
+        let layout = (-5, 0, 10, 4);
+        let outputs = [((-5, 0, 5, 4), true), ((0, 0, 5, 4), false)];
+        let draw = |available, tile: Screen, canvas: &mut RgbImage, (x, y)| {
+            ensure!(available, "display disconnected");
+            assert_eq!((tile.width, tile.height), (5, 4));
+            canvas.copy_from(&RgbImage::from_pixel(5, 4, image::Rgb([1, 2, 3])), x, y)?;
+            Ok(())
+        };
+        let rgb = composite_multi_monitor_rgb(screen, layout, outputs, draw)?;
+        let VideoFrame::Raw { data, .. } = finish_rgb_frame(rgb, None, FrameEncoding::NativeRaw)?
+        else {
+            panic!("Expected raw RGB");
+        };
+        for row in data.as_chunks::<30>().0 {
+            assert_eq!(row[..15], [1, 2, 3].repeat(5));
+            assert_eq!(row[15..], [0; 15]);
+        }
+        let err = composite_multi_monitor_rgb(screen, layout, [outputs[1]], draw).unwrap_err();
+        assert_eq!(err.to_string(), "display disconnected");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires an interactive Windows desktop, captures frames in memory only"]
+    async fn windows_multi_monitor_capture_smoke() -> Result<()> {
+        // Exercise the multi-output path even on a laptop. Add a disconnected
+        // tile to the right of the real outputs and verify it stays black.
+        let mut monitors = Monitor::list_windows_sync()?;
+        let right = monitors
+            .iter()
+            .map(|m| m.rect.0 + m.rect.2 as i32)
+            .max()
+            .context("No active Windows monitors")?;
+        let missing = (right, 0, 641, 480);
+        monitors.push(WindowsMonitorInfo {
+            index: 0,
+            id: 0,
+            device_name: "freefall-disconnected".into(),
+            friendly_name: String::new(),
+            rect: missing,
+            scale_percent: 100,
+            is_primary: false,
+        });
+        let all = Monitor::from_windows_monitors(&monitors, &Monitors::All)?;
+        let (x, y, w, h) = output_video_bounds(all.logical_rect.unwrap(), all.screen, missing)
+            .context("Disconnected display should occupy a visible tile")?;
+        let VideoFrame::Raw {
+            width,
+            height,
+            data,
+            ..
+        } = capture_xcap(&all, None, FrameEncoding::NativeRaw).await?
+        else {
+            panic!("Expected raw RGB");
+        };
+        assert_eq!((width, height), (all.screen.width, all.screen.height));
+        for row in y..y + h {
+            let start = ((row * width + x) * 3) as usize;
+            assert!(data[start..start + w as usize * 3].iter().all(|v| *v == 0));
+        }
+        let VideoFrame::Jpeg(bytes) = capture_xcap(&all, None, FrameEncoding::Jpeg).await? else {
+            panic!("Expected JPEG");
+        };
+        let decoded = image::load_from_memory(&bytes)?;
+        assert_eq!((decoded.width(), decoded.height()), (width, height));
         Ok(())
     }
 
