@@ -57,6 +57,7 @@ import androidx.core.net.toUri
 import io.github.colonelpanic8.freefall.auth.ChatGptAccount
 import io.github.colonelpanic8.freefall.control.ScreenControlStatus
 import io.github.colonelpanic8.freefall.control.ScreenRouteStatus
+import io.github.colonelpanic8.freefall.data.BargeInMode
 import io.github.colonelpanic8.freefall.data.FreefallSettings
 import io.github.colonelpanic8.freefall.data.OverlayRestMode
 import io.github.colonelpanic8.freefall.data.SettingsSnapshot
@@ -91,6 +92,23 @@ internal fun Context.openNotificationListenerSettings() {
     }
 }
 
+internal fun Context.openBatteryOptimizationSettings() {
+    try {
+        startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+    } catch (_: ActivityNotFoundException) {
+        try {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:$packageName".toUri()))
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, "Set Freefall battery usage to Unrestricted in Android Settings.", Toast.LENGTH_LONG).show()
+        }
+    }
+}
+
+private enum class SettingsPage {
+    MAIN,
+    VOICE_ASSISTANT,
+}
+
 @Composable
 internal fun SettingsSheet(
     settings: SettingsSnapshot,
@@ -98,6 +116,7 @@ internal fun SettingsSheet(
     screenControl: ScreenControlStatus,
     canDrawOverlay: Boolean,
     canReadNotifications: Boolean,
+    ignoringBatteryOptimizations: Boolean,
     shizukuSupported: Boolean,
     virtualDisplaySupported: Boolean,
     onDismiss: () -> Unit,
@@ -106,6 +125,8 @@ internal fun SettingsSheet(
     onVirtualDisplayChange: (Boolean) -> Unit,
     onAssistantHandsFreeChange: (Boolean) -> Unit,
     onTtsModeChange: (TtsMode) -> Unit,
+    onBargeInModeChange: (BargeInMode) -> Unit,
+    onAssistantRetriggerInterruptChange: (Boolean) -> Unit,
     onRequestShizuku: () -> Unit,
     onOpenShizuku: () -> Unit,
     onRestartShizuku: () -> Unit,
@@ -121,6 +142,7 @@ internal fun SettingsSheet(
 ) {
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var page by remember { mutableStateOf(SettingsPage.MAIN) }
     var portalPortText by remember(settings.portalPort) { mutableStateOf(settings.portalPort.toString()) }
     var portalTokenText by remember { mutableStateOf("") }
     var showPortalEditor by remember { mutableStateOf(false) }
@@ -131,6 +153,22 @@ internal fun SettingsSheet(
         containerColor = MaterialTheme.colorScheme.surface,
         tonalElevation = 0.dp,
     ) {
+        if (page == SettingsPage.VOICE_ASSISTANT) {
+            VoiceAssistantSettingsPage(
+                settings = settings,
+                canReadNotifications = canReadNotifications,
+                ignoringBatteryOptimizations = ignoringBatteryOptimizations,
+                virtualDisplaySupported = virtualDisplaySupported,
+                onBack = { page = SettingsPage.MAIN },
+                onDone = onDismiss,
+                onAssistantHandsFreeChange = onAssistantHandsFreeChange,
+                onTtsModeChange = onTtsModeChange,
+                onBargeInModeChange = onBargeInModeChange,
+                onAssistantRetriggerInterruptChange = onAssistantRetriggerInterruptChange,
+            )
+            return@ModalBottomSheet
+        }
+
         Column(
             modifier =
                 Modifier
@@ -178,73 +216,41 @@ internal fun SettingsSheet(
                 }
             }
 
-            // 2b. Voice & Assistant
-            SectionLabel("VOICE & ASSISTANT")
-            BorderedCard {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (virtualDisplaySupported) {
-                        SettingSwitchRow(
-                            title = "Voice assistant mode",
-                            subtitle =
-                                "When launched as your assistant, always use the virtual display, live mic, and spoken replies—works locked or unlocked without changing normal sessions.",
-                            checked = settings.assistantHandsFree,
-                            onCheckedChange = onAssistantHandsFreeChange,
-                        )
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    }
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("Speak replies (TTS)", style = MaterialTheme.typography.titleMedium)
+            // 2b. Voice Assistant (dedicated sub-page)
+            SectionLabel("VOICE ASSISTANT")
+            val bargeInLabel =
+                when (settings.bargeInMode) {
+                    BargeInMode.OFF -> "Barge-in off"
+                    BargeInMode.HEADPHONES -> "Barge-in on headphones"
+                    BargeInMode.ALWAYS -> "Barge-in always (beta)"
+                }
+            val assistantSummary =
+                buildList {
+                    if (virtualDisplaySupported && settings.assistantHandsFree) add("Hands-free virtual display")
+                    add(bargeInLabel)
+                    if (canReadNotifications) add("Notifications on")
+                }.joinToString(" · ")
+            BorderedCard(
+                modifier = Modifier.clickable { page = SettingsPage.VOICE_ASSISTANT },
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("Voice assistant", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "For normal sessions (always on in Voice assistant mode)",
+                            assistantSummary,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    SegmentedRow(
-                        options = listOf("OFF" to "Off", "LOCKED" to "When locked", "ALWAYS" to "Always"),
-                        selected = settings.ttsMode.name,
-                        onSelect = { onTtsModeChange(TtsMode.valueOf(it)) },
+                    Text(
+                        text = "Configure ›",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
                     )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("Digital assistant", style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                "Set Freefall as Android's assistant to launch it from the power button or lock screen",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        TextButton(onClick = { context.openAssistantSettings() }) { Text("Choose") }
-                    }
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("Notification access", style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                if (canReadNotifications) {
-                                    "Granted — virtual display and Voice assistant can view and manage notifications"
-                                } else {
-                                    "Allow Freefall to read, open, and dismiss notifications on the virtual display"
-                                },
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        if (!canReadNotifications) {
-                            TextButton(onClick = { context.openNotificationListenerSettings() }) { Text("Allow") }
-                        } else {
-                            LeadGlyph(LeadGlyphKind.FILLED, MaterialTheme.colorScheme.primary)
-                        }
-                    }
                 }
             }
 
@@ -453,6 +459,192 @@ internal fun SettingsSheet(
             }
             Spacer(Modifier.height(8.dp))
         }
+    }
+}
+
+@Composable
+private fun VoiceAssistantSettingsPage(
+    settings: SettingsSnapshot,
+    canReadNotifications: Boolean,
+    ignoringBatteryOptimizations: Boolean,
+    virtualDisplaySupported: Boolean,
+    onBack: () -> Unit,
+    onDone: () -> Unit,
+    onAssistantHandsFreeChange: (Boolean) -> Unit,
+    onTtsModeChange: (TtsMode) -> Unit,
+    onBargeInModeChange: (BargeInMode) -> Unit,
+    onAssistantRetriggerInterruptChange: (Boolean) -> Unit,
+) {
+    val context = LocalContext.current
+    Column(
+        modifier =
+            Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 32.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                TextButton(onClick = onBack) { Text("‹ Settings") }
+                Text("Voice assistant", style = MaterialTheme.typography.titleLarge)
+            }
+            TextButton(onClick = onDone) { Text("Done") }
+        }
+
+        // 1. System integration
+        SectionLabel("SYSTEM INTEGRATION")
+        BorderedCard {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Digital assistant", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Set Freefall as Android's assistant to launch it from the power button or lock screen",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    TextButton(onClick = { context.openAssistantSettings() }) { Text("Choose") }
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Notification access", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            if (canReadNotifications) {
+                                "Granted — virtual display and Voice assistant can view and manage notifications"
+                            } else {
+                                "Allow Freefall to read, open, and dismiss notifications on the virtual display"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (!canReadNotifications) {
+                        TextButton(onClick = { context.openNotificationListenerSettings() }) { Text("Allow") }
+                    } else {
+                        LeadGlyph(LeadGlyphKind.FILLED, MaterialTheme.colorScheme.primary)
+                    }
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Unrestricted battery", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            if (ignoringBatteryOptimizations) {
+                                "Granted — Voice assistant can connect reliably from sleep / Doze"
+                            } else {
+                                "Recommended so Voice assistant can reach the network cleanly from sleep"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (!ignoringBatteryOptimizations) {
+                        TextButton(onClick = { context.openBatteryOptimizationSettings() }) { Text("Allow") }
+                    } else {
+                        LeadGlyph(LeadGlyphKind.FILLED, MaterialTheme.colorScheme.primary)
+                    }
+                }
+            }
+        }
+
+        // 2. Session & speech
+        SectionLabel("LAUNCH & SPEECH")
+        BorderedCard {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (virtualDisplaySupported) {
+                    SettingSwitchRow(
+                        title = "Hands-free virtual display",
+                        subtitle =
+                            "When launched as Android's assistant, always use the virtual display, live mic, and spoken replies—locked or unlocked—without changing normal sessions.",
+                        checked = settings.assistantHandsFree,
+                        onCheckedChange = onAssistantHandsFreeChange,
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Speak replies in normal sessions", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "Voice assistant mode always speaks replies aloud.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                SegmentedRow(
+                    options = listOf("OFF" to "Off", "LOCKED" to "When locked", "ALWAYS" to "Always"),
+                    selected = settings.ttsMode.name,
+                    onSelect = { onTtsModeChange(TtsMode.valueOf(it)) },
+                )
+            }
+        }
+
+        // 3. Interrupting & barge-in
+        SectionLabel("INTERRUPTING")
+        BorderedCard {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("Voice barge-in", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        when (settings.bargeInMode) {
+                            BargeInMode.OFF -> {
+                                "Pause the mic while speaking to prevent echo. Use Interrupt or the assistant gesture to cut in."
+                            }
+
+                            BargeInMode.HEADPHONES -> {
+                                "Keep the mic open on Bluetooth, wired, or USB headphones so talking cuts off speech immediately. Phone speaker stays echo-gated."
+                            }
+
+                            BargeInMode.ALWAYS -> {
+                                "Experimental: also keep the mic open on the phone speaker using hardware echo cancellation. May self-trigger at high volume."
+                            }
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                SegmentedRow(
+                    options =
+                        listOf(
+                            BargeInMode.OFF.name to "Off",
+                            BargeInMode.HEADPHONES.name to "Headphones",
+                            BargeInMode.ALWAYS.name to "Always (beta)",
+                        ),
+                    selected = settings.bargeInMode.name,
+                    onSelect = { onBargeInModeChange(BargeInMode.valueOf(it)) },
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                SettingSwitchRow(
+                    title = "Assistant gesture interrupts",
+                    subtitle =
+                        "Re-triggering Android's assistant while active stops speech and queued actions so you can speak immediately.",
+                    checked = settings.assistantRetriggerInterrupt,
+                    onCheckedChange = onAssistantRetriggerInterruptChange,
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
     }
 }
 

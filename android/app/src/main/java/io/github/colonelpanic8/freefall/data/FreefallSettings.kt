@@ -24,6 +24,12 @@ enum class TtsMode {
     ALWAYS,
 }
 
+enum class BargeInMode {
+    OFF,
+    HEADPHONES,
+    ALWAYS,
+}
+
 data class SettingsSnapshot(
     val liveMic: Boolean = true,
     val effort: String = "low",
@@ -31,6 +37,8 @@ data class SettingsSnapshot(
     val virtualDisplay: Boolean = false,
     val assistantHandsFree: Boolean = true,
     val ttsMode: TtsMode = TtsMode.LOCKED,
+    val bargeInMode: BargeInMode = BargeInMode.HEADPHONES,
+    val assistantRetriggerInterrupt: Boolean = true,
     val portalPort: Int = 8080,
     val hasPortalToken: Boolean = false,
     val floatingPill: Boolean = true,
@@ -81,6 +89,16 @@ class FreefallSettings(
     fun setTtsMode(mode: TtsMode) {
         prefs.edit { putString(KEY_TTS_MODE, mode.name) }
         mutable.value = mutable.value.copy(ttsMode = mode)
+    }
+
+    fun setBargeInMode(mode: BargeInMode) {
+        prefs.edit { putString(KEY_BARGE_IN_MODE, mode.name) }
+        mutable.value = mutable.value.copy(bargeInMode = mode)
+    }
+
+    fun setAssistantRetriggerInterrupt(enabled: Boolean) {
+        prefs.edit { putBoolean(KEY_ASSISTANT_RETRIGGER_INTERRUPT, enabled) }
+        mutable.value = mutable.value.copy(assistantRetriggerInterrupt = enabled)
     }
 
     fun setPortalPort(port: Int) {
@@ -170,6 +188,9 @@ class FreefallSettings(
         val tts =
             runCatching { TtsMode.valueOf(prefs.getString(KEY_TTS_MODE, TtsMode.LOCKED.name).orEmpty()) }
                 .getOrDefault(TtsMode.LOCKED)
+        val bargeIn =
+            runCatching { BargeInMode.valueOf(prefs.getString(KEY_BARGE_IN_MODE, BargeInMode.HEADPHONES.name).orEmpty()) }
+                .getOrDefault(BargeInMode.HEADPHONES)
         return SettingsSnapshot(
             liveMic = prefs.getBoolean(KEY_LIVE_MIC, true),
             effort = effort,
@@ -177,6 +198,8 @@ class FreefallSettings(
             virtualDisplay = prefs.getBoolean(KEY_VIRTUAL_DISPLAY, false),
             assistantHandsFree = prefs.getBoolean(KEY_ASSISTANT_HANDS_FREE, true),
             ttsMode = tts,
+            bargeInMode = bargeIn,
+            assistantRetriggerInterrupt = prefs.getBoolean(KEY_ASSISTANT_RETRIGGER_INTERRUPT, true),
             portalPort = prefs.getInt(KEY_PORTAL_PORT, 8080).coerceIn(1, 65535),
             hasPortalToken = !portalToken().isNullOrBlank(),
             floatingPill = prefs.getBoolean(KEY_FLOATING_PILL, true),
@@ -197,6 +220,8 @@ class FreefallSettings(
         private const val KEY_VIRTUAL_DISPLAY = "virtual_display"
         private const val KEY_ASSISTANT_HANDS_FREE = "assistant_hands_free"
         private const val KEY_TTS_MODE = "tts_mode"
+        private const val KEY_BARGE_IN_MODE = "barge_in_mode"
+        private const val KEY_ASSISTANT_RETRIGGER_INTERRUPT = "assistant_retrigger_interrupt"
         private const val KEY_PORTAL_PORT = "portal_port"
         private const val KEY_FLOATING_PILL = "floating_pill"
         private const val KEY_REST_MODE = "rest_mode"

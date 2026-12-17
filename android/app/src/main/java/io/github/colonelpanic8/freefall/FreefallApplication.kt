@@ -57,5 +57,7 @@ class FreefallApplication :
 
     override fun onToggleMuteFromNotification() = controller.toggleMute()
 
+    override fun onInterruptFromNotification() = controller.interruptCurrentOutput()
+
     override fun onServiceStoppedUnexpectedly(reason: String) = controller.interruptSession(reason)
 }

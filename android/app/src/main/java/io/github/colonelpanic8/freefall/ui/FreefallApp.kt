@@ -86,6 +86,7 @@ import io.github.colonelpanic8.freefall.auth.SignInState
 import io.github.colonelpanic8.freefall.control.ScreenControlStatus
 import io.github.colonelpanic8.freefall.control.ScreenPrimitives
 import io.github.colonelpanic8.freefall.control.ShizukuControlHost
+import io.github.colonelpanic8.freefall.data.BargeInMode
 import io.github.colonelpanic8.freefall.data.OverlayRestMode
 import io.github.colonelpanic8.freefall.data.SettingsSnapshot
 import io.github.colonelpanic8.freefall.data.ThemeMode
@@ -104,6 +105,7 @@ internal fun FreefallApp(
     screenControl: ScreenControlStatus,
     canDrawOverlay: Boolean,
     canReadNotifications: Boolean,
+    ignoringBatteryOptimizations: Boolean,
     shizukuSupported: Boolean,
     virtualDisplaySupported: Boolean,
     settingsOpen: Boolean,
@@ -123,6 +125,8 @@ internal fun FreefallApp(
     onVirtualDisplayChange: (Boolean) -> Unit,
     onAssistantHandsFreeChange: (Boolean) -> Unit,
     onTtsModeChange: (TtsMode) -> Unit,
+    onBargeInModeChange: (BargeInMode) -> Unit,
+    onAssistantRetriggerInterruptChange: (Boolean) -> Unit,
     onVirtualTap: (Float, Float) -> Unit,
     onVirtualSwipe: (Float, Float, Float, Float) -> Unit,
     onVirtualGlobal: (Int) -> Unit,
@@ -136,6 +140,7 @@ internal fun FreefallApp(
     onStartVoiceAssistant: () -> Unit,
     onDictate: () -> Unit,
     onResume: () -> Unit,
+    onInterrupt: () -> Unit,
     onEndSession: () -> Unit,
     onDismissError: () -> Unit,
 ) {
@@ -214,6 +219,10 @@ internal fun FreefallApp(
                 ) {
                     if (session.active) {
                         val extra = LocalFreefallColors.current
+                        val canInterrupt =
+                            session.speaking ||
+                                session.phase == SessionPhase.ACTING ||
+                                session.phase == SessionPhase.THINKING
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -226,7 +235,27 @@ internal fun FreefallApp(
                             ) {
                                 LeadGlyph(LeadGlyphKind.SQUARE, Color.White)
                                 Spacer(Modifier.width(8.dp))
-                                Text("End Freefall", style = MaterialTheme.typography.labelLarge)
+                                Text(
+                                    text = if (canInterrupt && !session.virtualDisplay) "End" else "End Freefall",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (canInterrupt) {
+                                OutlinedButton(
+                                    onClick = onInterrupt,
+                                    modifier = Modifier.weight(1f).heightIn(min = 52.dp),
+                                    shape = CircleShape,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
+                                ) {
+                                    Text(
+                                        text = "Interrupt",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                             if (!session.virtualDisplay) {
                                 Button(
@@ -314,6 +343,7 @@ internal fun FreefallApp(
             screenControl = screenControl,
             canDrawOverlay = canDrawOverlay,
             canReadNotifications = canReadNotifications,
+            ignoringBatteryOptimizations = ignoringBatteryOptimizations,
             shizukuSupported = shizukuSupported,
             virtualDisplaySupported = virtualDisplaySupported,
             onDismiss = onCloseSettings,
@@ -322,6 +352,8 @@ internal fun FreefallApp(
             onVirtualDisplayChange = onVirtualDisplayChange,
             onAssistantHandsFreeChange = onAssistantHandsFreeChange,
             onTtsModeChange = onTtsModeChange,
+            onBargeInModeChange = onBargeInModeChange,
+            onAssistantRetriggerInterruptChange = onAssistantRetriggerInterruptChange,
             onRequestShizuku = onRequestShizuku,
             onOpenShizuku = onOpenShizuku,
             onRestartShizuku = onRestartShizuku,
@@ -383,6 +415,7 @@ private fun FreefallTopBar(
                             text =
                                 when {
                                     session.phase == SessionPhase.CONNECTING -> "Connecting"
+                                    session.speaking -> "Speaking"
                                     session.assistantMode -> "Assistant"
                                     session.virtualDisplay -> "Virtual"
                                     else -> "Paused"
@@ -760,6 +793,7 @@ private fun ActiveSessionContent(
                 text =
                     when {
                         session.phase == SessionPhase.CONNECTING -> "Connecting…"
+                        session.speaking -> if (session.assistantMode) "Voice assistant speaking" else "Speaking…"
                         session.assistantMode -> "Voice assistant active"
                         session.virtualDisplay -> "Virtual display active"
                         else -> "Sharing paused"

@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.os.IBinder
+import android.os.RemoteException
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.Lifecycle
 import io.github.colonelpanic8.freefall.skydive.ScreenFrame
@@ -272,28 +273,20 @@ class ShizukuControlHost internal constructor(
         method: String,
         params: JsonObject,
         timeoutMillis: Long = TIMEOUT_MILLIS,
-    ): String {
-        val helper = withContext(mainDispatcher) { requireService(interactive = false) }
-        return withContext(Dispatchers.IO) { helper.command(method, params.toString(), timeoutMillis) }
-    }
+    ): String = withHelper { it.command(method, params.toString(), timeoutMillis) }
 
-    internal suspend fun videoFrame(): ScreenFrame {
-        val helper = withContext(mainDispatcher) { requireService(interactive = false) }
-        return withContext(Dispatchers.IO) {
+    internal suspend fun videoFrame(): ScreenFrame =
+        withHelper { helper ->
             val size = IntArray(2)
             val bitmap = helper.videoFrame(size, TIMEOUT_MILLIS)
             ScreenFrame(bitmap, size[0], size[1])
         }
-    }
 
     suspend fun openVirtualDisplay(
         width: Int = VIRTUAL_WIDTH,
         height: Int = VIRTUAL_HEIGHT,
         densityDpi: Int = VIRTUAL_DENSITY_DPI,
-    ): Int {
-        val helper = withContext(mainDispatcher) { requireService(interactive = false) }
-        return withContext(Dispatchers.IO) { helper.openVirtualDisplay(width, height, densityDpi, TIMEOUT_MILLIS) }
-    }
+    ): Int = withHelper { it.openVirtualDisplay(width, height, densityDpi, TIMEOUT_MILLIS) }
 
     suspend fun closeVirtualDisplay() {
         val helper = withContext(mainDispatcher) { service?.takeIf { bridge.isServiceAlive(it) } } ?: return
@@ -306,17 +299,24 @@ class ShizukuControlHost internal constructor(
         method: String,
         params: JsonObject,
         timeoutMillis: Long = TIMEOUT_MILLIS,
-    ): String {
-        val helper = withContext(mainDispatcher) { requireService(interactive = false) }
-        return withContext(Dispatchers.IO) { helper.virtualCommand(method, params.toString(), timeoutMillis) }
-    }
+    ): String = withHelper { it.virtualCommand(method, params.toString(), timeoutMillis) }
 
-    internal suspend fun virtualVideoFrame(): ScreenFrame {
-        val helper = withContext(mainDispatcher) { requireService(interactive = false) }
-        return withContext(Dispatchers.IO) {
+    internal suspend fun virtualVideoFrame(): ScreenFrame =
+        withHelper { helper ->
             val size = IntArray(2)
             val bitmap = helper.virtualVideoFrame(size, TIMEOUT_MILLIS)
             ScreenFrame(bitmap, size[0], size[1])
+        }
+
+    private suspend fun <T> withHelper(block: (IDeviceControl) -> T): T {
+        val helper = withContext(mainDispatcher) { requireService(interactive = false) }
+        return try {
+            withContext(Dispatchers.IO) { block(helper) }
+        } catch (error: RemoteException) {
+            withContext(mainDispatcher) {
+                if (service === helper) service = null
+            }
+            throw ShizukuUnavailableException(SERVER_STOPPED).apply { initCause(error) }
         }
     }
 

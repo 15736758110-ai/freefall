@@ -1,5 +1,6 @@
 package io.github.colonelpanic8.freefall.skydive
 
+import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -97,7 +98,12 @@ internal class SkydivePeer(
         object : PeerConnection.Observer {
             override fun onSignalingChange(state: PeerConnection.SignalingState) = Unit
 
-            override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) = Unit
+            override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
+                Log.i(TAG, "ICE state=$state")
+                if (state == PeerConnection.IceConnectionState.FAILED || state == PeerConnection.IceConnectionState.CLOSED) {
+                    disconnected()
+                }
+            }
 
             override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
 
@@ -118,6 +124,7 @@ internal class SkydivePeer(
             override fun onRenegotiationNeeded() = Unit
 
             override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
+                Log.i(TAG, "PeerConnection state=$newState")
                 if (newState == PeerConnection.PeerConnectionState.FAILED || newState == PeerConnection.PeerConnectionState.CLOSED) {
                     disconnected()
                 }
@@ -202,14 +209,17 @@ internal class SkydivePeer(
         )
         val offer = createDescription { connection.createOffer(it, MediaConstraints()) }
         applyDescription { connection.setLocalDescription(it, offer) }
-        withTimeoutOrNull(4_000) { gathered.await() }
+        val gatheredComplete = withTimeoutOrNull(ICE_GATHER_TIMEOUT_MS) { gathered.await() } != null
+        Log.i(TAG, "ICE gather finished complete=$gatheredComplete")
         val sdp = connection.localDescription?.description ?: throw SkydiveFailure("WebRTC did not produce a screen offer.")
         val answer = signaler.answer(sdp, goal, display, supportsPinch)
+        Log.i(TAG, "Signaling answer received (${answer.length} bytes)")
         applyDescription { connection.setRemoteDescription(it, SessionDescription(SessionDescription.Type.ANSWER, answer)) }
-        withTimeout(45_000) {
+        withTimeout(CONNECT_TIMEOUT_MS) {
             opened.await()
             created.await()
         }
+        Log.i(TAG, "WebRTC data channel opened and session.created received")
         source.capturerObserver.onCapturerStarted(true)
     }
 
@@ -238,6 +248,12 @@ internal class SkydivePeer(
         source.dispose()
         audio.dispose()
         audioSource.dispose()
+    }
+
+    private companion object {
+        const val TAG = "FreefallPeer"
+        const val ICE_GATHER_TIMEOUT_MS = 3_000L
+        const val CONNECT_TIMEOUT_MS = 25_000L
     }
 }
 

@@ -16,6 +16,7 @@ import io.github.colonelpanic8.freefall.control.CaptureRejected
 import io.github.colonelpanic8.freefall.control.PortalCommand
 import io.github.colonelpanic8.freefall.control.ScreenPoint
 import io.github.colonelpanic8.freefall.control.ScreenTransport
+import io.github.colonelpanic8.freefall.data.BargeInMode
 import io.github.colonelpanic8.freefall.data.FreefallSettings
 import io.github.colonelpanic8.freefall.data.OverlayRestMode
 import io.github.colonelpanic8.freefall.data.TtsMode
@@ -76,6 +77,7 @@ internal class AndroidSkydiveSession(
     private val onOpenApp: (openSettings: Boolean) -> Unit = {},
     private val onEndRequested: () -> Unit = {},
     private val onMuteChanged: (Boolean) -> Unit = {},
+    private val onSpeakingChanged: (Boolean) -> Unit = {},
     private val onPreviewFrame: (VirtualPreviewFrame?) -> Unit = {},
 ) : SkydiveSession {
     private val keyguard = checkNotNull(context.getSystemService(KeyguardManager::class.java))
@@ -100,6 +102,11 @@ internal class AndroidSkydiveSession(
     @Volatile private var userMuted = false
 
     @Volatile private var ttsSpeaking = false
+
+    @Volatile private var ttsBargeInActive = false
+
+    @Volatile private var ttsSpeakerBargeIn = false
+    private val bargeInDetector = BargeInDetector()
     private val tts = FreefallTts(app, ::onTtsSpeakingChanged)
 
     @Volatile override var streamProblem: String? = null
@@ -173,7 +180,24 @@ internal class AndroidSkydiveSession(
         if (silent != null) return
         userMuted = !userMuted
         val active = microphoneProblem == null && (isVirtual || backgroundSince.value != null)
-        if (::peer.isInitialized) peer.listen(active && !ttsSpeaking)
+        if (!active) bargeInDetector.disarm()
+        if (::peer.isInitialized) peer.listen(active && (!ttsSpeaking || ttsBargeInActive))
+        onMuteChanged(!active)
+        if (!isVirtual && Build.VERSION.SDK_INT >= 26 && backgroundSince.value != null) {
+            updateHud(listening = active)
+        }
+    }
+
+    fun interrupt() {
+        bargeInDetector.disarm()
+        ttsBargeInActive = false
+        ttsSpeakerBargeIn = false
+        tts.stop()
+        if (silent == null && userMuted) {
+            userMuted = false
+        }
+        val active = microphoneProblem == null && (isVirtual || backgroundSince.value != null)
+        if (::peer.isInitialized) peer.listen(active)
         onMuteChanged(!active)
         if (!isVirtual && Build.VERSION.SDK_INT >= 26 && backgroundSince.value != null) {
             updateHud(listening = active)
@@ -182,10 +206,44 @@ internal class AndroidSkydiveSession(
 
     private fun onTtsSpeakingChanged(speaking: Boolean) {
         ttsSpeaking = speaking
-        if (::peer.isInitialized) {
-            val active = !ttsSpeaking && microphoneProblem == null && (isVirtual || backgroundSince.value != null)
-            peer.listen(active)
+        onSpeakingChanged(speaking)
+        val canListen = microphoneProblem == null && (isVirtual || backgroundSince.value != null)
+        if (speaking && ttsBargeInActive && canListen) {
+            val threshold =
+                if (ttsSpeakerBargeIn) {
+                    BargeInDetector.SPEAKER_THRESHOLD_RMS
+                } else {
+                    BargeInDetector.HEADPHONES_THRESHOLD_RMS
+                }
+            bargeInDetector.arm(thresholdRms = threshold) {
+                tts.stop()
+            }
+            if (::peer.isInitialized) peer.listen(true)
+        } else {
+            bargeInDetector.disarm()
+            if (!speaking) {
+                ttsBargeInActive = false
+                ttsSpeakerBargeIn = false
+            }
+            if (::peer.isInitialized) {
+                peer.listen(!ttsSpeaking && canListen)
+            }
         }
+    }
+
+    private fun speakIfEnabled(text: String) {
+        if (!shouldSpeakReply()) return
+        val privateOutput = hasPrivateAudioOutput(app)
+        val allowBargeIn =
+            when (settings.current.bargeInMode) {
+                BargeInMode.OFF -> false
+                BargeInMode.HEADPHONES -> privateOutput
+                BargeInMode.ALWAYS -> true
+            }
+        val speakerBargeIn = allowBargeIn && !privateOutput
+        ttsBargeInActive = allowBargeIn
+        ttsSpeakerBargeIn = speakerBargeIn
+        tts.speak(text, useVoiceCommunicationUsage = speakerBargeIn)
     }
 
     private fun shouldSpeakReply(): Boolean =
@@ -256,6 +314,7 @@ internal class AndroidSkydiveSession(
             silent = microphone()
             if (goal.isBlank()) silent?.let { throw SkydiveFailure("$it Type a request to start Freefall.") }
             peer = SkydivePeer(if (silent == null) factory.listeningScreenFactory else factory.screenFactory)
+            if (silent == null) factory.screenLevel.onRmsSample = bargeInDetector::observeRms
             peer.connect(signaler, goal, display, route.supportsPinch)
             announceListening = goal.isBlank()
             display
@@ -370,7 +429,7 @@ internal class AndroidSkydiveSession(
             if (currentToken != background) return@withContext
             frameFor = background
             streamProblem = warning
-            peer.listen(problem == null && !ttsSpeaking)
+            peer.listen(problem == null && (!ttsSpeaking || ttsBargeInActive))
             onMuteChanged(problem != null)
             val shown = if (isVirtual) false else updateHud(listening = problem == null)
             if (announceListening && (!shown || problem != null) && !isVirtual) {
@@ -442,7 +501,7 @@ internal class AndroidSkydiveSession(
 
     override suspend fun showReply(text: String?) {
         val clean = text?.trim()?.takeIf { it.isNotEmpty() } ?: return
-        if (shouldSpeakReply()) tts.speak(clean)
+        speakIfEnabled(clean)
         withContext(Dispatchers.Main.immediate) {
             if (Build.VERSION.SDK_INT >= 26 && overlayProblem == null) {
                 ensureHudOverlay()?.showReplyPeek(clean)
@@ -451,7 +510,7 @@ internal class AndroidSkydiveSession(
     }
 
     override suspend fun showStopReason(reason: String) {
-        if (shouldSpeakReply()) tts.speak(reason)
+        speakIfEnabled(reason)
         withContext(Dispatchers.Main.immediate) {
             if (backgroundSince.value == null) return@withContext
             if (Build.VERSION.SDK_INT >= 26 && overlayPermissionGranted(app)) {
@@ -565,6 +624,8 @@ internal class AndroidSkydiveSession(
 
     override suspend fun close() {
         onPreviewFrame(null)
+        bargeInDetector.disarm()
+        factory.screenLevel.onRmsSample = null
         tts.close()
         withContext(Dispatchers.Main.immediate) {
             hideOverlays(keepBanner = keepBannerOnClose)

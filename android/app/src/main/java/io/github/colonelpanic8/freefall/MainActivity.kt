@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -81,9 +82,12 @@ class MainActivity : ComponentActivity() {
             val account by controller.account.collectAsState()
             val signInState by controller.signInState.collectAsState()
             val screenControl by controller.screenControl.collectAsState()
-            // Read permissionRevision to re-evaluate overlay and notification listener grants after returning from settings.
+            // Read permissionRevision to re-evaluate overlay, notification listener, and battery grants after returning from settings.
             val canDrawOverlay = permissionRevision >= 0 && overlayPermissionGranted(this)
             val canReadNotifications = permissionRevision >= 0 && FreefallNotificationListener.isPermissionGranted(this)
+            val ignoringBatteryOptimizations =
+                permissionRevision >= 0 &&
+                    getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(packageName) == true
 
             FreefallTheme(mode = settings.themeMode) {
                 FreefallApp(
@@ -95,6 +99,7 @@ class MainActivity : ComponentActivity() {
                     screenControl = screenControl,
                     canDrawOverlay = canDrawOverlay,
                     canReadNotifications = canReadNotifications,
+                    ignoringBatteryOptimizations = ignoringBatteryOptimizations,
                     shizukuSupported = freefall.shizukuHost != null,
                     virtualDisplaySupported = controller.virtualDisplaySupported,
                     settingsOpen = settingsOpen,
@@ -123,6 +128,8 @@ class MainActivity : ComponentActivity() {
                     },
                     onAssistantHandsFreeChange = controller.settings::setAssistantHandsFree,
                     onTtsModeChange = controller.settings::setTtsMode,
+                    onBargeInModeChange = controller.settings::setBargeInMode,
+                    onAssistantRetriggerInterruptChange = controller.settings::setAssistantRetriggerInterrupt,
                     onVirtualTap = controller::sendVirtualTap,
                     onVirtualSwipe = controller::sendVirtualSwipe,
                     onVirtualGlobal = controller::sendVirtualGlobal,
@@ -136,6 +143,7 @@ class MainActivity : ComponentActivity() {
                     onStartVoiceAssistant = ::launchVoiceAssistant,
                     onDictate = ::launchDictation,
                     onResume = ::returnToSharedApp,
+                    onInterrupt = controller::interruptCurrentOutput,
                     onEndSession = controller::endSession,
                     onDismissError = controller::clearErrorBanner,
                 )
@@ -155,7 +163,11 @@ class MainActivity : ComponentActivity() {
         }
         if (intent.action == Intent.ACTION_ASSIST || intent.action == "android.intent.action.VOICE_ASSIST") {
             val controller = freefall.controller
-            if (controller.accountStore.signedIn && !controller.sessionState.value.active) {
+            if (controller.sessionState.value.active) {
+                if (controller.settings.current.assistantRetriggerInterrupt) {
+                    controller.interruptCurrentOutput()
+                }
+            } else if (controller.accountStore.signedIn) {
                 if (controller.settings.current.assistantHandsFree) {
                     launchVoiceAssistant()
                 } else {

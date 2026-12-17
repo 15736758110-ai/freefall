@@ -53,6 +53,7 @@ class FreefallVoiceInteractionSession(
 
     private var titleView: TextView? = null
     private var bodyView: TextView? = null
+    private var interruptButton: TextView? = null
     private var muteButton: TextView? = null
     private var endButton: TextView? = null
     private var setupMessage: String? = null
@@ -150,6 +151,12 @@ class FreefallVoiceInteractionSession(
                 setOnClickListener { onClick() }
             }
 
+        val interrupt =
+            pillButton("Interrupt", Color.rgb(59, 130, 246), Color.WHITE) {
+                controller.interruptCurrentOutput()
+            }.apply {
+                visibility = View.GONE
+            }
         val mute =
             pillButton("Mute", Color.rgb(42, 48, 58), Color.WHITE) {
                 controller.toggleMute()
@@ -164,6 +171,7 @@ class FreefallVoiceInteractionSession(
                 hide()
             }
 
+        buttonRow.addView(interrupt)
         buttonRow.addView(mute)
         buttonRow.addView(end)
         buttonRow.addView(close)
@@ -175,6 +183,7 @@ class FreefallVoiceInteractionSession(
 
         titleView = title
         bodyView = body
+        interruptButton = interrupt
         muteButton = mute
         endButton = end
         return root
@@ -198,6 +207,9 @@ class FreefallVoiceInteractionSession(
             }
 
             AssistantLaunchResult.AlreadyActive -> {
+                if (controller.settings.current.assistantRetriggerInterrupt) {
+                    controller.interruptCurrentOutput()
+                }
                 startObserving()
             }
 
@@ -270,6 +282,7 @@ class FreefallVoiceInteractionSession(
             when {
                 !state.active -> "Freefall stopped"
                 state.phase == SessionPhase.CONNECTING -> "Connecting$suffix"
+                state.speaking -> "Speaking$suffix"
                 state.phase == SessionPhase.ACTING -> "Acting$suffix"
                 state.micMuted -> "Mic muted$suffix"
                 else -> "Listening$suffix"
@@ -281,6 +294,10 @@ class FreefallVoiceInteractionSession(
                 state.statusLine.isNotBlank() -> state.statusLine
                 else -> "Speak a request for Freefall."
             }
+        val canInterrupt =
+            state.active &&
+                (state.speaking || state.phase == SessionPhase.ACTING || state.phase == SessionPhase.THINKING)
+        interruptButton?.visibility = if (canInterrupt) View.VISIBLE else View.GONE
         muteButton?.visibility = if (state.active) View.VISIBLE else View.GONE
         muteButton?.text = if (state.micMuted) "Unmute" else "Mute"
         endButton?.visibility = if (state.active) View.VISIBLE else View.GONE
@@ -289,6 +306,7 @@ class FreefallVoiceInteractionSession(
     private fun renderSetupNotice(reason: String) {
         titleView?.text = "Freefall"
         bodyView?.text = reason
+        interruptButton?.visibility = View.GONE
         muteButton?.visibility = View.GONE
         endButton?.visibility = View.GONE
     }

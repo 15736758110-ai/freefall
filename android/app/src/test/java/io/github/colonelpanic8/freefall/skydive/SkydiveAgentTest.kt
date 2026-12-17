@@ -155,6 +155,28 @@ class SkydiveAgentTest {
             assertEquals("pinch", ended.steps.first().kind)
         }
 
+    @Test
+    fun `soft interrupt aborts active sleep and batch remainder without blocking future batches`() =
+        runTest {
+            peer.batch(
+                ready("sleep", """"type":"computer.sleep","ms":50000"""),
+                ready("skipped", """"type":"computer.click""""),
+            )
+            val result = async { agent.run("Wait then tap") {} }
+            runCurrent()
+            assertFalse(result.isCompleted)
+            agent.interruptCurrentWork()
+            runCurrent()
+            assertFalse(result.isCompleted)
+            assertEquals(emptyList<PortalCommand>(), peer.inputs)
+            peer.batch(tap)
+            peer.batch(done)
+            val ended = result.await()
+            assertEquals(SessionOutcome.COMPLETED, ended.outcome)
+            assertEquals(listOf("failed", "failed", "succeeded", "succeeded"), peer.statuses())
+            assertEquals(1, peer.inputs.size)
+        }
+
     private fun ready(
         id: String,
         command: String,

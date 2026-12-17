@@ -78,6 +78,7 @@ class SkydiveAgent(
 ) {
     private val control = Any()
     private val corrections = Channel<String>(Channel.UNLIMITED)
+    private val interrupts = Channel<Unit>(Channel.CONFLATED)
     private var execution: Job? = null
 
     @Volatile var isStopped = false
@@ -85,6 +86,8 @@ class SkydiveAgent(
 
     @Volatile var revision = 0L
         private set
+
+    @Volatile private var interruptGeneration = 0L
 
     private val steps = mutableListOf<PhoneActionStep>()
     var effects = 0
@@ -117,6 +120,18 @@ class SkydiveAgent(
             if (isStopped) return
             revision++
             corrections.trySend(text)
+        }
+    }
+
+    /**
+     * Aborts any in-flight sleep or remaining queued inputs in the current batch without closing
+     * the session, returning immediately to listening for the user's next request.
+     */
+    fun interruptCurrentWork() {
+        synchronized(control) {
+            if (isStopped) return
+            interruptGeneration++
+            interrupts.trySend(Unit)
         }
     }
 
@@ -155,6 +170,11 @@ class SkydiveAgent(
                                             steer(correction)
                                             null
                                         }
+                                        interrupts.onReceive {
+                                            commands.discardDrag()
+                                            progress(SessionPhase.LISTENING, idle)
+                                            null
+                                        }
                                         session.events.onReceive { receive(Json.parseToJsonElement(it).jsonObject) }
                                     }
                             }
@@ -188,9 +208,10 @@ class SkydiveAgent(
                 failure("The Skydive screen connection failed. Check the network and screen control setup.")
             } finally {
                 corrections.close()
+                interrupts.close()
                 withContext(NonCancellable) {
-                    work.cancelAndJoin()
-                    session.close()
+                    withTimeoutOrNull(SHUTDOWN_TIMEOUT_MILLIS) { work.cancelAndJoin() }
+                    withTimeoutOrNull(SHUTDOWN_TIMEOUT_MILLIS) { session.close() }
                 }
             }
         }
@@ -326,6 +347,8 @@ class SkydiveAgent(
         val precedingBatch = lastInputNtpMillis
         val previousEffects = effects
         val fresh = session.frameAfterInput
+        val batchInterrupt = interruptGeneration
+        interrupts.tryReceive()
         var broken = false
         for (update in updates) {
             currentCoroutineContext().ensureActive()
@@ -358,7 +381,7 @@ class SkydiveAgent(
                 } else {
                     !broken && ready && !stale
                 }
-            if (current && !checking && pending.isEmpty() && sentRevision == revision) {
+            if (current && !checking && pending.isEmpty() && sentRevision == revision && interruptGeneration == batchInterrupt) {
                 try {
                     val action = commands.parse(command)
                     succeeded = true
@@ -370,14 +393,24 @@ class SkydiveAgent(
                         is ScreenCommand.Input -> {
                             session.moveCursor(commands.x, commands.y)
                             repeat(action.count) {
-                                if (succeeded) succeeded = perform(action, type)
+                                if (succeeded) succeeded = perform(action, type, batchInterrupt)
                             }
                         }
 
                         is ScreenCommand.Wait -> {
-                            val correction = withTimeoutOrNull(action.millis) { corrections.receive() }
-                            if (correction != null) {
-                                steer(correction)
+                            val outcome =
+                                withTimeoutOrNull(action.millis) {
+                                    select {
+                                        corrections.onReceive { it }
+                                        interrupts.onReceive { null }
+                                    }
+                                }
+                            if (outcome != null) {
+                                steer(outcome)
+                                succeeded = false
+                            } else if (interruptGeneration != batchInterrupt) {
+                                commands.discardDrag()
+                                progress(SessionPhase.LISTENING, idle)
                                 succeeded = false
                             }
                         }
@@ -466,6 +499,7 @@ class SkydiveAgent(
     private suspend fun perform(
         action: ScreenCommand.Input,
         type: String,
+        batchInterrupt: Long,
     ): Boolean {
         currentCoroutineContext().ensureActive()
         val rev = sentRevision
@@ -474,7 +508,7 @@ class SkydiveAgent(
         var status = "outcome_unknown"
         try {
             withContext(NonCancellable) {
-                if (isStopped || rev != revision || session.visibleSinceMillis == null) {
+                if (isStopped || rev != revision || interruptGeneration != batchInterrupt || session.visibleSinceMillis == null) {
                     status = "not_dispatched"
                     return@withContext
                 }
@@ -514,6 +548,7 @@ class SkydiveAgent(
         const val NTP_EPOCH_MILLIS = 2_208_988_800_000L
         const val UNSUPPORTED_LIMIT = 20
         const val SPOKEN_LIMIT = 160
+        const val SHUTDOWN_TIMEOUT_MILLIS = 3_000L
         val POINTER_COMMANDS = setOf("computer.click", "computer.scroll", "computer.drag", "computer.release")
         val CODE = Regex("[A-Za-z0-9_.:-]{1,64}")
     }

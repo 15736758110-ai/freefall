@@ -28,6 +28,8 @@ internal class FreefallTts(
     private var failed = false
     private var closed = false
     private var pendingText: String? = null
+    private var pendingVoiceCommunication: Boolean = false
+    private var voiceCommunicationUsage: Boolean = false
     private var lastSpokenText: String? = null
     private var activeUtteranceId: String? = null
     private var speaking = false
@@ -46,7 +48,10 @@ internal class FreefallTts(
             if (notify) onSpeakingChanged(false)
         }
 
-    fun speak(rawText: String) {
+    fun speak(
+        rawText: String,
+        useVoiceCommunicationUsage: Boolean = false,
+    ) {
         val text = rawText.replace(Regex("\\s+"), " ").trim()
         if (text.isEmpty()) return
         synchronized(lock) {
@@ -55,9 +60,11 @@ internal class FreefallTts(
             lastSpokenText = text
             if (!ready) {
                 pendingText = text
+                pendingVoiceCommunication = useVoiceCommunicationUsage
                 ensureEngineLocked()
                 return
             }
+            applyAudioAttributesLocked(useVoiceCommunicationUsage)
             speakNowLocked(text)
         }
     }
@@ -130,21 +137,7 @@ internal class FreefallTts(
                 pendingText = null
                 return
             }
-            runCatching {
-                val usage =
-                    if (Build.VERSION.SDK_INT >= 26) {
-                        AudioAttributes.USAGE_ASSISTANT
-                    } else {
-                        AudioAttributes.USAGE_MEDIA
-                    }
-                current.setAudioAttributes(
-                    AudioAttributes
-                        .Builder()
-                        .setUsage(usage)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build(),
-                )
-            }.onFailure { Log.w(TAG, "Could not set TTS audio attributes", it) }
+            applyAudioAttributesLocked(pendingVoiceCommunication, force = true)
             current.setOnUtteranceProgressListener(
                 object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
@@ -182,6 +175,30 @@ internal class FreefallTts(
                 speakNowLocked(queued)
             }
         }
+    }
+
+    private fun applyAudioAttributesLocked(
+        useVoiceCommunication: Boolean,
+        force: Boolean = false,
+    ) {
+        val current = engine ?: return
+        if (!force && voiceCommunicationUsage == useVoiceCommunication) return
+        voiceCommunicationUsage = useVoiceCommunication
+        runCatching {
+            val usage =
+                when {
+                    useVoiceCommunication -> AudioAttributes.USAGE_VOICE_COMMUNICATION
+                    Build.VERSION.SDK_INT >= 26 -> AudioAttributes.USAGE_ASSISTANT
+                    else -> AudioAttributes.USAGE_MEDIA
+                }
+            current.setAudioAttributes(
+                AudioAttributes
+                    .Builder()
+                    .setUsage(usage)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build(),
+            )
+        }.onFailure { Log.w(TAG, "Could not set TTS audio attributes", it) }
     }
 
     private fun speakNowLocked(text: String) {

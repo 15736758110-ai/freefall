@@ -455,10 +455,18 @@ internal class ShizukuVirtualDisplay private constructor(
                 loadLib.invoke(Runtime.getRuntime(), dc, "android_servers")
                 val ids = dc.getMethod("getPhysicalDisplayIds").invoke(null) as LongArray
                 if (ids.isEmpty()) return false
-                val token = dc.getMethod("getPhysicalDisplayToken", Long::class.javaPrimitiveType).invoke(null, ids[0]) as IBinder
+                val getToken = dc.getMethod("getPhysicalDisplayToken", Long::class.javaPrimitiveType)
                 val sc = Class.forName("android.view.SurfaceControl")
-                sc.getMethod("setDisplayPowerMode", IBinder::class.java, Int::class.javaPrimitiveType).invoke(null, token, mode)
-                true
+                val setMode = sc.getMethod("setDisplayPowerMode", IBinder::class.java, Int::class.javaPrimitiveType)
+                var changed = false
+                for (id in ids) {
+                    val token = runCatching { getToken.invoke(null, id) as? IBinder }.getOrNull() ?: continue
+                    runCatching {
+                        setMode.invoke(null, token, mode)
+                        changed = true
+                    }
+                }
+                changed
             }.onFailure {
                 Log.w(TAG, "Could not set physical display power mode=$mode", it)
             }.getOrDefault(false)

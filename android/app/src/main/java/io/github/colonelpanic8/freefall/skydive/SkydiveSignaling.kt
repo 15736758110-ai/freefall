@@ -15,11 +15,17 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /** Subscription-only SkydiveEvents/1 WebRTC signaling endpoint (`POST /realtime/sd`). */
 class SkydiveSignaling(
@@ -45,8 +51,9 @@ class SkydiveSignaling(
             .newBuilder()
             .retryOnConnectionFailure(false)
             .followRedirects(false)
-            .callTimeout(45, TimeUnit.SECONDS)
-            .readTimeout(45, TimeUnit.SECONDS)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(25, TimeUnit.SECONDS)
+            .readTimeout(25, TimeUnit.SECONDS)
             .build()
 
     override suspend fun answer(
@@ -66,26 +73,49 @@ class SkydiveSignaling(
             suspendCancellableCoroutine { continuation ->
                 val call = http.newCall(request)
                 continuation.invokeOnCancellation { call.cancel() }
-                continuation.resumeWith(
-                    runCatching {
-                        call.execute().use { response ->
-                            if (!response.isSuccessful) {
-                                val reason =
-                                    when (response.code) {
-                                        401 -> "Sign in to ChatGPT again."
-                                        403 -> "This ChatGPT account may not have Skydive access."
-                                        429 -> "The account has reached a Skydive usage limit."
-                                        else -> "The experimental service rejected the screen session."
-                                    }
-                                throw SkydiveFailure("Skydive HTTP ${response.code}. $reason")
+                call.enqueue(
+                    object : Callback {
+                        override fun onFailure(
+                            call: Call,
+                            e: IOException,
+                        ) {
+                            if (continuation.isActive) {
+                                continuation.resumeWithException(e)
                             }
-                            val answer =
-                                Json
-                                    .parseToJsonElement(response.body.string())
-                                    .jsonObject
-                                    .obj("transport")
-                                    ?.str("sdp")
-                            answer?.takeIf { it.isNotBlank() } ?: throw SkydiveFailure("Skydive returned no WebRTC answer.")
+                        }
+
+                        override fun onResponse(
+                            call: Call,
+                            response: Response,
+                        ) {
+                            val result =
+                                runCatching {
+                                    response.use { res ->
+                                        if (!res.isSuccessful) {
+                                            val reason =
+                                                when (res.code) {
+                                                    401 -> "Sign in to ChatGPT again."
+                                                    403 -> "This ChatGPT account may not have Skydive access."
+                                                    429 -> "The account has reached a Skydive usage limit."
+                                                    else -> "The experimental service rejected the screen session."
+                                                }
+                                            throw SkydiveFailure("Skydive HTTP ${res.code}. $reason")
+                                        }
+                                        val answer =
+                                            Json
+                                                .parseToJsonElement(res.body.string())
+                                                .jsonObject
+                                                .obj("transport")
+                                                ?.str("sdp")
+                                        answer?.takeIf { it.isNotBlank() } ?: throw SkydiveFailure("Skydive returned no WebRTC answer.")
+                                    }
+                                }
+                            if (continuation.isActive) {
+                                result.fold(
+                                    onSuccess = { continuation.resume(it) },
+                                    onFailure = { continuation.resumeWithException(it) },
+                                )
+                            }
                         }
                     },
                 )

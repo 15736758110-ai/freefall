@@ -13,6 +13,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -20,6 +21,7 @@ import io.github.colonelpanic8.freefall.MainActivity
 import io.github.colonelpanic8.freefall.R
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 
 enum class ServiceCoverage {
     NONE,
@@ -33,6 +35,7 @@ data class NotificationSnapshot(
     val pausedInApp: Boolean,
     val micMuted: Boolean,
     val canToggleMic: Boolean,
+    val canInterrupt: Boolean = false,
 )
 
 interface FreefallServiceHost {
@@ -47,6 +50,8 @@ interface FreefallServiceHost {
     fun onEndFromNotification()
 
     fun onToggleMuteFromNotification()
+
+    fun onInterruptFromNotification() {}
 
     fun onServiceStoppedUnexpectedly(reason: String)
 }
@@ -89,6 +94,7 @@ class FreefallService : Service() {
         when (intent?.action) {
             ACTION_END -> host?.onEndFromNotification()
             ACTION_TOGGLE_MIC -> host?.onToggleMuteFromNotification()
+            ACTION_INTERRUPT -> host?.onInterruptFromNotification()
         }
         if (gate.foregrounded()) {
             stopCoverage()
@@ -211,6 +217,16 @@ class FreefallService : Service() {
                 .addAction(0, "End Freefall", stopIntent)
                 .setPriority(NotificationCompat.PRIORITY_LOW)
 
+        if (snapshot.canInterrupt) {
+            val interruptIntent =
+                PendingIntent.getService(
+                    this,
+                    3,
+                    Intent(this, FreefallService::class.java).apply { action = ACTION_INTERRUPT },
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                )
+            builder.addAction(0, "Interrupt", interruptIntent)
+        }
         if (!snapshot.pausedInApp && snapshot.canToggleMic) {
             val muteIntent =
                 PendingIntent.getService(
@@ -288,9 +304,12 @@ class FreefallService : Service() {
         private const val ACTION_UPGRADE = "io.github.colonelpanic8.freefall.UPGRADE"
         private const val ACTION_END = "io.github.colonelpanic8.freefall.END"
         private const val ACTION_TOGGLE_MIC = "io.github.colonelpanic8.freefall.TOGGLE_MIC"
+        private const val ACTION_INTERRUPT = "io.github.colonelpanic8.freefall.INTERRUPT"
         private const val START_DENIED = "Android did not allow Freefall to keep running in the background."
         private const val WAKE_LOCK_TAG = "freefall:virtual_display"
         private const val WAKE_LOCK_MAX_MILLIS = 60L * 60L * 1000L
+        private const val START_TIMEOUT_MILLIS = 8_000L
+        private const val TAG = "FreefallService"
 
         @Volatile var microphoneRefused = false
             private set
@@ -336,7 +355,14 @@ class FreefallService : Service() {
         suspend fun ensureStarted(context: Context): Boolean {
             val current = promotion.value
             if (current != ServiceCoverage.LONG_RUNNING && current != ServiceCoverage.SHORT_SERVICE) start(context)
-            val mode = promotion.first { it != null }
+            val mode = withTimeoutOrNull(START_TIMEOUT_MILLIS) { promotion.first { it != null } }
+            if (mode == null) {
+                Log.w(TAG, "Timed out waiting for FreefallService foreground promotion")
+                gate.startRejected()
+                promotion.value = ServiceCoverage.NONE
+                runCatching { context.stopService(Intent(context, FreefallService::class.java)) }
+                return false
+            }
             return mode != ServiceCoverage.NONE
         }
 

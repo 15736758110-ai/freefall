@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.util.Log
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import io.github.colonelpanic8.freefall.auth.ChatGptAccount
@@ -81,6 +82,7 @@ data class SessionUiState(
     val steps: List<PhoneActionStep> = emptyList(),
     val effects: Int = 0,
     val micMuted: Boolean = false,
+    val speaking: Boolean = false,
     val lastResult: SessionResult? = null,
     val errorBanner: String? = null,
 )
@@ -279,8 +281,10 @@ class FreefallController(
             )
         activeJob =
             scope.launch {
+                Log.i(TAG, "Starting session mode=${profile.mode} virtual=${profile.virtualDisplay}")
                 val promoted = FreefallService.ensureStarted(app)
                 if (!promoted) {
+                    Log.w(TAG, "FreefallService foreground promotion failed")
                     activeProfile = null
                     mutableSession.value =
                         SessionUiState(
@@ -307,6 +311,7 @@ class FreefallController(
                                     effects = progress.effects,
                                 )
                         }
+                    Log.i(TAG, "Session finished outcome=${result.outcome} effects=${result.effects} summary=${result.summary}")
                     mutableSession.value =
                         SessionUiState(
                             active = false,
@@ -347,6 +352,26 @@ class FreefallController(
 
     fun toggleMute() {
         activeSession?.toggleMute()
+    }
+
+    /**
+     * Stops spoken TTS playback and aborts remaining queued inputs in the current batch without
+     * closing the session, immediately returning to listening.
+     */
+    fun interruptCurrentOutput() {
+        if (!mutableSession.value.active) return
+        activeSession?.interrupt()
+        activeAgent?.interruptCurrentWork()
+        mutableSession.value =
+            mutableSession.value.copy(
+                speaking = false,
+                phase =
+                    if (mutableSession.value.phase == SessionPhase.CONNECTING) {
+                        SessionPhase.CONNECTING
+                    } else {
+                        SessionPhase.LISTENING
+                    },
+            )
     }
 
     fun startFromAssistant(locked: Boolean): AssistantLaunchResult {
@@ -461,6 +486,7 @@ class FreefallController(
             when {
                 paused -> "Paused · open in Freefall"
                 state.phase == SessionPhase.CONNECTING -> "Connecting · $suffix"
+                state.speaking -> "Speaking · $suffix"
                 state.phase == SessionPhase.ACTING -> "Acting · $suffix"
                 state.micMuted -> "Mic off · $suffix"
                 else -> "Listening · $suffix"
@@ -485,12 +511,16 @@ class FreefallController(
                 }
             }
         val micWanted = activeProfile?.forceLiveMic == true || settings.current.liveMic
+        val canInterrupt =
+            !paused &&
+                (state.speaking || state.phase == SessionPhase.ACTING || state.phase == SessionPhase.THINKING)
         return NotificationSnapshot(
             title = title,
             details = details,
             pausedInApp = paused,
             micMuted = state.micMuted,
             canToggleMic = micWanted && hasMicPermission(),
+            canInterrupt = canInterrupt,
         )
     }
 
@@ -589,6 +619,9 @@ class FreefallController(
             onMuteChanged = { muted ->
                 mutableSession.value = mutableSession.value.copy(micMuted = muted)
             },
+            onSpeakingChanged = { speaking ->
+                mutableSession.value = mutableSession.value.copy(speaking = speaking)
+            },
             onPreviewFrame = { frame ->
                 mutableVirtualPreview.value = frame
             },
@@ -658,5 +691,9 @@ class FreefallController(
                 ScreenRouteStatus("portal", "Portal", ScreenRouteStatus.Health.ERROR, problem)
             }
         }
+    }
+
+    private companion object {
+        const val TAG = "FreefallController"
     }
 }
