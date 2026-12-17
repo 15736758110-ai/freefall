@@ -1,3 +1,3 @@
-* Fixed: Windows keyboard virtual-key mapping (shifted chords, non-Latin layouts, punctuation holds), positional scroll, modifier drags, UTF-8 local speech, and WASAPI output sample formats.
-* Changed: Windows native capture now avoids unnecessary JPEG round-trips and tracks mid-session display changes.
-* Added: `--list-displays` CLI support on Windows.
+* Added: Enabled `--list-displays` on Windows to list active monitors for `--monitors`.
+* Changed: Single-monitor Windows native WebRTC capture now emits raw RGB frames directly without an unnecessary JPEG encode/decode round-trip, and reconciles monitor geometry on display changes so capture and pointer alignment stay in sync.
+* ...see CHANGELOG.md for the rest.
