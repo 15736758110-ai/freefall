@@ -5,6 +5,7 @@ import android.os.Looper
 import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -25,7 +26,6 @@ import org.webrtc.VideoFrame
 import java.io.Closeable
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -66,14 +66,41 @@ internal data class SkydiveMediaStats(
     }
 }
 
+internal class IceGathering {
+    private val firstCandidate = CompletableDeferred<Unit>()
+    private val completedWithCandidates = CompletableDeferred<Boolean>()
+
+    fun candidate() {
+        firstCandidate.complete(Unit)
+    }
+
+    fun complete() {
+        completedWithCandidates.complete(firstCandidate.isCompleted)
+    }
+
+    fun fail(error: Throwable) {
+        completedWithCandidates.completeExceptionally(error)
+        firstCandidate.completeExceptionally(error)
+    }
+
+    suspend fun await(): Boolean =
+        withTimeoutOrNull(3_000L) {
+            // Android can report COMPLETE before delivering the initial interfaces and never repeat it.
+            if (!completedWithCandidates.await()) {
+                firstCandidate.await()
+                // Allow the remaining addresses to join the single, non-trickled offer.
+                delay(150L)
+            }
+        } != null
+}
+
 internal class SkydivePeer(
     private val factory: PeerConnectionFactory,
 ) : Closeable {
-    private val gathered = CompletableDeferred<Unit>()
+    private val gathering = IceGathering()
     private val opened = CompletableDeferred<Unit>()
     private val created = CompletableDeferred<Unit>()
     private val closed = AtomicBoolean()
-    private val candidates = AtomicInteger()
     private val handler = Handler(Looper.getMainLooper())
     private val disconnectTimeout = Runnable { if (!closed.get()) disconnected() }
     val events = Channel<String>(Channel.UNLIMITED)
@@ -93,7 +120,7 @@ internal class SkydivePeer(
     private fun disconnected(error: SkydiveFailure = SkydiveDisconnected()) {
         handler.removeCallbacks(disconnectTimeout)
         connected = false
-        gathered.completeExceptionally(error)
+        gathering.fail(error)
         opened.completeExceptionally(error)
         created.completeExceptionally(error)
         events.close(error)
@@ -129,11 +156,11 @@ internal class SkydivePeer(
             override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
 
             override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) {
-                if (state == PeerConnection.IceGatheringState.COMPLETE) gathered.complete(Unit)
+                if (state == PeerConnection.IceGatheringState.COMPLETE) gathering.complete()
             }
 
             override fun onIceCandidate(candidate: IceCandidate) {
-                candidates.incrementAndGet()
+                gathering.candidate()
             }
 
             override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>) = Unit
@@ -243,14 +270,18 @@ internal class SkydivePeer(
                 }
             },
         )
-        budget.run("Preparing WebRTC", 5_000L) {
-            val offer = createDescription { connection.createOffer(it, MediaConstraints()) }
-            applyDescription { connection.setLocalDescription(it, offer) }
-            val complete = withTimeoutOrNull(ICE_GATHER_TIMEOUT_MS) { gathered.await() } != null
-            Log.i(TAG, "ICE gathering complete=$complete candidates=${candidates.get()}")
-        }
-        val sdp = connection.localDescription?.description ?: throw SkydiveFailure("WebRTC did not produce a screen offer.")
-        if (candidates.get() == 0 && !sdp.contains("a=candidate:")) throw OfferNotSent()
+        val sdp =
+            budget.run("Preparing WebRTC", 5_000L) {
+                val offer = createDescription { connection.createOffer(it, MediaConstraints()) }
+                applyDescription { connection.setLocalDescription(it, offer) }
+                val complete = gathering.await()
+                if (opened.isCancelled) throw SkydiveDisconnected()
+                val description = connection.localDescription?.description ?: throw SkydiveFailure("WebRTC did not produce a screen offer.")
+                val count = description.lineSequence().count { it.startsWith("a=candidate:") }
+                Log.i(TAG, "ICE gathering complete=$complete candidates=$count")
+                if (count == 0) throw OfferNotSent()
+                description
+            }
         val answer =
             budget.run("Connecting to Skydive", 12_000L) {
                 signaler.answer(sdp, goal, display, supportsPinch)
@@ -295,7 +326,6 @@ internal class SkydivePeer(
 
     private companion object {
         const val TAG = "FreefallPeer"
-        const val ICE_GATHER_TIMEOUT_MS = 3_000L
         const val DISCONNECT_GRACE_MS = 8_000L
     }
 }
