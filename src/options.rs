@@ -331,8 +331,8 @@ pub struct Options {
     /// Portal input transport on GNOME and KDE Wayland (default: auto).
     #[arg(long, value_enum, value_name = "TRANSPORT")]
     portal_input: Option<PortalInputMode>,
-    /// List active X11 connectors and exit without starting a session.
-    #[cfg(target_os = "linux")]
+    /// List active displays (X11 connectors on Linux, monitors on Windows) and exit without starting a session.
+    #[cfg(any(target_os = "linux", windows))]
     #[arg(long)]
     pub list_displays: bool,
     #[cfg(target_os = "linux")]

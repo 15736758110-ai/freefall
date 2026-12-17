@@ -13,6 +13,13 @@ mod windows;
 pub(crate) mod x11;
 #[cfg(target_os = "linux")]
 pub use x11::list as list_x11_displays;
+#[cfg(windows)]
+pub fn list_windows_displays() -> Result<()> {
+    for monitor in Monitor::list_windows_sync()? {
+        println!("{}", monitor.summary());
+    }
+    Ok(())
+}
 
 use std::{
     sync::{Arc, RwLock},

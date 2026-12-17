@@ -37,6 +37,10 @@ fn run(mut opts: Options) -> Result<()> {
     if opts.list_displays {
         return freefall::backend::list_x11_displays();
     }
+    #[cfg(windows)]
+    if opts.list_displays {
+        return freefall::backend::list_windows_displays();
+    }
     opts.load_session_config()?;
     opts.validate()?;
     if !(opts.demo || opts.print_context || opts.install_gnome_extension) {
