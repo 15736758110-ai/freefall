@@ -922,16 +922,11 @@ impl Options {
         if let Some(path) = &self.audio_output {
             ensure!(!path.exists(), "Choose a new file for --audio-output");
         }
+        #[cfg(not(windows))]
         if self.speak_labels() {
-            #[cfg(not(windows))]
             ensure!(
                 executable("espeak-ng").is_some(),
                 "Local readback requires espeak-ng"
-            );
-            #[cfg(windows)]
-            ensure!(
-                executable("powershell").is_some() || executable("pwsh").is_some(),
-                "Local readback requires PowerShell on Windows"
             );
         }
         #[cfg(not(windows))]

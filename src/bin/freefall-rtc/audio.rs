@@ -1188,6 +1188,29 @@ mod wasapi {
             }
         }
     }
+
+    #[cfg(test)]
+    #[tokio::test]
+    #[ignore = "requires a Windows audio output device, sends silence only"]
+    async fn windows_speaker_smoke() -> Result<()> {
+        let cancel = CancellationToken::new();
+        let policy = BackoffPolicy {
+            max_retries: 0,
+            ..BackoffPolicy::RTC
+        };
+        let mut speaker = Speaker::open(None, policy, cancel.clone())?;
+        speaker.write(&[0; FRAME * 5])?;
+        // Opening can succeed while reconnecting. Require actual playback callbacks.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !speaker.buffer.lock().unwrap().queue.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .context("WASAPI did not consume queued silence")?;
+        cancel.cancel();
+        Ok(())
+    }
 }
 
 #[cfg(not(windows))]

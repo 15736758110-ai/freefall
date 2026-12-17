@@ -1,15 +1,21 @@
 //! Optional local speech for labels only. App text is never read aloud.
-use std::{
-    process::Stdio,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
+#[cfg(not(windows))]
 use anyhow::{Result, ensure};
-use tokio::{io::AsyncWriteExt, sync::broadcast, task::JoinHandle, time::timeout};
+use tokio::{sync::broadcast, task::JoinHandle, time::timeout};
 
-use crate::process::command;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::speak;
 
+#[cfg(not(windows))]
 async fn pipe(program: &str, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
+    use crate::process::command;
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
     let mut proc = command(program)
         .args(args)
         .stdin(Stdio::piped())
@@ -59,30 +65,6 @@ async fn speak(text: &str, speaker_device: Option<&str>) -> Result<()> {
         args.push(dev);
     }
     pipe("pacat", &args, &wav[offset..]).await?;
-    Ok(())
-}
-
-#[cfg(windows)]
-async fn speak(text: &str, _speaker_device: Option<&str>) -> Result<()> {
-    // Use Windows' built-in SAPI COM voice via PowerShell, setting UTF-8 stdin
-    // encoding so non-ASCII labels (em-dashes, smart quotes, accents) are not
-    // mojibaked by the legacy OEM codepage, and using SAPI.SpVoice so both
-    // Windows PowerShell 5.1 (`powershell`) and PowerShell 7 (`pwsh`) work.
-    let shell = crate::options::executable("powershell")
-        .or_else(|| crate::options::executable("pwsh"))
-        .ok_or_else(|| anyhow::anyhow!("PowerShell required for local speech on Windows"))?;
-    let script = concat!(
-        "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; ",
-        "$t = [Console]::In.ReadToEnd(); ",
-        "if ($t) { (New-Object -ComObject SAPI.SpVoice).Speak($t) | Out-Null }"
-    );
-    let shell_str = shell.to_string_lossy();
-    pipe(
-        &shell_str,
-        &["-NoProfile", "-NonInteractive", "-Command", script],
-        text.as_bytes(),
-    )
-    .await?;
     Ok(())
 }
 

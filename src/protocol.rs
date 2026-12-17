@@ -949,7 +949,7 @@ pub(crate) async fn probe_report_for(
         "chrome",
     ];
     #[cfg(windows)]
-    let tools: &[&str] = &["adb", "powershell", "codex", "chrome"];
+    let tools: &[&str] = &["adb", "codex", "chrome"];
     let mut tool_checks = Vec::with_capacity(tools.len() + 2);
     for tool in tools {
         let path = if *tool == "chrome" {

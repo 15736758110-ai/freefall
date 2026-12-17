@@ -236,7 +236,7 @@ Wait for `[READY]`, switch to the window you want help with, and speak (*“What
 
 - On Linux and Windows, add `--system-audio` to share playback from the default output (PulseAudio/PipeWire-Pulse monitor via `pacat` on Linux, WASAPI loopback on Windows). With both mic and system audio enabled, Freefall offers two Opus tracks and falls back to voice-activity switching if the server accepts one.
 - Interactive commands: `/overlay off` and `/overlay on` hide/restore ink locally (keeping drawings received while hidden), `/clear` erases ink, and `/quit`, `EOF`, or `Ctrl+C` disconnects. Default terminal timeout is 35s (unlimited in `--bar` and `--ui`). Add `--no-overlay` to let Skydive draw directly inside a paint app.
-- The native Rust transport emits `[SKYDIVE TEXT]`, `[SKYDIVE CLEAR]`, and `[DISCONNECTED]` on stdout for scripts and wrappers. Pass `--speak-labels` for optional local speech readback (`espeak-ng` on Linux, Windows Speech API on Windows).
+- The native Rust transport emits `[SKYDIVE TEXT]`, `[SKYDIVE CLEAR]`, and `[DISCONNECTED]` on stdout for scripts and wrappers. Pass `--speak-labels` for optional local speech readback (`espeak-ng` on Linux, Windows Speech API on Windows). On Windows, labels play through the selected `--speaker-device` when SAPI exposes that device, with the default speaker as a fallback.
 
 ### 4. Optional Chrome control page (`--ui`)
 
@@ -347,7 +347,7 @@ Optional runtime tools on `PATH`: `pacat` (`pulseaudio-utils` / `pipewire-pulse`
 
 #### Windows
 
-Install Rust (`x86_64-pc-windows-msvc`), Visual Studio C++ Build Tools, CMake, NASM, and Git for Windows:
+Install stable Rust (`x86_64-pc-windows-msvc`), Visual Studio C++ Build Tools with the Windows SDK, CMake, NASM, Git for Windows, and PowerShell 7. Leave `CMAKE_GENERATOR` unset so Cargo selects Visual Studio and builds Opus with the static MSVC runtime.
 
 ```powershell
 pwsh -File scripts\prepare-deps.ps1
@@ -355,7 +355,13 @@ $env:CMAKE_POLICY_VERSION_MINIMUM = "3.5"
 cargo build --release --locked --bin freefall --bin freefall-rtc
 ```
 
-Keep `freefall-rtc.exe` next to `freefall.exe`.
+Keep `freefall-rtc.exe` next to `freefall.exe`. Run `.\target\release\freefall.exe --list-displays` to check monitor names and indices. Try `.\target\release\freefall.exe --mode windows --demo --monitors 1` to test the overlay without opening a session.
+
+The following optional tests require an interactive desktop, a speaker, and an installed Windows voice. They capture frames in memory, send silence to the speaker, and synthesize speech into a temporary WAV. They do not use the microphone or connect to Skydive.
+
+```powershell
+cargo test --release --locked --lib --bin freefall-rtc windows_ -- --ignored --nocapture --test-threads=1
+```
 
 </details>
 

@@ -7,6 +7,8 @@
 
 use std::time::{Duration, Instant};
 
+mod hdr;
+
 use anyhow::{Result, ensure};
 use bytes::Bytes;
 use image::{RgbImage, codecs::jpeg::JpegEncoder};
@@ -377,32 +379,42 @@ pub(crate) fn gdi_cursor_draw_pos(
     Some((i32::try_from(local_x).ok()?, i32::try_from(local_y).ok()?))
 }
 
-/// Copy a possibly row-padded BGRA surface into a tightly-packed reusable `Vec<u8>`.
-pub(crate) fn copy_strided_bgra(
+/// Copy a row-padded BGRA8 or scRGB FP16 surface into a reusable BGRA8 buffer.
+fn copy_strided_bgra(
     src: &[u8],
     src_stride: usize,
     width: u32,
     height: u32,
     dst: &mut Vec<u8>,
+    hdr: Option<&hdr::SdrLookup>,
 ) -> Result<()> {
     ensure!(
         width > 0 && height > 0 && u64::from(width) * u64::from(height) <= MAX_CAPTURE_PIXELS,
         "Invalid capture dimensions: {width}x{height}"
     );
     let row_bytes = width as usize * 4;
+    let src_bytes = if hdr.is_some() {
+        row_bytes * 2
+    } else {
+        row_bytes
+    };
     ensure!(
-        src_stride >= row_bytes,
-        "Source stride {src_stride} smaller than row width {row_bytes}"
+        src_stride >= src_bytes,
+        "Source stride {src_stride} smaller than row width {src_bytes}"
     );
-    let min_src_len = (height as usize - 1) * src_stride + row_bytes;
+    let min_src_len = (height as usize - 1) * src_stride + src_bytes;
     ensure!(
         src.len() >= min_src_len,
-        "Source BGRA buffer too small: {} < {min_src_len}",
+        "Source desktop buffer too small: {} < {min_src_len}",
         src.len()
     );
     let total = row_bytes * height as usize;
     dst.resize(total, 0);
-    if src_stride == row_bytes {
+    if let Some(lut) = hdr {
+        for (src, dst) in src.chunks(src_stride).zip(dst.chunks_exact_mut(row_bytes)) {
+            lut.convert_row(&src[..src_bytes], dst);
+        }
+    } else if src_stride == row_bytes {
         dst.copy_from_slice(&src[..total]);
     } else {
         for y in 0..height as usize {
@@ -673,7 +685,8 @@ mod platform {
                 Dxgi::{
                     Common::{
                         DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
-                        DXGI_MODE_ROTATION_IDENTITY, DXGI_SAMPLE_DESC,
+                        DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION_IDENTITY,
+                        DXGI_SAMPLE_DESC,
                     },
                     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
                     DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_NOT_FOUND,
@@ -701,7 +714,7 @@ mod platform {
 
     use super::{
         CursorShape, CursorShapeKind, DxgiPolicy, FrameEncoder, MAX_CAPTURE_PIXELS, MonitorTarget,
-        OutputCandidate, composite_dxgi_cursor, copy_strided_bgra, gdi_cursor_draw_pos,
+        OutputCandidate, composite_dxgi_cursor, copy_strided_bgra, gdi_cursor_draw_pos, hdr,
         reconcile_monitor_target, restore_patch, select_dxgi_output,
     };
     use crate::{
@@ -777,6 +790,8 @@ mod platform {
         context: ID3D11DeviceContext,
         duplication: IDXGIOutputDuplication,
         desktop_offset: (i32, i32),
+        device_name: [u16; 32],
+        hdr_lut: Option<hdr::SdrLookup>,
         staging: Option<ID3D11Texture2D>,
         staging_dims: (u32, u32),
         staging_format: DXGI_FORMAT,
@@ -898,6 +913,10 @@ mod platform {
                 context,
                 duplication,
                 desktop_offset,
+                device_name: unsafe { output.GetDesc() }
+                    .map(|d| d.DeviceName)
+                    .unwrap_or_default(),
+                hdr_lut: None,
                 staging: None,
                 staging_dims: (0, 0),
                 staging_format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1030,13 +1049,22 @@ mod platform {
                             })?;
                             let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
                             unsafe { tex.GetDesc(&mut tex_desc) };
-                            if tex_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
-                                && tex_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-                            {
-                                return Err(DxgiError::Permanent(anyhow!(
-                                    "Unsupported DXGI desktop format {:?}",
-                                    tex_desc.Format
-                                )));
+                            let is_hdr = match tex_desc.Format {
+                                DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
+                                    false
+                                }
+                                DXGI_FORMAT_R16G16B16A16_FLOAT => true,
+                                _ => {
+                                    return Err(DxgiError::Permanent(anyhow!(
+                                        "Unsupported DXGI desktop format {:?}",
+                                        tex_desc.Format
+                                    )));
+                                }
+                            };
+                            if is_hdr && self.hdr_lut.is_none() {
+                                let white = hdr::sdr_white(&self.device_name).unwrap_or(1.0);
+                                println!("[WINDOWS] DXGI scRGB desktop, SDR white {white:.2}");
+                                self.hdr_lut = Some(hdr::SdrLookup::new(white));
                             }
 
                             let staging = self.ensure_staging(
@@ -1088,6 +1116,7 @@ mod platform {
                                 tex_desc.Width,
                                 tex_desc.Height,
                                 &mut self.desktop_bgra,
+                                self.hdr_lut.as_ref().filter(|_| is_hdr),
                             )
                             .map_err(DxgiError::Transient)?;
                             self.desktop_dims = (tex_desc.Width, tex_desc.Height);
@@ -1644,6 +1673,62 @@ mod platform {
             }
         }
     }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop, captures frames in memory only"]
+    fn windows_desktop_capture_smoke() -> Result<()> {
+        use crate::backend::capture::scale_screen;
+        use crate::frame::RawPixelFormat;
+        use windows_sys::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+        };
+
+        // Rust runs this test on its own thread, without the binary's DPI setup.
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let monitors = Monitor::list_windows_sync()?;
+        ensure!(!monitors.is_empty(), "No active Windows monitors");
+        for monitor in monitors {
+            let (x, y, w, h) = monitor.rect;
+            let screen = scale_screen(w, h)?;
+            let target = MonitorTarget {
+                id: monitor.id,
+                offset: (x, y),
+                dimensions: (w, h),
+            };
+            let mut capture = WinCapturer::new(target, Some(monitor.device_name));
+            for force_gdi in [false, true] {
+                if force_gdi {
+                    capture.dxgi = None;
+                    capture.dxgi_policy = DxgiPolicy::PermanentFallback;
+                }
+                let raw = capture.capture_frame(screen, None, FrameEncoding::NativeRaw)?;
+                assert_eq!(raw.offset, target.offset);
+                assert_eq!(raw.dimensions, target.dimensions);
+                let VideoFrame::Raw {
+                    format,
+                    width,
+                    height,
+                    data,
+                } = raw.frame
+                else {
+                    anyhow::bail!("Native capture returned JPEG");
+                };
+                assert_eq!(format, RawPixelFormat::Rgb24);
+                assert_eq!((width, height), (screen.width, screen.height));
+                assert_eq!(data.len(), format.payload_len(width, height)?);
+                let jpeg = capture.capture_frame(screen, None, FrameEncoding::Jpeg)?;
+                let VideoFrame::Jpeg(bytes) = jpeg.frame else {
+                    anyhow::bail!("JPEG capture returned raw pixels");
+                };
+                let decoded = image::load_from_memory(&bytes)?;
+                assert_eq!((decoded.width(), decoded.height()), (width, height));
+                if force_gdi {
+                    assert!(capture.active_backend == ActiveBackend::Gdi);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1866,11 +1951,37 @@ mod tests {
             7, 8, 9, 255, 10, 11, 12, 255, 88, 88, 88, 88, // row 1 + padding
         ];
         let mut dst = Vec::new();
-        copy_strided_bgra(&src, 12, 2, 2, &mut dst)?;
+        copy_strided_bgra(&src, 12, 2, 2, &mut dst, None)?;
         assert_eq!(
             dst,
             vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn hdr_desktop_respects_sdr_white_channels_stride_and_clipping() -> Result<()> {
+        let lut = hdr::SdrLookup::new(2.0);
+        let src: Vec<u8> = [
+            2.0,
+            1.0,
+            0.0,
+            1.0, // white red, half green, no blue
+            0.0,
+            0.0, // padding
+            -0.5,
+            f32::NAN,
+            4.0,
+            0.0,
+        ]
+        .into_iter()
+        .flat_map(|v| half::f16::from_f32(v).to_le_bytes())
+        .collect();
+        let mut dst = Vec::new();
+        copy_strided_bgra(&src, 12, 1, 2, &mut dst, Some(&lut))?;
+        assert_eq!(dst, [0, 188, 255, 255, 255, 0, 0, 255]);
+        assert!(copy_strided_bgra(&src, 4, 1, 2, &mut dst, Some(&lut)).is_err());
+        assert!(copy_strided_bgra(&src[..19], 12, 1, 2, &mut dst, Some(&lut)).is_err());
         Ok(())
     }
 
