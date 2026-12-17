@@ -857,6 +857,11 @@ pub fn is_drawing(kind: &str) -> bool {
     )
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn x11_caption_text(raw: &str) -> &str {
+    raw.strip_prefix("@label ").unwrap_or(raw)
+}
+
 pub fn is_reply(cmd: &Value) -> bool {
     let Some(kind) = cmd["type"].as_str() else {
         return false;
@@ -963,6 +968,62 @@ impl Ink {
         Ok(short == "clear")
     }
 
+    // The ink protocol draws boxes as closed pen paths. Only infer a label
+    // inside an intact rectangle, never from the bounds of an arrow, line, or
+    // retraced open corner. For nested boxes, prefer the innermost containing
+    // box (breaking ties by most recently drawn).
+    #[cfg(target_os = "linux")]
+    fn label_box(&self, x: f32, y: f32) -> Option<Rect> {
+        let mut best: Option<(f32, Rect)> = None;
+        for item in self.items.iter().rev() {
+            let InkItem::Pen(stroke) = item else {
+                continue;
+            };
+            let rect = stroke.path.bounds();
+            let points = stroke.path.points();
+            if !stroke.erasers.is_empty()
+                || x <= rect.left()
+                || x >= rect.right()
+                || y <= rect.top()
+                || y >= rect.bottom()
+                || points.len() < 5
+                || points.first() != points.last()
+                || !points.windows(2).all(|pair| {
+                    let (a, b) = (pair[0], pair[1]);
+                    (a.x == b.x && (a.x == rect.left() || a.x == rect.right()))
+                        || (a.y == b.y && (a.y == rect.top() || a.y == rect.bottom()))
+                })
+            {
+                continue;
+            }
+            // A closed boundary path encloses |W| * width * height area.
+            // Requiring |2 * signed_area| >= width * height guarantees winding
+            // number |W| >= 1, rejecting retraced L/C shapes with missing sides.
+            let (ox, oy) = (f64::from(rect.left()), f64::from(rect.top()));
+            let twice_area: f64 = points
+                .windows(2)
+                .map(|pair| {
+                    let (ax, ay) = (f64::from(pair[0].x) - ox, f64::from(pair[0].y) - oy);
+                    let (bx, by) = (f64::from(pair[1].x) - ox, f64::from(pair[1].y) - oy);
+                    ax * by - bx * ay
+                })
+                .sum();
+            let box_area = f64::from(rect.width()) * f64::from(rect.height());
+            if twice_area.abs() < box_area {
+                continue;
+            }
+            let inset = stroke.width / 2. + 1.;
+            let Some(inner) = rect.inset(inset, inset) else {
+                continue;
+            };
+            let area = rect.width() * rect.height();
+            if best.is_none_or(|(best_area, _)| area < best_area) {
+                best = Some((area, inner));
+            }
+        }
+        best.map(|(_, rect)| rect)
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn caption<'a>(
         &mut self,
@@ -970,7 +1031,7 @@ impl Ink {
         layout: &crate::backend::x11::Layout,
     ) -> Result<Option<&'a str>> {
         let raw = cmd["text"].as_str().context("Missing ink text")?;
-        let text = raw.strip_prefix("@label ").unwrap_or(raw);
+        let text = x11_caption_text(raw);
         ensure!(
             !text.trim().is_empty() && !text.contains('\0') && text.len() <= 65536,
             "Invalid ink text"
@@ -982,7 +1043,7 @@ impl Ink {
         };
         let (x, y) = path[0];
         self.positions.insert("text1".into(), *path.last().unwrap());
-        if raw == text || x < 0. || y < 0. {
+        if x < 0. || y < 0. {
             return Ok(Some(text));
         }
         let cursor = crate::cursor::Cursor {
@@ -1000,6 +1061,28 @@ impl Ink {
         else {
             return Ok(Some(text));
         };
+        let scale = f64::from(layout.screen.height) / f64::from(layout.bounds.height);
+        if let Some(area) = self.label_box(x as f32, y as f32) {
+            // A box can straddle two displays or a gap. Center its label on
+            // the part of the box visible on the output containing the point.
+            let (left, top) = layout.video_point((rect.x, rect.y));
+            let (right, bottom) =
+                layout.video_point((rect.x + rect.width as i32, rect.y + rect.height as i32));
+            let color = Color::parse(cmd["color"].as_str().unwrap_or("primary"));
+            if let Some(output) =
+                Rect::from_ltrb(left as f32, top as f32, right as f32, bottom as f32)
+                && let Some(area) = area.intersect(&output)
+                && let Some(card) = Card::diagram_label(text, color, area, scale as f32)?
+            {
+                self.items.push(InkItem::Card(card));
+                self.can_stack = false;
+                self.compact_if_needed()?;
+                return Ok(None);
+            }
+        }
+        if raw == text {
+            return Ok(Some(text));
+        }
         // Keep a short, intentional callout on its target output, including
         // the background padding. Longer labels become floating captions.
         let width = rect.width as i32;
@@ -1014,7 +1097,6 @@ impl Ink {
                 .1
                 .clamp(rect.y + 4, rect.y + height - block.height - 4),
         ));
-        let scale = f64::from(layout.screen.height) / f64::from(layout.bounds.height);
         self.apply(&serde_json::json!({
             "type":"annotations.label", "text":text, "color":cmd["color"], "size": 17.0 * scale, "at":at
         }))?;
@@ -1067,7 +1149,7 @@ impl Ink {
                     }
                     InkItem::Card(card) => {
                         let outcome = card.erase(&path, &eraser)?;
-                        cleared |= outcome != EraseOutcome::Missed;
+                        cleared |= card.is_reply() && outcome != EraseOutcome::Missed;
                         outcome
                     }
                 };
@@ -1117,12 +1199,14 @@ impl Ink {
         if self.base_replies.is_none()
             && self.items[..compact_end]
                 .iter()
-                .any(|item| matches!(item, InkItem::Card(_)))
+                .any(|item| matches!(item, InkItem::Card(card) if card.is_reply()))
         {
             self.base_replies = Some(self.surface()?);
         }
         for item in self.items.drain(..compact_end) {
-            if let (InkItem::Card(card), Some(coverage)) = (&item, &mut self.base_replies) {
+            if let (InkItem::Card(card), Some(coverage)) = (&item, &mut self.base_replies)
+                && card.is_reply()
+            {
                 let bounds = card.bounds();
                 let mask = card.coverage()?;
                 coverage.draw_pixmap(

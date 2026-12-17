@@ -57,7 +57,12 @@ impl Screen {
         } else {
             None
         };
-        let mut session = self.session_with_bindings(opts, &bindings, displays.as_deref());
+        #[cfg(target_os = "linux")]
+        let x11_replies = opts.replies.is_some() || (opts.bar && capture.is_x11());
+        #[cfg(not(target_os = "linux"))]
+        let x11_replies = false;
+        let mut session =
+            self.session_with_bindings(opts, &bindings, displays.as_deref(), x11_replies);
         if let Some(layout) = capture.layout()
             && let Some(context) = session["context"].as_str()
         {
@@ -67,10 +72,20 @@ impl Screen {
     }
 
     pub fn session(self, opts: &Options) -> Value {
-        self.session_with_bindings(opts, "", None)
+        #[cfg(target_os = "linux")]
+        let x11_replies = opts.replies.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let x11_replies = false;
+        self.session_with_bindings(opts, "", None, x11_replies)
     }
 
-    fn session_with_bindings(self, opts: &Options, bindings: &str, niri: Option<&str>) -> Value {
+    fn session_with_bindings(
+        self,
+        opts: &Options,
+        bindings: &str,
+        niri: Option<&str>,
+        x11_replies: bool,
+    ) -> Value {
         let platform = match opts.mode {
             Mode::Android => "Android touchscreen device (single-tap/swipe UI, no macOS menu bar)",
             Mode::Linux if niri.is_some() => {
@@ -134,6 +149,9 @@ impl Screen {
         if self.ink {
             computer["drawing"] = json!({"supported":["ink","annotations.clear"]});
             context.push_str(" Enabled drawing tools: pen, pen2, pen3, pen4, pen5, pen6, pen7, text1, eraser. Use pen for outlines and boxes, and text1 for visible labels.");
+            if x11_replies {
+                context.push_str(" For diagram labels and callouts, start the text1 text with '@label ' and supply a point at the target. Draw each box as a closed pen stroke first, then place its short label inside. Omit the prefix for ordinary floating replies.");
+            }
             if !directed {
                 context.push_str(" Answer spoken or typed questions on screen with a brief, readable text1 ink reply. Leave room for the reply and keep it visible until the next request.");
             }
@@ -1229,7 +1247,7 @@ mod tests {
         };
         let opts = Options::parse_from(["freefall", "--mode", "linux"]);
         let displays = niri_displays("HDMI-A-1", vec!["DP-1".into(), "HDMI-A-1".into()])?;
-        let session = screen.session_with_bindings(&opts, "", Some(&displays));
+        let session = screen.session_with_bindings(&opts, "", Some(&displays), false);
         let context = session["context"].as_str().unwrap();
         assert!(context.contains("Displays: DP-1, HDMI-A-1 (active)."));
         assert!(context.contains("hotkey spotlight"));
@@ -1266,7 +1284,7 @@ mod tests {
         ] {
             opts.mode = mode;
             opts.set_share_hyprland_bindings(share);
-            let session = screen.session_with_bindings(&opts, bindings, None);
+            let session = screen.session_with_bindings(&opts, bindings, None, false);
             let context = session["context"].as_str().unwrap();
             assert_eq!(context.contains(bindings), expected);
             assert!(context.contains("Keep replies brief."));
@@ -1312,6 +1330,28 @@ mod tests {
             implicit.apply_config(&config);
             assert!(!implicit.planner_enabled());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn label_hint_requires_x11_replies_and_ink() {
+        let mut opts = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
+        let mut screen = Screen {
+            width: 1280,
+            height: 720,
+            ink: true,
+        };
+        let hint = |screen: Screen, opts: &Options| {
+            screen.session(opts)["context"]
+                .as_str()
+                .unwrap()
+                .contains("@label ")
+        };
+        assert!(!hint(screen, &opts));
+        opts.replies = Some(tokio::sync::watch::channel(Default::default()).0);
+        assert!(hint(screen, &opts));
+        screen.ink = false;
+        assert!(!hint(screen, &opts));
     }
 
     #[test]
