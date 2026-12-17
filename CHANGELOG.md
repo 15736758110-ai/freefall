@@ -2,6 +2,20 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.12.2]
+
+### Added
+- Enabled `--list-displays` on Windows to list active monitors for `--monitors`.
+
+### Changed
+- Single-monitor Windows native WebRTC capture now emits raw RGB frames directly without an unnecessary JPEG encode/decode round-trip, and reconciles monitor geometry on display changes so capture and pointer alignment stay in sync.
+
+### Fixed
+- Windows `computer.press`, `computer.hotkey`, and `computer.hold` now map US ASCII characters to explicit Windows virtual keys (with Shift for shifted symbols), fixing shifted chords like `Ctrl++`, shortcuts on non-Latin keyboard layouts, unmodified Space/ASCII key presses, and OEM punctuation key holds.
+- Windows `computer.scroll` now moves to positional `(x, y)` coordinates without treating positional `y` as vertical scroll delta, `computer.drag` applies held modifiers, `computer.hold` honors button coordinates, and failed cleanup releases clear stale held mouse buttons with clearer UIPI error hints.
+- Windows local readback (`--speak-labels`) now sets UTF-8 stdin encoding and uses `SAPI.SpVoice` COM so non-ASCII labels and PowerShell 7 (`pwsh`) both work.
+- Windows WASAPI speaker playback and wake chimes now support all `cpal` sample formats (`F32`, `F64`, `I16`, `U16`, `I24`, `I32`, `I64`, `U8`).
+
 ## [0.12.1]
 
 ### Fixed
