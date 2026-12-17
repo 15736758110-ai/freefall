@@ -1,0 +1,4 @@
+* Freefall now appears in the Bluetooth voice command picker. Hold your headset button, select Freefall and tap Always to save your choice.
+* On Android 17 and later, optional Nearby devices access helps Freefall use the headset microphone.
+* Virtual sessions open a searchable Apps grid even when Android shows only wallpaper while locked. Home returns to Apps.
+* The assistant controls stay above the taskbar on unfolded phones.

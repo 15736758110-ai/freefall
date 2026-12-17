@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.12.6" date="2026-12-17">
+      <description>
+        <p>Android users can choose Freefall for Bluetooth headset voice commands. A searchable Apps grid replaces the empty secondary home screen on locked phones. Assistant controls stay clear of the taskbar on foldables.</p>
+      </description>
+    </release>
     <release version="0.12.5" date="2026-12-17">
       <description>
         <p>Windows screen sharing now handles HDR desktops and shows the cursor across multiple displays. This release also improves modifier drags, monitor selection and local speech playback.</p>
