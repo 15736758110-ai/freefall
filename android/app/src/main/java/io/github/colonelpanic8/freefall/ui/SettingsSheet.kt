@@ -2,12 +2,17 @@
 
 package io.github.colonelpanic8.freefall.ui
 
+import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.RequiresApi
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -54,6 +59,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import io.github.colonelpanic8.freefall.auth.ChatGptAccount
 import io.github.colonelpanic8.freefall.control.ScreenControlStatus
 import io.github.colonelpanic8.freefall.control.ScreenRouteStatus
@@ -476,6 +483,32 @@ internal fun SettingsSheet(
     }
 }
 
+@RequiresApi(37)
+@Composable
+private fun HeadsetPermissionRow() {
+    val context = LocalContext.current
+    val permission = Manifest.permission.BLUETOOTH_CONNECT
+
+    fun allowed() = context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+    var granted by remember { mutableStateOf(allowed()) }
+    val request = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted = it }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { granted = allowed() }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Bluetooth headset", style = MaterialTheme.typography.titleMedium)
+            Text(
+                if (granted) {
+                    "Nearby devices allowed for headset voice commands."
+                } else {
+                    "Optional. Allow Nearby devices to use the mic on the headset that started Freefall."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
+        if (!granted) TextButton(onClick = { request.launch(permission) }) { Text("Allow") }
+    }
+}
+
 @Composable
 private fun VoiceAssistantSettingsPage(
     settings: SettingsSnapshot,
@@ -534,6 +567,10 @@ private fun VoiceAssistantSettingsPage(
                         )
                     }
                     if (!microphoneGranted) TextButton(onClick = onRequestMicrophone) { Text("Allow") }
+                }
+                if (Build.VERSION.SDK_INT >= 37) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    HeadsetPermissionRow()
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -629,8 +666,8 @@ private fun VoiceAssistantSettingsPage(
                     SettingSwitchRow(
                         title = "Hands-free virtual display",
                         subtitle =
-                            "The assistant gesture starts a virtual display with the mic and spoken replies on, " +
-                                "even if they’re off in normal sessions.",
+                            "Start with the mic and spoken replies on, even if they’re off in normal sessions. " +
+                                "Skydive sees the Apps grid on the virtual display.",
                         checked = settings.assistantHandsFree,
                         onCheckedChange = onAssistantHandsFreeChange,
                     )

@@ -468,8 +468,12 @@ class FreefallController(
 
     fun isSessionDisplay(displayId: Int): Boolean = current?.display?.displayId == displayId
 
-    fun allowsVirtualNotifications(displayId: Int): Boolean =
-        mutableSession.value.active && isSessionDisplay(displayId) && lockedOperationAllowed()
+    internal fun allowsVirtualPanel(displayId: Int): Boolean =
+        displayId > 0 && mutableSession.value.active && isSessionDisplay(displayId) && lockedOperationAllowed()
+
+    internal fun onVirtualAppsReady(displayId: Int) {
+        if (allowsVirtualPanel(displayId)) current?.display?.onAppsReady(displayId)
+    }
 
     internal fun startFromAssistant(
         fromKeyguard: Boolean,
@@ -732,6 +736,7 @@ class FreefallController(
             settings = settings,
             backgroundSince = backgroundSince,
             forceTts = profile.forceTts,
+            headset = profile.headset,
             budget = budget,
             microphone = { microphoneProblem(attempt) },
             unavailable = {

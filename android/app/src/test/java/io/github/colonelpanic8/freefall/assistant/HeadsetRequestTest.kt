@@ -28,6 +28,27 @@ class HeadsetRequestTest {
     }
 
     @Test
+    fun `masked Pixel audio addresses match the visible octets of the command device`() {
+        val request = HeadsetRequest("12:34:56:78:9A:BC", BluetoothProfile.HEADSET)
+        val masked = Device(6, headset.type, "XX:XX:XX:XX:9a:bc")
+        val different = Device(7, headset.type, "XX:XX:XX:XX:8A:BC")
+        val exact = Device(8, headset.type, "12:34:56:78:9a:bc")
+        assertEquals(masked.id, request.choose(listOf(speaker, different, masked), different.id))
+        assertNull(request.choose(listOf(different, music), different.id))
+        assertEquals(exact.id, request.choose(listOf(masked, exact), masked.id))
+    }
+
+    @Test
+    fun `a fully redacted headset is usable only when unambiguous or already selected`() {
+        val request = HeadsetRequest("12:34:56:78:9A:BC", BluetoothProfile.HEADSET)
+        val redacted = Device(6, headset.type, "02:00:00:00:00:00")
+        val anonymous = Device(7, headset.type, "")
+        assertEquals(redacted.id, request.choose(listOf(redacted, le), null))
+        assertNull(request.choose(listOf(redacted, anonymous), null))
+        assertEquals(anonymous.id, request.choose(listOf(redacted, anonymous), anonymous.id))
+    }
+
+    @Test
     fun `commands without device extras use a single or active headset and avoid guessing`() {
         val request = HeadsetRequest(null, 0)
         assertEquals(headset.id, request.choose(listOf(speaker, music, headset), speaker.id))

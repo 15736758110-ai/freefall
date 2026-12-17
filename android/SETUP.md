@@ -38,7 +38,9 @@ display creation, input and wake varies by phone and ROM.
    [Android assistant selection](https://support.google.com/pixelphone/answer/14554984)
    · [Pixel gestures](https://support.google.com/pixelphone/answer/7443425)
 6. **Keep Hands-free virtual display on.** The gesture will use the separate
-   display, live mic and spoken replies. Normal screen sharing has its own
+   display, live mic and spoken replies. From 0.12.6, virtual sessions start on
+   a searchable Apps grid. Skydive sees the names and icons visible there.
+   **Home** in the preview returns to Apps. Normal screen sharing has its own
    settings. For drawings and the floating controls on the main screen, allow
    **Display over other apps**. This permission is optional for the assistant
    card.
@@ -54,10 +56,16 @@ audio is muted.
 
 ## Use the headphone button
 
-From 0.12.6, Freefall handles Bluetooth voice commands. Android can remember
-the headphone button separately from the Power gesture. With the phone
-unlocked, hold the headset's assistant button. If Android asks which app to
-use, select **Freefall** and tap **Always**. This starts a live session.
+From 0.12.6, Freefall handles Bluetooth voice commands. On Android 17 and
+later, **Settings → Voice assistant → Bluetooth headset → Allow** grants
+optional **Nearby devices** access. This lets Freefall acknowledge the voice
+button press and request the mic on the paired headset. Freefall does not
+scan for devices or pair them. Without that permission Freefall asks Android
+to route audio, which can leave the phone mic active.
+
+Android can remember the headphone button separately from the Power gesture.
+With the phone unlocked, hold the headset's assistant button. If prompted,
+select **Freefall** and tap **Always**. This starts a live session.
 Wait for **Listening**, check the microphone and spoken reply, then tap
 **End**. The same **Allow use while locked** setting applies to both shortcuts.
 
@@ -109,10 +117,13 @@ Open **Settings → Voice assistant**. The choices below are independent.
   also listens on speaker and can trigger on echo or noise.
 
 For a locked test, end the unlocked session, lock the phone and let the display
-go dark. Use the configured gesture, wait for **Listening**, test a harmless
-reply, then tap **End**. Check that the keyguard stayed locked. Android must
-deliver the gesture. There is no always-listening wake word. A successful
-screen-off test does not establish overnight reliability. On a foldable, check
+go dark. Use the configured gesture, wait for **Listening**, then say “Open
+Calculator and tell me which buttons you see.” Ask Freefall to go Home.
+Check that it returns to Apps. Tap **End** and confirm the mic indicator goes
+away. **Hide** leaves the session running. Verify the keyguard stayed locked.
+Some apps require authentication or refuse to open on another display.
+Android must deliver the gesture. There is no always-listening wake word.
+A screen-off test does not establish overnight reliability. On a foldable, check
 the cover and inner screens separately.
 
 To reverse setup, end any session, switch off locked use and summaries, and
@@ -168,7 +179,7 @@ certificate below was verified on the official 0.12.3 and 0.12.4 APKs.
 Investigate a mismatch before upgrading.
 
 ```bash
-tag=v0.12.4  # Set to the release being deployed.
+tag=v0.12.6  # Set to the release being deployed.
 out=$(mktemp -d)
 (
   set -euo pipefail
@@ -231,13 +242,14 @@ alone does not prove a live connection to Shizuku.
 
 ```bash
 freefall_adb shell cmd role get-role-holders android.app.role.ASSISTANT
-freefall_adb shell cmd package query-activities --brief -a android.intent.action.VOICE_COMMAND
-freefall_adb shell cmd package resolve-activity --brief -a android.intent.action.VOICE_COMMAND
+action=android.intent.action.VOICE_COMMAND
+freefall_adb shell cmd package query-activities --brief -a "$action"
+freefall_adb shell cmd package resolve-activity --brief -a "$action"
 freefall_adb shell settings get secure voice_interaction_service
 freefall_adb shell dumpsys voiceinteraction |
   grep -E 'mComponent=|mBound=true mService=|mShown='
 freefall_adb shell dumpsys package "$pkg" |
-  grep -E 'RECORD_AUDIO:|moe.shizuku.manager.permission.*granted='
+  grep -E 'RECORD_AUDIO:|BLUETOOTH_CONNECT:|shizuku.manager.*granted='
 freefall_adb shell dumpsys window policy |
   grep -E 'mLongPressOnPowerBehavior=|showing='
 freefall_adb shell dumpsys power | grep '^  mWakefulness='
@@ -261,8 +273,9 @@ turn. Inspect just the new status events.
 
 ```bash
 freefall_adb logcat -d -v time -s FreefallController:I FreefallNetwork:I \
-  FreefallPeer:I FreefallVirtualDisplay:I |
-  grep -E 'Session [0-9]+|validated=|display ready|ICE |session.created' |
+  FreefallPeer:I FreefallVirtualDisplay:I FreefallHeadset:I |
+  grep -E -e 'Session [0-9]+|validated=|display ready|ICE |session.created' \
+    -e 'FreefallHeadset' |
   tail -30
 freefall_adb shell dumpsys activity services "$pkg/.service.FreefallService" |
   grep -o 'isForeground=[a-z]*'
@@ -273,6 +286,16 @@ freefall_adb shell dumpsys display | grep -c freefall-virtual || true
   main screen, then with the gesture. Android must deliver the invocation.
 - **Screen control fails** — Confirm Shizuku is running and Freefall is
   authorized. A ROM may still reject the secondary display or input.
+- **Only wallpaper appears** — Confirm version 0.12.6 or later. Use **Home** in
+  the preview or ask the assistant to open Apps. During an authorized test,
+  check that `VirtualAppsActivity` and then Calculator appear on the same
+  secondary display as Freefall. A connected microphone alone proves nothing
+  about app control. Check `showing=true` in window policy throughout the test.
+- **Headphone button opens Freefall but it hears the phone mic** — Check the
+  optional Bluetooth permission. Use the actual button for testing. A simulated
+  voice command lacks the originating headset information. Verify the active
+  recording input in Android's audio policy for Freefall's UID. A route request
+  in the log alone cannot confirm which microphone supplied audio.
 - **Connecting times out** — Check actual HTTPS connectivity to ChatGPT on the
   phone. Android can report a validated VPN even with substantial packet loss.
   Check Wi-Fi and VPN health before changing credentials. Ask before testing on

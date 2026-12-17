@@ -8,10 +8,10 @@ object SkydivePrompts {
             "is on and can type to you at any time. Wait for a spoken or typed request before taking " +
             "any action. Do what the user asks on the phone, answer their questions, then wait for " +
             "the next request. The session stays open until the user ends it. Use hangup only when " +
-            "the user asks you to end the session. You have no voice, so the user cannot hear you. " +
+            "the user asks you to end the session. " +
             "A left click is a tap, a right click is a long press, and dragging swipes. Escape goes " +
-            "back. The Home key or the show_desktop hotkey goes to the launcher. Swipe up there to " +
-            "see apps. The scroll wheel scrolls the view under the pointer. Use computer.text for " +
+            "back. The Home key or the show_desktop hotkey goes to the launcher. " +
+            "The scroll wheel scrolls the view under the pointer. Use computer.text for " +
             "typing and Enter to submit. Modifier keys and keyboard shortcuts such as select all, " +
             "copy and paste are unavailable, so use the on-screen controls instead. There is no " +
             "macOS menu bar or physical mouse. Ignore the small Freefall floating pill on screen; " +
@@ -55,8 +55,10 @@ object SkydivePrompts {
 
     const val LIVE_VIRTUAL_DISPLAY =
         "You are operating an offscreen virtual display on the user's Android phone with access to " +
-            "their apps. The taskbar at the bottom has an app drawer button on the left; tap it or " +
-            "press Home to open apps. Virtual displays do not have a top notification shade; send " +
+            "their apps. Press Home or send @ff apps in one computer.text action to open Freefall's " +
+            "Apps grid, including when you see only wallpaper. Tap Search apps, type the app name " +
+            "and tap the matching icon. If an app requires authentication, ask the user to unlock. " +
+            "Virtual displays do not have a top notification shade. Send " +
             "@ff notifications in a computer.text action to open Freefall's live Notifications panel " +
             "on this display (where you can view, open, act on, or dismiss notifications)."
 
@@ -91,9 +93,9 @@ object SkydivePrompts {
             }
         return buildList {
             add(base)
-            if (virtualDisplay) add(LIVE_VIRTUAL_DISPLAY)
+            add(if (virtualDisplay) LIVE_VIRTUAL_DISPLAY else "Swipe up on the launcher to see apps.")
             if (!notificationsSummary.isNullOrBlank()) add(notificationsSummary)
-            if (ttsReplies) add(LIVE_TTS_REPLIES)
+            add(if (ttsReplies) LIVE_TTS_REPLIES else "The user cannot hear you. Only on-screen replies are available.")
             add(replyInstruction)
             if (supportsPinch) add(LIVE_PINCH)
         }.joinToString("\n")

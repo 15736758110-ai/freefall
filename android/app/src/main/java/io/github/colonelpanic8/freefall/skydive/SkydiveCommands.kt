@@ -238,6 +238,13 @@ internal class SkydiveCommands(
                 .drop(3)
                 .trim()
                 .lowercase()
+        if (body == "apps") {
+            return ScreenCommand.Input(
+                command = ScreenPrimitives.global(ScreenPrimitives.GLOBAL_HOME),
+                detail = "Open apps",
+                kind = "apps",
+            )
+        }
         if (body == "notifications" || body == "notifs" || body == "notification" || body == "shade") {
             return ScreenCommand.Input(
                 command = ScreenPrimitives.global(ScreenPrimitives.GLOBAL_NOTIFICATIONS),

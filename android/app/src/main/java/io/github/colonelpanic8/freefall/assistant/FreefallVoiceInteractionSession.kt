@@ -21,6 +21,8 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import io.github.colonelpanic8.freefall.AssistantLaunchResult
 import io.github.colonelpanic8.freefall.FreefallApplication
 import io.github.colonelpanic8.freefall.MainActivity
@@ -88,8 +90,22 @@ internal class AssistantCard(
 
         fun px(value: Float): Int = (value * dp).toInt()
 
+        val scroll = ScrollView(context)
         val root =
-            FrameLayout(context).apply {
+            object : FrameLayout(context) {
+                override fun onMeasure(
+                    widthMeasureSpec: Int,
+                    heightMeasureSpec: Int,
+                ) {
+                    // The unfolded Pixel taskbar can intercept touches above the navigation inset.
+                    val width = MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight
+                    val expanded = minOf(width, MeasureSpec.getSize(heightMeasureSpec)) >= px(600f)
+                    val params = scroll.layoutParams as FrameLayout.LayoutParams
+                    params.width = if (expanded) px(504f) else ViewGroup.LayoutParams.MATCH_PARENT
+                    params.gravity = if (expanded) Gravity.CENTER else Gravity.BOTTOM
+                    super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+                }
+            }.apply {
                 layoutParams =
                     ViewGroup.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
@@ -97,6 +113,16 @@ internal class AssistantCard(
                     )
                 setBackgroundColor(Color.argb(96, 0, 0, 0))
                 setOnClickListener { hide() }
+                ViewCompat.setOnApplyWindowInsetsListener(this) { view, insets ->
+                    val safe =
+                        insets.getInsetsIgnoringVisibility(
+                            WindowInsetsCompat.Type.systemBars() or
+                                WindowInsetsCompat.Type.displayCutout() or
+                                WindowInsetsCompat.Type.tappableElement(),
+                        )
+                    view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+                    insets
+                }
             }
 
         val cardBackground =
@@ -211,8 +237,9 @@ internal class AssistantCard(
                 addView(end)
             },
         )
+        scroll.addView(card)
         root.addView(
-            ScrollView(context).apply { addView(card) },
+            scroll,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM),
         )
 

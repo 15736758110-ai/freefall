@@ -17,6 +17,7 @@ import android.os.SystemClock
 import android.util.Log
 import android.widget.Toast
 import androidx.core.graphics.createBitmap
+import io.github.colonelpanic8.freefall.assistant.HeadsetRequest
 import io.github.colonelpanic8.freefall.control.CaptureRejected
 import io.github.colonelpanic8.freefall.control.PortalCommand
 import io.github.colonelpanic8.freefall.control.ScreenPoint
@@ -83,6 +84,7 @@ internal class AndroidSkydiveSession(
     private val settings: FreefallSettings,
     private val backgroundSince: StateFlow<Long?> = MutableStateFlow(0L),
     private val forceTts: Boolean = false,
+    private val headset: HeadsetRequest? = null,
     private val microphone: () -> String? = { "This session has no microphone." },
     private val unavailable: () -> String?,
     private val onOpenApp: (openSettings: Boolean) -> Unit = {},
@@ -310,7 +312,7 @@ internal class AndroidSkydiveSession(
             if (goal.isBlank() || forceTts) silent?.let { throw SkydiveFailure(it) }
             if (silent == null) {
                 screenLevel.onRmsSample = bargeInDetector::observeRms
-                listeningFactory = factory.createListeningFactory(screenLevel)
+                listeningFactory = factory.createListeningFactory(screenLevel, headset?.preferredInput(audio))
             }
             negotiate(goal)
         }

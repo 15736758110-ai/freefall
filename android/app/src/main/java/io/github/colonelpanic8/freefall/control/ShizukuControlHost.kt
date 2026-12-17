@@ -76,7 +76,7 @@ private class AndroidShizukuBridge(
             .daemon(false)
             .processNameSuffix("device_control")
             .tag("freefall-device-control")
-            .version(5)
+            .version(6)
 
     private var permissionListener: rikka.shizuku.Shizuku.OnRequestPermissionResultListener? = null
     private var binderDeadListener: rikka.shizuku.Shizuku.OnBinderDeadListener? = null
@@ -329,6 +329,7 @@ class ShizukuControlHost internal constructor(
         private val allowSharedWake: Boolean = false,
     ) : ScreenTransport {
         @Volatile private var helper: IDeviceControl? = null
+        private val appsReady = CompletableDeferred<Unit>()
 
         @Volatile var displayId: Int? = null
             private set
@@ -347,6 +348,14 @@ class ShizukuControlHost internal constructor(
                         VIRTUAL_TIMEOUT_MILLIS,
                     )
                 }
+            check((displayId ?: 0) > 0) { "Android did not create a secondary display." }
+            command(ScreenPrimitives.global(ScreenPrimitives.GLOBAL_HOME))
+            withTimeoutOrNull(4_000L) { appsReady.await() }
+                ?: throw ShizukuUnavailableException("The Apps screen did not open on Freefall’s virtual display.")
+        }
+
+        fun onAppsReady(id: Int) {
+            if (id > 0 && displayId == id) appsReady.complete(Unit)
         }
 
         suspend fun close() {

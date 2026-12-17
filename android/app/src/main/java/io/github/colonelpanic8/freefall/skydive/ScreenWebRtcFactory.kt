@@ -1,6 +1,7 @@
 package io.github.colonelpanic8.freefall.skydive
 
 import android.content.Context
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import org.webrtc.PeerConnectionFactory
 import org.webrtc.ScreenEncoderFactory
@@ -48,7 +49,10 @@ class ScreenWebRtcFactory(
         }
     }
 
-    internal fun createListeningFactory(screenLevel: MicrophoneLevel): PeerConnectionFactory {
+    internal fun createListeningFactory(
+        screenLevel: MicrophoneLevel,
+        preferredInput: AudioDeviceInfo?,
+    ): PeerConnectionFactory {
         initialized
         val microphone =
             JavaAudioDeviceModule
@@ -88,6 +92,7 @@ class ScreenWebRtcFactory(
                 ).createAudioDeviceModule()
         microphone.setSpeakerMute(true)
         return try {
+            preferredInput?.let(microphone::setPreferredInputDevice)
             PeerConnectionFactory
                 .builder()
                 .setAudioDeviceModule(microphone)

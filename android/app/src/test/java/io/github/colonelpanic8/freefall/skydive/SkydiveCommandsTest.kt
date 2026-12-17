@@ -237,6 +237,14 @@ class SkydiveCommandsTest {
     }
 
     @Test
+    fun `apps shortcut uses the same display-scoped action as Home`() {
+        val commands = SkydiveCommands(SkydiveDisplay(576, 1280, 720, 1600), supportsPinch = true)
+        val json = Json.parseToJsonElement("""{"type":"computer.text","text":"@ff apps"}""").jsonObject
+        assertTrue(commands.isLocalGesture(json))
+        assertEquals(ScreenPrimitives.global(ScreenPrimitives.GLOBAL_HOME), (commands.parse(json) as ScreenCommand.Input).command)
+    }
+
+    @Test
     fun `local @ff notifications command dispatches global notifications action`() {
         val pinchCommands = SkydiveCommands(SkydiveDisplay(640, 1152, 1080, 1920), supportsPinch = true)
         val json = Json.parseToJsonElement("""{"type":"computer.text","text":"@ff notifications"}""").jsonObject

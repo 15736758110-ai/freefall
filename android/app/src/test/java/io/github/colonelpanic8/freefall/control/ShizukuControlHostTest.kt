@@ -183,20 +183,45 @@ class ShizukuControlHostTest {
             bridge.onBind = { host.onHelperConnected(fake) }
 
             val display = host.VirtualControl(42L)
-            display.open()
+            val opening = async { display.open() }
+            runCurrent()
             assertEquals(7, display.displayId)
             assertEquals(Triple(720, 1600, 320), fake.openedVirtualDisplay)
+            assertEquals(listOf("global"), fake.virtualCommands)
+            assertEquals(ScreenPrimitives.global(ScreenPrimitives.GLOBAL_HOME).params.toString(), fake.lastParams)
+            display.onAppsReady(0)
+            display.onAppsReady(6)
+            runCurrent()
+            assertTrue(opening.isActive)
+            display.onAppsReady(7)
+            opening.await()
 
             display.command(ScreenPrimitives.tap(ScreenPoint(120, 240)))
-            assertEquals(listOf("tap"), fake.virtualCommands)
+            assertEquals(listOf("global", "tap"), fake.virtualCommands)
 
             bridge.deliverBinderDead()
             val late = runCatching { display.command(ScreenPrimitives.tap(ScreenPoint(4, 5))) }
             assertTrue(late.isFailure)
-            assertEquals(listOf("tap"), fake.virtualCommands)
+            assertEquals(listOf("global", "tap"), fake.virtualCommands)
             display.close()
-            assertEquals(listOf(42L, 42L, 42L), fake.leases)
+            assertEquals(listOf(42L, 42L, 42L, 42L), fake.leases)
             assertEquals(1, fake.closeVirtualDisplayCalls)
+        }
+
+    @Test
+    fun `a wallpaper-only display never becomes ready and the caller can release it`() =
+        runTest {
+            val bridge = FakeShizukuBridge(installed = true, binderAlive = true, granted = true)
+            val fake = FakeDeviceControl()
+            val host = ShizukuControlHost(bridge, mainDispatcher = StandardTestDispatcher(testScheduler))
+            bridge.onBind = { host.onHelperConnected(fake) }
+            val display = host.VirtualControl(43L)
+            val result = runCatching { display.open() }
+            assertTrue(result.exceptionOrNull() is ShizukuUnavailableException)
+            assertTrue(result.exceptionOrNull()?.message?.contains("Apps screen") == true)
+            display.close()
+            assertEquals(1, fake.closeVirtualDisplayCalls)
+            assertEquals(null, display.displayId)
         }
 
     @Test
@@ -332,6 +357,7 @@ class ShizukuControlHostTest {
         var openedVirtualDisplay: Triple<Int, Int, Int>? = null
         var closeVirtualDisplayCalls = 0
         val virtualCommands = mutableListOf<String>()
+        var lastParams: String? = null
         val leases = mutableListOf<Long>()
 
         override fun asBinder(): IBinder? = null
@@ -375,6 +401,7 @@ class ShizukuControlHostTest {
         ): String {
             leases += leaseId
             if (method != null) virtualCommands += method
+            lastParams = params
             return """{"ok":true}"""
         }
 

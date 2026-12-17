@@ -127,10 +127,6 @@ internal class ShizukuVirtualDisplay private constructor(
         val unlocked = Display::class.java.getField("FLAG_ALWAYS_UNLOCKED").getInt(null)
         check(virtualDisplay.display.flags and unlocked != 0) { "Android refused an unlocked virtual display." }
         ensureAwake(allowSharedWake)
-        // Android starts secondary Home with system decorations. Sending HOME here also
-        // dismisses the assistant window on the physical display on some builds.
-        val decorations = Display::class.java.getField("FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS").getInt(null)
-        check(virtualDisplay.display.flags and decorations != 0) { "Android refused the virtual display launcher." }
         Log.i(TAG, "Virtual display ready id=$displayId group=$group")
     }
 
@@ -222,9 +218,9 @@ internal class ShizukuVirtualDisplay private constructor(
 
         override fun performGlobal(action: Int): Boolean =
             when (action) {
-                1 -> sendKeyCode(KeyEvent.KEYCODE_BACK)
-                2 -> sendKeyCode(KeyEvent.KEYCODE_HOME)
-                4, 8 -> launchVirtualNotifications(displayId)
+                ScreenPrimitives.GLOBAL_BACK -> sendKeyCode(KeyEvent.KEYCODE_BACK)
+                ScreenPrimitives.GLOBAL_HOME -> launchVirtualPanel(displayId, APPS_ACTIVITY)
+                ScreenPrimitives.GLOBAL_NOTIFICATIONS, 8 -> launchVirtualPanel(displayId, NOTIFICATIONS_ACTIVITY)
                 else -> false
             }
 
@@ -276,6 +272,7 @@ internal class ShizukuVirtualDisplay private constructor(
         private const val SHELL_PACKAGE = "com.android.shell"
         private const val FREEFALL_RELEASE_PACKAGE = "io.github.colonelpanic8.freefall"
         private const val FREEFALL_DEBUG_PACKAGE = "io.github.colonelpanic8.freefall.debug"
+        private const val APPS_ACTIVITY = "io.github.colonelpanic8.freefall.control.VirtualAppsActivity"
         private const val NOTIFICATIONS_ACTIVITY = "io.github.colonelpanic8.freefall.notifications.VirtualNotificationsActivity"
         private const val INJECT_MODE_WAIT_FOR_RESULT = 1
         private const val FIRST_FRAME_TIMEOUT_MILLIS = 4_000L
@@ -288,7 +285,6 @@ internal class ShizukuVirtualDisplay private constructor(
                 "VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH",
                 "VIRTUAL_DISPLAY_FLAG_ROTATES_WITH_CONTENT",
                 "VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL",
-                "VIRTUAL_DISPLAY_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS",
                 "VIRTUAL_DISPLAY_FLAG_TRUSTED",
                 "VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP",
                 "VIRTUAL_DISPLAY_FLAG_OWN_FOCUS",
@@ -430,7 +426,10 @@ internal class ShizukuVirtualDisplay private constructor(
                 ).invoke(powerManager, SystemClock.uptimeMillis(), 0, "freefall-virtual", SHELL_PACKAGE, displayId)
         }
 
-        private fun launchVirtualNotifications(displayId: Int): Boolean {
+        private fun launchVirtualPanel(
+            displayId: Int,
+            activity: String,
+        ): Boolean {
             val loaderDesc =
                 ShizukuVirtualDisplay::class.java.classLoader
                     ?.toString()
@@ -449,7 +448,7 @@ internal class ShizukuVirtualDisplay private constructor(
                         "--display",
                         displayId.toString(),
                         "-n",
-                        "$pkg/$NOTIFICATIONS_ACTIVITY",
+                        "$pkg/$activity",
                     ).redirectErrorStream(true).redirectOutput(File("/dev/null")).start()
                 try {
                     process.waitFor(3, TimeUnit.SECONDS) && process.exitValue() == 0
@@ -457,7 +456,7 @@ internal class ShizukuVirtualDisplay private constructor(
                     if (process.isAlive) process.destroyForcibly()
                 }
             }.onFailure {
-                Log.w(TAG, "Could not launch VirtualNotificationsActivity on display $displayId", it)
+                Log.w(TAG, "Could not launch $activity on display $displayId", it)
             }.getOrDefault(false)
         }
 

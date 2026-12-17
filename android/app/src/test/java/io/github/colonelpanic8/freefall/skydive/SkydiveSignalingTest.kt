@@ -72,6 +72,8 @@ class SkydiveSignalingTest {
             signaling.payload("offer", "", SkydiveDisplay(720, 1600, 720, 1600), supportsPinch = true).getValue("session").jsonObject
         val context = session.str("context").orEmpty()
         assertTrue(context.contains(SkydivePrompts.LIVE_VIRTUAL_DISPLAY))
+        assertTrue(context.contains("@ff apps"))
+        assertFalse(context.contains("Swipe up on the launcher"))
         assertTrue(context.contains(SkydivePrompts.LIVE_IN_APP.substringBefore("Use computer.text")))
         assertFalse(context.contains(SkydivePrompts.LIVE_TTS_REPLIES))
     }
@@ -92,6 +94,7 @@ class SkydiveSignalingTest {
         val context = session.str("context").orEmpty()
         assertTrue(context.contains(SkydivePrompts.LIVE_VIRTUAL_DISPLAY))
         assertTrue(context.contains(SkydivePrompts.LIVE_TTS_REPLIES))
+        assertFalse(context.contains("cannot hear you"))
     }
 
     @Test

@@ -1,6 +1,5 @@
 package io.github.colonelpanic8.freefall.notifications
 
-import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -31,6 +30,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import io.github.colonelpanic8.freefall.FreefallApplication
+import io.github.colonelpanic8.freefall.control.sessionDisplay
 import io.github.colonelpanic8.freefall.ui.FreefallTheme
 
 /**
@@ -38,11 +38,6 @@ import io.github.colonelpanic8.freefall.ui.FreefallTheme
  * via the live preview) can read, open, act on, and dismiss notifications even while locked.
  */
 class VirtualNotificationsActivity : ComponentActivity() {
-    private fun sessionDisplay(): Int? {
-        if (Build.VERSION.SDK_INT < 33) return null
-        return display?.displayId?.takeIf { (application as FreefallApplication).controller.allowsVirtualNotifications(it) }
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (sessionDisplay() == null) {
