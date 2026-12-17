@@ -82,6 +82,10 @@ class FreefallController(
     private var activeSession: AndroidSkydiveSession? = null
     private val routeErrors = mutableMapOf<String, String>()
 
+    init {
+        shizukuHost?.setOnAccessChanged(::refreshScreenControl)
+    }
+
     fun refreshScreenControl() {
         scope.launch {
             val routes =

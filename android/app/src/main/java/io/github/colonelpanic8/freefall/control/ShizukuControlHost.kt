@@ -136,7 +136,7 @@ class ShizukuControlHost internal constructor(
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
     private val bindTimeoutMillis: Long = BIND_TIMEOUT_MILLIS,
     private val foregroundSurfaceOverride: (() -> Boolean)? = null,
-    private val onAccessChanged: () -> Unit = {},
+    onAccessChanged: () -> Unit = {},
 ) {
     constructor(
         context: Context,
@@ -145,6 +145,12 @@ class ShizukuControlHost internal constructor(
         bridge = AndroidShizukuBridge(context.applicationContext),
         onAccessChanged = onAccessChanged,
     )
+
+    @Volatile
+    private var onAccessChanged: () -> Unit = onAccessChanged
+
+    @Volatile
+    private var listenersRegistered = false
 
     private var surface: WeakReference<ComponentActivity>? = null
     private var service: IDeviceControl? = null
@@ -172,18 +178,29 @@ class ShizukuControlHost internal constructor(
                 if (requestCode != PERMISSION_REQUEST_CODE) return@addListeners
                 permissionDenied = !granted
                 pendingPermission?.complete(granted)
-                onAccessChanged()
+                notifyAccessChanged()
             },
             onBinderDead = {
                 service = null
                 pendingPermission?.completeExceptionally(ShizukuUnavailableException(SERVER_STOPPED))
                 pendingBinding?.completeExceptionally(ShizukuUnavailableException(SERVER_STOPPED))
-                onAccessChanged()
+                notifyAccessChanged()
             },
             onBinderReceived = {
-                onAccessChanged()
+                notifyAccessChanged()
             },
         )
+        listenersRegistered = true
+    }
+
+    fun setOnAccessChanged(listener: () -> Unit) {
+        onAccessChanged = listener
+    }
+
+    private fun notifyAccessChanged() {
+        if (listenersRegistered) {
+            onAccessChanged()
+        }
     }
 
     internal fun onHelperConnected(connected: IDeviceControl) {

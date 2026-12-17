@@ -172,11 +172,70 @@ class ShizukuControlHostTest {
             assertEquals(1, fake.closeVirtualDisplayCalls)
         }
 
+    @Test
+    fun `sticky binder received during init does not synchronously re-enter lazy caller`() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val bridge =
+                FakeShizukuBridge(
+                    installed = true,
+                    binderAlive = true,
+                    granted = true,
+                    stickyBinderReceived = true,
+                )
+            var refreshes = 0
+
+            lateinit var lazyHolder: Lazy<Pair<ShizukuControlHost, Unit>>
+            val lazyHost: ShizukuControlHost by lazy {
+                ShizukuControlHost(
+                    bridge = bridge,
+                    mainDispatcher = dispatcher,
+                    onAccessChanged = {
+                        lazyHolder.value.second
+                        refreshes++
+                    },
+                )
+            }
+            lazyHolder =
+                lazy {
+                    lazyHost to Unit
+                }
+
+            assertEquals(ShizukuControlHost.ALLOWED, lazyHolder.value.first.accessStatus())
+            assertEquals(0, refreshes)
+
+            bridge.deliverBinderReceived()
+            assertEquals(1, refreshes)
+        }
+
+    @Test
+    fun `setOnAccessChanged receives subsequent binder and permission updates`() =
+        runTest {
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val bridge =
+                FakeShizukuBridge(
+                    installed = true,
+                    binderAlive = true,
+                    granted = false,
+                    stickyBinderReceived = true,
+                )
+            val host = ShizukuControlHost(bridge = bridge, mainDispatcher = dispatcher)
+            var updates = 0
+            host.setOnAccessChanged { updates++ }
+
+            assertEquals(0, updates)
+            bridge.deliverBinderReceived()
+            bridge.deliverPermissionResult(ShizukuControlHost.PERMISSION_REQUEST_CODE, granted = true)
+            bridge.deliverBinderDead()
+            assertEquals(3, updates)
+        }
+
     private class FakeShizukuBridge(
         var installed: Boolean = true,
         var binderAlive: Boolean = true,
         var granted: Boolean = false,
         var preV11: Boolean = false,
+        var stickyBinderReceived: Boolean = false,
     ) : ShizukuBridge {
         var permissionRequests = 0
         var unbindCalls = 0
@@ -184,6 +243,7 @@ class ShizukuControlHostTest {
 
         private var permissionResultCallback: ((Int, Boolean) -> Unit)? = null
         private var binderDeadCallback: (() -> Unit)? = null
+        private var binderReceivedCallback: (() -> Unit)? = null
 
         override fun addListeners(
             onPermissionResult: (requestCode: Int, granted: Boolean) -> Unit,
@@ -192,6 +252,10 @@ class ShizukuControlHostTest {
         ) {
             permissionResultCallback = onPermissionResult
             binderDeadCallback = onBinderDead
+            binderReceivedCallback = onBinderReceived
+            if (stickyBinderReceived) {
+                onBinderReceived()
+            }
         }
 
         override fun isInstalled(): Boolean = installed
@@ -227,6 +291,10 @@ class ShizukuControlHostTest {
 
         fun deliverBinderDead() {
             binderDeadCallback?.invoke()
+        }
+
+        fun deliverBinderReceived() {
+            binderReceivedCallback?.invoke()
         }
     }
 

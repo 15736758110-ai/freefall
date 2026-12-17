@@ -23,7 +23,7 @@ class FreefallApplication :
 
     val shizukuHost: ShizukuControlHost? by lazy {
         if (Build.VERSION.SDK_INT >= 30) {
-            ShizukuControlHost(this) { controller.refreshScreenControl() }
+            ShizukuControlHost(this)
         } else {
             null
         }
