@@ -64,16 +64,17 @@ async fn speak(text: &str, speaker_device: Option<&str>) -> Result<()> {
 
 #[cfg(windows)]
 async fn speak(text: &str, _speaker_device: Option<&str>) -> Result<()> {
-    // Use Windows' built-in SAPI speech synthesizer via PowerShell, passing
-    // the label text over stdin so shell escaping is never needed.
+    // Use Windows' built-in SAPI COM voice via PowerShell, setting UTF-8 stdin
+    // encoding so non-ASCII labels (em-dashes, smart quotes, accents) are not
+    // mojibaked by the legacy OEM codepage, and using SAPI.SpVoice so both
+    // Windows PowerShell 5.1 (`powershell`) and PowerShell 7 (`pwsh`) work.
     let shell = crate::options::executable("powershell")
         .or_else(|| crate::options::executable("pwsh"))
         .ok_or_else(|| anyhow::anyhow!("PowerShell required for local speech on Windows"))?;
     let script = concat!(
-        "Add-Type -AssemblyName System.Speech; ",
-        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; ",
+        "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; ",
         "$t = [Console]::In.ReadToEnd(); ",
-        "if ($t) { $s.Speak($t) }"
+        "if ($t) { (New-Object -ComObject SAPI.SpVoice).Speak($t) | Out-Null }"
     );
     let shell_str = shell.to_string_lossy();
     pipe(

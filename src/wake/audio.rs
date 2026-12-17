@@ -545,7 +545,7 @@ mod windows_audio {
 
     use anyhow::{Context, Result, anyhow};
     use cpal::{
-        FromSample, Sample, SampleFormat, StreamConfig,
+        FromSample, Sample, SampleFormat, SizedSample, StreamConfig,
         traits::{DeviceTrait, HostTrait, StreamTrait},
     };
     use tokio::sync::mpsc;
@@ -920,34 +920,29 @@ mod windows_audio {
                 }
             }
 
+            fn build_chime_stream<T: SizedSample + FromSample<i16>>(
+                dev: &cpal::Device,
+                config: StreamConfig,
+                queue: Arc<StdMutex<VecDeque<i16>>>,
+                err_fn: impl FnMut(cpal::Error) + Send + 'static,
+            ) -> std::result::Result<cpal::Stream, cpal::Error> {
+                dev.build_output_stream(
+                    config,
+                    move |data: &mut [T], _| fill(data, &queue),
+                    err_fn,
+                    None,
+                )
+            }
+
             let stream = match sample_format {
-                SampleFormat::F32 => {
-                    let q = queue.clone();
-                    dev.build_output_stream(
-                        config,
-                        move |data: &mut [f32], _| fill(data, &q),
-                        err_fn,
-                        None,
-                    )
-                }
-                SampleFormat::I16 => {
-                    let q = queue.clone();
-                    dev.build_output_stream(
-                        config,
-                        move |data: &mut [i16], _| fill(data, &q),
-                        err_fn,
-                        None,
-                    )
-                }
-                SampleFormat::U16 => {
-                    let q = queue.clone();
-                    dev.build_output_stream(
-                        config,
-                        move |data: &mut [u16], _| fill(data, &q),
-                        err_fn,
-                        None,
-                    )
-                }
+                SampleFormat::F32 => build_chime_stream::<f32>(dev, config, queue, err_fn),
+                SampleFormat::F64 => build_chime_stream::<f64>(dev, config, queue, err_fn),
+                SampleFormat::I16 => build_chime_stream::<i16>(dev, config, queue, err_fn),
+                SampleFormat::U16 => build_chime_stream::<u16>(dev, config, queue, err_fn),
+                SampleFormat::I24 => build_chime_stream::<cpal::I24>(dev, config, queue, err_fn),
+                SampleFormat::I32 => build_chime_stream::<i32>(dev, config, queue, err_fn),
+                SampleFormat::I64 => build_chime_stream::<i64>(dev, config, queue, err_fn),
+                SampleFormat::U8 => build_chime_stream::<u8>(dev, config, queue, err_fn),
                 other => {
                     return Err(anyhow!(
                         "Unsupported WASAPI output sample format: {other:?}"

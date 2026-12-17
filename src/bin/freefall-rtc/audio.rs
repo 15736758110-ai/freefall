@@ -958,61 +958,118 @@ mod wasapi {
                             }
                         }
 
+                        #[allow(clippy::too_many_arguments)]
+                        fn build_output<T>(
+                            device: &cpal::Device,
+                            config: StreamConfig,
+                            buffer: Arc<StdMutex<PlaybackBuffer>>,
+                            heartbeat: ActivityHeartbeat,
+                            active_sent: Arc<AtomicBool>,
+                            ctrl_active: std_mpsc::Sender<SupervisorEvent>,
+                            generation: u64,
+                            err_fn: impl FnMut(cpal::Error) + Send + 'static,
+                        ) -> std::result::Result<cpal::Stream, cpal::Error>
+                        where
+                            T: SizedSample + FromSample<i16>,
+                        {
+                            device.build_output_stream(
+                                config,
+                                move |data: &mut [T], _| {
+                                    fill_output(
+                                        data,
+                                        &buffer,
+                                        &heartbeat,
+                                        &active_sent,
+                                        &ctrl_active,
+                                        generation,
+                                    );
+                                },
+                                err_fn,
+                                None,
+                            )
+                        }
+
                         let stream = match sample_format {
-                            SampleFormat::F32 => {
-                                let b = buffer_bg.clone();
-                                device.build_output_stream(
-                                    config,
-                                    move |data: &mut [f32], _| {
-                                        fill_output(
-                                            data,
-                                            &b,
-                                            &hb_cb,
-                                            &active_sent,
-                                            &ctrl_active,
-                                            generation,
-                                        );
-                                    },
-                                    err_fn,
-                                    None,
-                                )
-                            }
-                            SampleFormat::I16 => {
-                                let b = buffer_bg.clone();
-                                device.build_output_stream(
-                                    config,
-                                    move |data: &mut [i16], _| {
-                                        fill_output(
-                                            data,
-                                            &b,
-                                            &hb_cb,
-                                            &active_sent,
-                                            &ctrl_active,
-                                            generation,
-                                        );
-                                    },
-                                    err_fn,
-                                    None,
-                                )
-                            }
-                            SampleFormat::U16 => {
-                                let b = buffer_bg.clone();
-                                device.build_output_stream(
-                                    config,
-                                    move |data: &mut [u16], _| {
-                                        fill_output(
-                                            data,
-                                            &b,
-                                            &hb_cb,
-                                            &active_sent,
-                                            &ctrl_active,
-                                            generation,
-                                        );
-                                    },
-                                    err_fn,
-                                    None,
-                                )
-                            }
+                            SampleFormat::F32 => build_output::<f32>(
+                                &device,
+                                config,
+                                buffer_bg.clone(),
+                                hb_cb,
+                                active_sent,
+                                ctrl_active,
+                                generation,
+                                err_fn,
+                            ),
+                            SampleFormat::F64 => build_output::<f64>(
+                                &device,
+                                config,
+                                buffer_bg.clone(),
+                                hb_cb,
+                                active_sent,
+                                ctrl_active,
+                                generation,
+                                err_fn,
+                            ),
+                            SampleFormat::I16 => build_output::<i16>(
+                                &device,
+                                config,
+                                buffer_bg.clone(),
+                                hb_cb,
+                                active_sent,
+                                ctrl_active,
+                                generation,
+                                err_fn,
+                            ),
+                            SampleFormat::U16 => build_output::<u16>(
+                                &device,
+                                config,
+                                buffer_bg.clone(),
+                                hb_cb,
+                                active_sent,
+                                ctrl_active,
+                                generation,
+                                err_fn,
+                            ),
+                            SampleFormat::I24 => build_output::<cpal::I24>(
+                                &device,
+                                config,
+                                buffer_bg.clone(),
+                                hb_cb,
+                                active_sent,
+                                ctrl_active,
+                                generation,
+                                err_fn,
+                            ),
+                            SampleFormat::I32 => build_output::<i32>(
+                                &device,
+                                config,
+                                buffer_bg.clone(),
+                                hb_cb,
+                                active_sent,
+                                ctrl_active,
+                                generation,
+                                err_fn,
+                            ),
+                            SampleFormat::I64 => build_output::<i64>(
+                                &device,
+                                config,
+                                buffer_bg.clone(),
+                                hb_cb,
+                                active_sent,
+                                ctrl_active,
+                                generation,
+                                err_fn,
+                            ),
+                            SampleFormat::U8 => build_output::<u8>(
+                                &device,
+                                config,
+                                buffer_bg.clone(),
+                                hb_cb,
+                                active_sent,
+                                ctrl_active,
+                                generation,
+                                err_fn,
+                            ),
                             other => {
                                 return Err(OpenFailure {
                                     action: RecoveryAction::Reconnect,
