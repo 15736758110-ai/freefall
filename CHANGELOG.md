@@ -2,6 +2,16 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.12.5]
+
+### Fixed
+- Windows DXGI capture supports HDR desktops. Sharing all monitors reuses buffers and includes the cursor.
+- Windows keeps modifiers held across multi-step drags and reports ambiguous monitor names and failed overlay previews.
+- Windows label speech uses SAPI directly on the selected speaker. Wake listening supports more microphone formats.
+
+### Added
+- On Windows, `computer.inspect` reports the foreground window class and executable name when available.
+
 ## [0.12.4]
 
 ### Added

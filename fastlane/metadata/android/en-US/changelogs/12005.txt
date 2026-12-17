@@ -1,0 +1,4 @@
+* Fixed: Windows DXGI capture supports HDR desktops. Sharing all monitors reuses buffers and includes the cursor.
+* Fixed: Windows keeps modifiers held across multi-step drags and reports ambiguous monitor names and failed overlay previews.
+* Fixed: Windows label speech uses SAPI directly on the selected speaker. Wake listening supports more microphone formats.
+* Added: On Windows, `computer.inspect` reports the foreground window class and executable name when available.
