@@ -2,6 +2,12 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.11.1]
+
+### Fixed
+- Kept the Android Digital Assistant overlay card visible when waking DisplayGroup 0 out of Doze for the offscreen virtual display, ignoring the transient `ACTION_CLOSE_SYSTEM_DIALOGS` broadcast from `DreamController` during startup while preserving normal Home/system-dialog dismissal.
+- Hardened X11 diagram label box detection, erasure, and reply gating when floating replies are enabled.
+
 ## [0.11.0]
 
 ### Added
