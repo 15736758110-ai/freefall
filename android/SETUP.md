@@ -1,0 +1,269 @@
+# Set up Freefall on Android
+
+Use this checklist for a new phone, an upgrade, or recovery after a reboot. It
+covers **voice assistant mode** in Freefall 0.12.3 and later. For on-device
+checks and installation by an agent, see [ADB runbook](#adb-runbook).
+
+## First working session
+
+You need Android 13 or later, a ChatGPT account with Skydive access, a working
+network, a microphone, and [Shizuku](https://shizuku.rikka.app/download/). Root
+is optional. Freefall opens a second Android display on the **same user
+profile**. Apps on it can use your existing sign-ins and data. Support for
+display creation, input and wake varies by phone and ROM.
+
+1. **Install the signed Freefall app.** Use
+   [the F-Droid repository](https://colonelpanic8.github.io/freefall/#fdroid) or
+   download `freefall.apk` from
+   [GitHub Releases](https://github.com/colonelpanic8/freefall/releases/latest).
+   Update in place to keep your sign-in. The development app with a `.debug`
+   suffix has separate settings and permissions.
+2. **Start Shizuku.** Install and open Shizuku. On an unrooted phone, use
+   [wireless pairing](#start-shizuku-without-a-computer) below or the
+   [USB instructions](#start-shizuku-over-adb). Check that Shizuku says it is
+   running.
+3. **Sign in.** In Freefall, choose **Sign in with device code** and follow the
+   browser prompt. Keep the code private. Return to Freefall and tap **Settings
+   → Voice assistant**. The **Voice assistant** button on the main screen starts
+   a live session.
+4. **Check Setup.** Confirm **Signed in to ChatGPT**. Under **Microphone**, tap
+   **Allow** and grant access. Under **Shizuku**, tap **Set up** if needed and
+   approve Freefall in Shizuku. A running Shizuku server and permission for this
+   app are both required. **Virtual display** is checked on the first session.
+5. **Set the gesture.** Under **Digital assistant**, tap **Choose**. In Android,
+   select Freefall under **Apps → Default apps → Digital assistant app → Default
+   digital assistant app**. On Pixel, check **System → Gestures → Press and hold
+   the power button** and choose the assistant if you want that shortcut. Return
+   to Freefall and verify **Freefall is your default assistant.**
+   [Android assistant selection](https://support.google.com/pixelphone/answer/14554984)
+   · [Pixel gestures](https://support.google.com/pixelphone/answer/7443425)
+6. **Keep Hands-free virtual display on.** The gesture will use the separate
+   display, live mic and spoken replies. Normal screen sharing has its own
+   settings. For drawings and the floating controls on the main screen, allow
+   **Display over other apps**. This permission is optional for the assistant
+   card.
+7. **Test unlocked first.** Check media volume and the Android text-to-speech
+   engine. Invoke the gesture, wait for **Listening**, then say “Say ready
+   without opening any apps.” Confirm a spoken reply. Tap **Mute**, verify
+   **Unmute** appears, then **End**. **Hide** just dismisses the card. Each live
+   session uses your account and sends audio and screen content to Skydive.
+
+On 0.12.4 and later, listen for a rising chime when the assistant becomes ready
+and a falling chime when the session ends. The on-screen status also works when
+audio is muted.
+
+## Start Shizuku without a computer
+
+On a trusted Wi-Fi network, enable Developer options by tapping **Build number**
+seven times in **About phone**. In **System → Developer options**, turn on USB
+debugging and Wireless debugging. Open Shizuku, allow its pairing notification
+and tap **Pairing**. In Android's **Wireless debugging** page choose **Pair
+device with pairing code**. Enter the code in Shizuku's notification on the
+phone. Return to Shizuku and tap **Start**. Pairing alone does not start the
+service.
+[Shizuku setup and troubleshooting](https://shizuku.rikka.app/guide/setup/)
+
+**After reboot**, unlock Android once, start Shizuku again and check Freefall's
+Setup section. Pair again only if Android forgot the pairing. Keep debugging
+access limited to trusted hosts. Revoke unused pairings when finished.
+
+## Choose what to allow
+
+Open **Settings → Voice assistant**. The choices below are independent.
+
+- **Allow use while locked** — Off by default, including when upgrading from a
+  build without this choice. Only enable it if anyone who invokes Freefall may
+  use your signed-in apps and hear replies without unlocking. This applies to
+  all virtual display sessions. Android may light the lock screen.
+- **Notification access** — Optional Android permission to read and interact
+  with the phone's notifications. Opening the virtual notification list exposes
+  its contents to Skydive. Freefall blocks actions marked as requiring
+  authentication while locked. Permission to **post** Freefall's own session
+  notification is separate.
+- **Share notification summaries** — Off by default. With notification access,
+  turning this on sends up to ten recent notifications at the start of each
+  virtual session. Leave it off unless the owner requests automatic sharing.
+- **Unrestricted battery** — Optional. Use **Allow** to exempt Freefall from
+  battery optimization if sleep delays connections. This can use more battery.
+  It cannot guarantee network or VPN readiness.
+- **Assistant gesture interrupts** — On by default. Repeat the gesture while
+  Freefall is thinking, acting or speaking, or tap **Interrupt**. It stops
+  speech and queued work, keeps mute, and starts a fresh conversation on the
+  same display. A command already sent to Android may finish. Wait for
+  **Listening** before the next request.
+- **Voice barge-in** — **Off** pauses the mic during playback. **Headphones**
+  listens for interruptions on a recognized private route. **Always (beta)**
+  also listens on speaker and can trigger on echo or noise.
+
+For a locked test, end the unlocked session, lock the phone and let the display
+go dark. Use the configured gesture, wait for **Listening**, test a harmless
+reply, then tap **End**. Check that the keyguard stayed locked. Android must
+deliver the gesture. There is no always-listening wake word. A successful
+screen-off test does not establish overnight reliability. On a foldable, check
+the cover and inner screens separately.
+
+To reverse setup, end any session, switch off locked use and summaries, and
+restore the previous Android assistant and power gesture. Revoke optional
+permissions or battery exemptions you no longer want in Android Settings.
+
+## ADB runbook
+
+These examples use Bash on a trusted computer. Use Android
+[SDK Platform Tools](https://developer.android.com/tools/adb) and Build Tools,
+or enter `nix develop .#android` from this checkout. Use the owner's chosen
+phone and profile. Do not infer consent to locked use, notification access,
+summaries, or changing the default assistant from an install request. Let the
+owner complete unlock, pairing and sign-in prompts. Never record codes, tokens,
+raw logs, screenshots or notification text in a handoff.
+
+### Identify the device
+
+Prefer USB for large APKs. Enable USB debugging and approve the computer on the
+unlocked phone. For wireless debugging, use `adb pair HOST:PAIR_PORT` at the
+interactive prompt, then `adb connect HOST:CONNECT_PORT` with the address from
+the main Wireless debugging page. The pairing and connection ports differ and
+can change.
+
+```bash
+adb devices -l
+# Set DEVICE to the intended phone's first column, including any port.
+: "${DEVICE:?Choose a device from adb devices -l}"
+freefall_adb() {
+  adb -s "$DEVICE" "$@"
+}
+pkg=io.github.colonelpanic8.freefall
+freefall_adb get-state
+freefall_adb shell getprop ro.product.model
+freefall_adb shell getprop ro.serialno
+freefall_adb shell getprop ro.build.version.sdk
+freefall_adb shell am get-current-user
+freefall_adb shell dumpsys package "$pkg" | grep -E 'version(Code|Name)='
+```
+
+Check the model and hardware serial against the intended phone before any write
+and after reconnecting. USB and wireless entries can refer to the same hardware.
+The examples assume the owner's primary profile. End any active session and
+record the installed version, current assistant and settings before changing
+them.
+
+### Verify and update the release
+
+Use GitHub CLI and `sha256sum`. Set `ANDROID_HOME` to the SDK path and adjust
+the Build Tools version below if necessary. Pin the chosen release, including
+the leading `v`. Use a fresh directory and stop on any failed check. The signing
+certificate below was verified on the official 0.12.3 and 0.12.4 APKs.
+Investigate a mismatch before upgrading.
+
+```bash
+tag=v0.12.4  # Set to the release being deployed.
+out=$(mktemp -d)
+(
+  set -euo pipefail
+  gh release download "$tag" --repo colonelpanic8/freefall --dir "$out" \
+    --pattern freefall.apk --pattern SHA256SUMS
+  cd "$out"
+  grep ' freefall.apk$' SHA256SUMS | sha256sum -c -
+  sdk="$ANDROID_HOME/build-tools/37.0.0"
+  cert=d14f3a7305168a939fd0a110cbb334fe56953cfb188920738f60f01ea73866ec
+  "$sdk/apksigner" verify --print-certs freefall.apk |
+    grep -F "certificate SHA-256 digest: $cert"
+  "$sdk/aapt" dump badging freefall.apk | grep '^package:'
+)
+```
+
+Match the package, version name and version code to the release. In this
+checkout `scripts/android/version-code.sh "$tag"` gives the expected code. Once
+the checks pass, use `freefall_adb install -r "$out/freefall.apk"`. Stop on a
+signature or downgrade error and identify the installed variant. Uninstalling or
+clearing data loses the login and the user's settings.
+
+If a connection drops, check whether the install process or a package installer
+session is still running and read back the installed version before trying
+again. Reconnect over USB if necessary. Compare the installed digest to the
+downloaded one where Android allows reading the APK.
+
+```bash
+freefall_adb shell dumpsys package "$pkg" | grep -E 'version(Code|Name)='
+base=$(freefall_adb shell pm path "$pkg" |
+  sed -n 's/^package:\(.*\/base\.apk\).*/\1/p')
+test -n "$base" && freefall_adb shell sha256sum "$base"
+sha256sum "$out/freefall.apk"
+```
+
+### Start Shizuku over ADB
+
+Open Shizuku once. Prefer its displayed start command for the installed version,
+using `freefall_adb shell` in place of an unqualified `adb shell`. If the legacy
+`start.sh` file is missing, this
+[Shizuku launcher](https://github.com/RikkaApps/Shizuku/releases) works on the
+tested arm64 Pixels. Run it only when the server is stopped.
+
+```bash
+freefall_adb shell '
+  if ! pidof shizuku_server >/dev/null; then
+    apk=$(pm path moe.shizuku.privileged.api | sed -n "1s/^package://p")
+    test -n "$apk" && test -x "${apk%/*}/lib/arm64/libshizuku.so" || exit 1
+    "${apk%/*}/lib/arm64/libshizuku.so"
+  fi
+'
+freefall_adb shell pidof shizuku_server
+```
+
+Open Freefall with `freefall_adb shell am start -W -n "$pkg/.MainActivity"`.
+Follow [First working session](#first-working-session) in the UI. Check each
+switch's current value before tapping, then read it back. An Android permission
+alone does not prove a live connection to Shizuku.
+
+### Verify and troubleshoot
+
+```bash
+freefall_adb shell cmd role get-role-holders android.app.role.ASSISTANT
+freefall_adb shell settings get secure voice_interaction_service
+freefall_adb shell dumpsys voiceinteraction |
+  grep -E 'mComponent=|mBound=true mService=|mShown='
+freefall_adb shell dumpsys package "$pkg" |
+  grep -E 'RECORD_AUDIO:|moe.shizuku.manager.permission.*granted='
+freefall_adb shell dumpsys window policy |
+  grep -E 'mLongPressOnPowerBehavior=|showing='
+freefall_adb shell dumpsys power | grep '^  mWakefulness='
+freefall_adb shell dumpsys deviceidle | grep -E '^  mState=|^  mForceIdle='
+freefall_adb shell dumpsys deviceidle whitelist | grep -F ",$pkg,"
+```
+
+The role should name the release package and the service should end in
+`.assistant.FreefallVoiceInteractionService`. Allow a few seconds to rebind
+after installation. An empty battery match is normal without the optional
+exemption. For a live test, agree on a time to use the mic, note the start time
+and use the real gesture. On a Pixel configured with
+`mLongPressOnPowerBehavior=LONG_PRESS_POWER_ASSISTANT`, an authorized tester can
+use `freefall_adb shell input -d 0 keyevent --longpress KEYCODE_POWER` once.
+Check the card before repeating the gesture because it can interrupt an active
+turn. Inspect just the new status events.
+
+```bash
+freefall_adb logcat -d -v time -s FreefallController:I FreefallNetwork:I \
+  FreefallPeer:I FreefallVirtualDisplay:I |
+  grep -E 'Session [0-9]+|validated=|display ready|ICE |session.created' |
+  tail -30
+freefall_adb shell dumpsys activity services "$pkg/.service.FreefallService" |
+  grep -o 'isForeground=[a-z]*'
+freefall_adb shell dumpsys display | grep -c freefall-virtual || true
+```
+
+- **No card** — Verify the default app and gesture separately. Test from the
+  main screen, then with the gesture. Android must deliver the invocation.
+- **Screen control fails** — Confirm Shizuku is running and Freefall is
+  authorized. A ROM may still reject the secondary display or input.
+- **Connecting times out** — Check actual HTTPS connectivity to ChatGPT on the
+  phone. Android can report a validated VPN even with substantial packet loss.
+  Check Wi-Fi and VPN health before changing credentials. Ask before testing on
+  cellular and restore the original network afterward.
+- **No sound** — Check media volume, audio route and Android's text-to-speech
+  sample. A successful start should show **Listening**, `session.created` and
+  `First microphone buffer received`. Verify the spoken reply separately.
+- **After End** — Confirm the foreground session and virtual display disappear.
+  The Android assistant service may stay bound. Restore any temporary test
+  settings. Record version, lock state, network type, time to first audio and
+  what remains untested. Distinguish a dark screen from
+  [Android deep idle](https://developer.android.com/training/monitoring-device-state/doze-standby)
+  and forced idle from a naturally idle phone.
