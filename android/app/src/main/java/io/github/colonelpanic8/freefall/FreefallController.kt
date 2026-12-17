@@ -11,6 +11,8 @@ import android.os.SystemClock
 import android.util.Log
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import io.github.colonelpanic8.freefall.assistant.AssistantCuePlayer
+import io.github.colonelpanic8.freefall.assistant.AssistantCueTracker
 import io.github.colonelpanic8.freefall.auth.ChatGptAccount
 import io.github.colonelpanic8.freefall.auth.ChatGptAccountStore
 import io.github.colonelpanic8.freefall.auth.ChatGptSignIn
@@ -153,6 +155,9 @@ class FreefallController(
 
     init {
         shizukuHost?.setOnAccessChanged(::refreshScreenControl)
+        val cues = AssistantCueTracker()
+        val player = AssistantCuePlayer()
+        scope.launch { mutableSession.collect { state -> cues.next(state)?.let(player::play) } }
     }
 
     fun refreshScreenControl() {
