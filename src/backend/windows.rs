@@ -66,6 +66,10 @@ pub struct Windows {
     #[cfg(test)]
     key_events: Option<Vec<(EnigoKey, Direction)>>,
     #[cfg(test)]
+    scroll_events: Option<Vec<(i32, i32)>>,
+    #[cfg(test)]
+    text_events: Option<Vec<String>>,
+    #[cfg(test)]
     fail_input: bool,
     pub modifiers: Vec<String>,
     pending_keys: Vec<EnigoKey>,
@@ -81,6 +85,10 @@ impl Windows {
             held_keys: vec![],
             #[cfg(test)]
             key_events: None,
+            #[cfg(test)]
+            scroll_events: None,
+            #[cfg(test)]
+            text_events: None,
             #[cfg(test)]
             fail_input: false,
             modifiers: vec![],
@@ -177,6 +185,12 @@ impl Windows {
     async fn release_pending_keys(&mut self) -> Result<()> {
         if !self.pending_keys.is_empty() {
             let keys: Vec<EnigoKey> = self.pending_keys.drain(..).rev().collect();
+            #[cfg(test)]
+            if let Some(events) = &mut self.key_events {
+                for &key in &keys {
+                    events.push((key, Direction::Release));
+                }
+            }
             if self.enigo.is_some() {
                 self.with_enigo(move |enigo| {
                     for key in keys {
@@ -202,6 +216,12 @@ impl Windows {
             .map(|m| keys::enigo_modifier(m))
             .collect::<Result<_>>()?;
         self.pending_keys = mods.clone();
+        #[cfg(test)]
+        if let Some(events) = &mut self.key_events {
+            for &key in &mods {
+                events.push((key, Direction::Press));
+            }
+        }
         self.with_enigo(move |enigo| {
             for key in mods {
                 enigo
@@ -218,21 +238,36 @@ impl Windows {
             .iter()
             .map(|m| keys::enigo_modifier(m))
             .collect::<Result<_>>()?;
-        if enigo_mods.is_empty() && key.chars().count() == 1 && !key.contains(['\n', '\r', '\t']) {
-            return self.type_part(key).await;
-        }
-        let target =
-            if !enigo_mods.is_empty() && key.len() == 1 && key.as_bytes()[0].is_ascii_uppercase() {
-                if !enigo_mods.contains(&EnigoKey::Shift) && !enigo_mods.contains(&EnigoKey::RShift)
-                {
-                    enigo_mods.push(EnigoKey::Shift);
+        let target = match keys::enigo_key(key)? {
+            EnigoKey::Unicode(ch) => {
+                if let Some((vk, shifted)) = keys::windows_us_vk(ch) {
+                    if shifted
+                        && !enigo_mods.contains(&EnigoKey::Shift)
+                        && !enigo_mods.contains(&EnigoKey::RShift)
+                    {
+                        enigo_mods.push(EnigoKey::Shift);
+                    }
+                    EnigoKey::Other(vk)
+                } else if enigo_mods.is_empty() {
+                    return self.type_part(key).await;
+                } else {
+                    EnigoKey::Unicode(ch)
                 }
-                EnigoKey::Unicode(key.as_bytes()[0].to_ascii_lowercase() as char)
-            } else {
-                keys::enigo_key(key)?
-            };
+            }
+            mapped => mapped,
+        };
         enigo_mods.retain(|m| !self.held_keys.contains(m));
         self.pending_keys = enigo_mods.clone();
+        #[cfg(test)]
+        if let Some(events) = &mut self.key_events {
+            for &m in &enigo_mods {
+                events.push((m, Direction::Press));
+            }
+            events.push((target, Direction::Click));
+            for &m in enigo_mods.iter().rev() {
+                events.push((m, Direction::Release));
+            }
+        }
         self.with_enigo(move |enigo| {
             for &m in &enigo_mods {
                 enigo
@@ -263,6 +298,10 @@ impl Windows {
 
     async fn type_part(&mut self, text: &str) -> Result<()> {
         let owned = text.to_owned();
+        #[cfg(test)]
+        if let Some(events) = &mut self.text_events {
+            events.push(owned.clone());
+        }
         self.with_enigo(move |enigo| {
             enigo
                 .text(&owned)
@@ -305,6 +344,7 @@ impl Windows {
     }
 
     async fn drag(&mut self, cmd: &Value, button: &str) -> Result<()> {
+        keys::enigo_button(button)?;
         if let Some(start) = cmd.get("from") {
             self.move_to(self.cursor.target(start, self.monitor.screen)?)
                 .await?;
@@ -315,6 +355,7 @@ impl Windows {
         }
         let start = self.cursor;
         let end = start.target(target, self.monitor.screen)?;
+        self.start_pointer_modifiers().await?;
         self.button(button, true).await?;
         for i in 1..=8 {
             sleep(Duration::from_millis(15)).await;
@@ -325,7 +366,10 @@ impl Windows {
             })
             .await?;
         }
-        self.button(button, false).await
+        let up = self.button(button, false).await;
+        let release = self.release_pending_keys().await;
+        up?;
+        release
     }
 
     async fn key_edge(&mut self, key: EnigoKey, down: bool) -> Result<()> {
@@ -374,10 +418,10 @@ impl Windows {
         }
         let target = match keys::enigo_key(key)? {
             // Enigo can fall back to typing Unicode, even on release.
-            EnigoKey::Unicode(c) if c.is_ascii_alphanumeric() => {
-                EnigoKey::Other(u32::from(c.to_ascii_uppercase()))
-            }
-            EnigoKey::Unicode(_) => bail!("Unsupported held key: {key}"),
+            EnigoKey::Unicode(c) => match keys::windows_us_vk(c) {
+                Some((vk, _)) => EnigoKey::Other(vk),
+                None => bail!("Unsupported held key: {key}"),
+            },
             key => key,
         };
         // Windows defers modifiers until an action needs them.
@@ -440,7 +484,23 @@ impl Windows {
             }
             "computer.drag" => self.drag(cmd, button).await?,
             "computer.scroll" => {
-                let (dx, dy) = keys::scroll(cmd);
+                // A lone numeric y is the legacy scroll delta, not a position.
+                let vertical = cmd.get("dy").is_some() || cmd.get("delta_y").is_some();
+                let legacy = !vertical
+                    && cmd.get("x").is_none()
+                    && cmd.get("dx").is_none()
+                    && cmd.get("delta_x").is_none()
+                    && cmd["y"].is_number();
+                let (dx, raw_dy) = keys::scroll(cmd);
+                let dy = if vertical || legacy { raw_dy } else { 0 };
+                if !legacy && (cmd.get("x").is_some() || cmd.get("y").is_some()) {
+                    self.move_to(self.cursor.target(cmd, self.monitor.screen)?)
+                        .await?;
+                }
+                #[cfg(test)]
+                if let Some(events) = &mut self.scroll_events {
+                    events.push((dx, dy));
+                }
                 self.start_pointer_modifiers().await?;
                 let scroll_result = self
                     .with_enigo(move |enigo| {
@@ -467,7 +527,13 @@ impl Windows {
                 let key = field("key").or_else(|| field("character"));
                 if let Some(button) = field("button") {
                     ensure!(key.is_none(), "Ambiguous keyboard and mouse target");
-                    self.button(&button.to_ascii_lowercase(), down).await?;
+                    let button = button.to_ascii_lowercase();
+                    keys::enigo_button(&button)?;
+                    if down && (cmd.get("x").is_some() || cmd.get("y").is_some()) {
+                        self.move_to(self.cursor.target(cmd, self.monitor.screen)?)
+                            .await?;
+                    }
+                    self.button(&button, down).await?;
                 } else {
                     self.hold(&key.unwrap_or("").to_ascii_lowercase(), down)
                         .await?;
@@ -519,6 +585,8 @@ impl Windows {
                 eprintln!("[INPUT] Releasing {button}: {e:#}");
             }
         }
+        // A stale entry would retry a phantom button release on every future cleanup.
+        self.buttons.clear();
     }
 
     pub async fn reset(&mut self) {
@@ -572,11 +640,15 @@ fn send_virtual_desktop_move(target_x: i32, target_y: i32) -> Result<()> {
         },
     };
     let sent = unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) };
-    ensure!(
-        sent == 1,
-        "Windows SendInput pointer move failed: {}",
-        std::io::Error::last_os_error()
-    );
+    if sent != 1 {
+        let err = std::io::Error::last_os_error();
+        let uipi_hint = if matches!(err.raw_os_error(), Some(0) | Some(5)) {
+            " (may be blocked by Windows UIPI if an elevated window has focus)"
+        } else {
+            ""
+        };
+        bail!("Windows SendInput pointer move failed: {err}{uipi_hint}");
+    }
     Ok(())
 }
 
@@ -637,6 +709,8 @@ mod tests {
     fn recording_input() -> Windows {
         let mut win = Windows::new(Monitor::default_for(Compositor::Windows));
         win.key_events = Some(vec![]);
+        win.scroll_events = Some(vec![]);
+        win.text_events = Some(vec![]);
         win
     }
 
@@ -731,6 +805,145 @@ mod tests {
                 (a, Direction::Press)
             ]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn press_and_hotkey_use_us_virtual_keys_for_ascii_and_shifted_chords() -> Result<()> {
+        use Direction::{Click, Press, Release};
+        let mut win = recording_input();
+
+        // Ctrl+c uses VK_C (layout-independent) instead of Key::Unicode.
+        win.execute("computer.hotkey", &json!({"keys": ["ctrl", "c"]}))
+            .await?;
+        // Ctrl++ uses Shift + VK_OEM_PLUS instead of enigo's unmasked VkKeyScanExW bug.
+        win.execute("computer.hotkey", &json!({"keys": ["ctrl", "+"]}))
+            .await?;
+        // Space press uses real VK_SPACE, not Unicode text.
+        win.execute("computer.press", &json!({"character": " "}))
+            .await?;
+        // Unmodified ASCII key press uses VK_K for app/game shortcuts.
+        win.execute("computer.press", &json!({"character": "k"}))
+            .await?;
+        // Non-ASCII unmodified press still routes through Unicode text input.
+        win.execute("computer.press", &json!({"character": "é"}))
+            .await?;
+
+        let vk_c = EnigoKey::Other(u32::from(b'C'));
+        let vk_plus = EnigoKey::Other(0xBB);
+        let vk_k = EnigoKey::Other(u32::from(b'K'));
+        assert_eq!(
+            win.key_events.unwrap(),
+            [
+                (EnigoKey::Control, Press),
+                (vk_c, Click),
+                (EnigoKey::Control, Release),
+                (EnigoKey::Control, Press),
+                (EnigoKey::Shift, Press),
+                (vk_plus, Click),
+                (EnigoKey::Shift, Release),
+                (EnigoKey::Control, Release),
+                (EnigoKey::Space, Click),
+                (vk_k, Click),
+            ]
+        );
+        assert_eq!(win.text_events.unwrap(), ["é"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn holds_punctuation_keys_via_us_virtual_keys() -> Result<()> {
+        use Direction::{Press, Release};
+        let mut win = recording_input();
+
+        win.execute("computer.hold", &json!({"character": "-"}))
+            .await?;
+        win.execute("computer.hold", &json!({"key": "bracketleft"}))
+            .await?;
+        assert_eq!(
+            win.held_keys,
+            [EnigoKey::Other(0xBD), EnigoKey::Other(0xDB)]
+        );
+        win.execute("computer.release", &json!({"key": "minus"}))
+            .await?;
+        assert_eq!(win.held_keys, [EnigoKey::Other(0xDB)]);
+        win.execute("computer.release", &json!({})).await?;
+        assert!(win.held_keys.is_empty());
+
+        // Non-ASCII characters still reject cleanly and leave no stale holds.
+        assert!(
+            win.execute("computer.hold", &json!({"character": "é"}))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            win.key_events.unwrap(),
+            [
+                (EnigoKey::Other(0xBD), Press),
+                (EnigoKey::Other(0xDB), Press),
+                (EnigoKey::Other(0xBD), Release),
+                (EnigoKey::Other(0xDB), Release),
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn scroll_moves_to_position_and_disambiguates_legacy_y() -> Result<()> {
+        let mut win = recording_input();
+        let initial = win.cursor;
+
+        // Legacy lone `y` scrolls vertically without moving the cursor.
+        win.execute("computer.scroll", &json!({"y": -120})).await?;
+        assert_eq!(win.cursor, initial);
+
+        // Positional `(x, y)` with horizontal `dx` moves cursor and does NOT scroll vertically.
+        win.execute("computer.scroll", &json!({"x": 200, "y": 300, "dx": 80}))
+            .await?;
+        assert_eq!(win.cursor, Cursor { x: 200, y: 300 });
+
+        // Positional `(x, y)` with explicit `dy` moves cursor and scrolls vertically.
+        win.execute("computer.scroll", &json!({"x": 400, "y": 500, "dy": -160}))
+            .await?;
+        assert_eq!(win.cursor, Cursor { x: 400, y: 500 });
+
+        assert_eq!(win.scroll_events.unwrap(), [(0, -3), (2, 0), (0, -4)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn drag_and_button_hold_apply_modifiers_coordinates_and_cleanup() -> Result<()> {
+        use Direction::{Press, Release};
+        let mut win = recording_input();
+
+        win.execute("computer.hold", &json!({"key": "shift"}))
+            .await?;
+        win.execute(
+            "computer.drag",
+            &json!({"from": {"x": 100, "y": 100}, "to": {"x": 200, "y": 150}}),
+        )
+        .await?;
+        assert_eq!(win.cursor, Cursor { x: 200, y: 150 });
+        assert!(win.buttons.is_empty());
+        assert_eq!(win.modifiers, ["shift"]);
+        assert_eq!(
+            win.key_events.as_ref().unwrap(),
+            &[(EnigoKey::Shift, Press), (EnigoKey::Shift, Release)]
+        );
+
+        // Button hold honors x/y coordinates and clears stale button state even if cleanup fails.
+        win.execute(
+            "computer.hold",
+            &json!({"button": "left", "x": 320, "y": 240}),
+        )
+        .await?;
+        assert_eq!(win.cursor, Cursor { x: 320, y: 240 });
+        assert!(win.buttons.contains("left"));
+
+        win.fail_input = true;
+        win.reset().await;
+        assert!(win.buttons.is_empty());
+        assert!(win.modifiers.is_empty());
         Ok(())
     }
 
