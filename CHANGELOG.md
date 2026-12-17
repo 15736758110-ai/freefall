@@ -5,10 +5,10 @@ All notable changes to Freefall are documented in this file.
 ## [0.12.6]
 
 ### Fixed
-- Freefall now appears in Android's Bluetooth voice command picker. Hold the headset button, select Freefall and tap **Always** to remember it separately from the Power gesture.
-- Headset commands request the originating Bluetooth audio device when available. The session releases the audio route on exit and respects the existing locked-use setting.
-- Virtual sessions start on a searchable Apps grid, including on locked Pixels that show only wallpaper on secondary displays. Home returns to the grid.
-- Freefall keeps assistant controls clear of the taskbar on unfolded phones.
+- Hold the Bluetooth headset button and choose Freefall → Always. Android saves this separately from the Power gesture.
+- Optional Nearby devices access on Android 17 and later helps Freefall select the headset mic.
+- Virtual sessions start on a searchable Apps grid even when a locked Pixel only shows wallpaper. Home returns to Apps.
+- Assistant controls stay clear of the taskbar on unfolded phones.
 
 ## [0.12.5]
 

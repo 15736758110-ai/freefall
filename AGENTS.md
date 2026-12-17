@@ -29,3 +29,5 @@ direnv exec . just check
 ```
 
 Use `just test-headless` for Wayland, `just test-ui` for the control page and `just test-audio` for audio loopback. `just test-live` and UI tests with `--live` start metered sessions.
+
+For releases, update `CHANGELOG.md`, run `python3 scripts/fdroid/changelogs.py` and commit the generated Fastlane notes. Run `python3 scripts/fdroid/changelogs.py --check` before pushing the version bump to `main`, which starts publication.

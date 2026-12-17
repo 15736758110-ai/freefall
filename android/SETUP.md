@@ -282,6 +282,23 @@ freefall_adb shell dumpsys activity services "$pkg/.service.FreefallService" |
 freefall_adb shell dumpsys display | grep -c freefall-virtual || true
 ```
 
+During the locked Calculator test, run these checks before and after opening
+the app. On the Fold, the phone display is 0. The Apps grid and Calculator
+should share a different display number. Android's overall wake state can
+change to Awake while the physical panel stays off.
+
+```bash
+freefall_adb shell dumpsys window policy | grep ' showing='
+freefall_adb shell dumpsys display |
+  grep 'mBaseDisplayInfo=DisplayInfo.*displayId 0,' |
+  grep -oE 'state [A-Z_]+, committedState [A-Z_]+'
+freefall_adb shell dumpsys activity activities |
+  awk '/^Display #[0-9]/ {id=$2}
+       /ActivityRecord.*VirtualAppsActivity/ {print id, "Apps"}
+       /ActivityRecord.*com.google.android.calculator\// {print id, "Calculator"}
+      ' | sort -u
+```
+
 - **No card** — Verify the default app and gesture separately. Test from the
   main screen, then with the gesture. Android must deliver the invocation.
 - **Screen control fails** — Confirm Shizuku is running and Freefall is
