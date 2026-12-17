@@ -244,6 +244,7 @@ impl Backend {
                             }
                             Some(renderer)
                         }
+                        Err(e) if opts.demo => return Err(e.context("Windows overlay failed")),
                         Err(e) => {
                             eprintln!("[OVERLAY] Unavailable: {e:#}");
                             None

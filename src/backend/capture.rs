@@ -459,12 +459,6 @@ pub(crate) fn select_windows_monitors(
                         .find(|m| m.short_device_name().eq_ignore_ascii_case(trimmed))
                 })
                 .or_else(|| {
-                    monitors.iter().find(|m| {
-                        !m.friendly_name.trim().is_empty()
-                            && m.friendly_name.trim().eq_ignore_ascii_case(trimmed)
-                    })
-                })
-                .or_else(|| {
                     monitors
                         .iter()
                         .find(|m| m.display_label().eq_ignore_ascii_case(trimmed))
@@ -485,15 +479,20 @@ pub(crate) fn select_windows_monitors(
                     .join("; ");
                 bail!("Monitor index {index} out of range; available monitors: {available}");
             }
-            let needle = trimmed.to_ascii_lowercase();
-            let partial: Vec<_> = monitors
+            // Two connected displays can have the same model name. Never
+            // silently share the first one when the selector is ambiguous.
+            let mut matches: Vec<_> = monitors
                 .iter()
-                .filter(|m| {
+                .filter(|m| m.friendly_name.trim().eq_ignore_ascii_case(trimmed))
+                .collect();
+            if matches.is_empty() {
+                let needle = trimmed.to_ascii_lowercase();
+                matches.extend(monitors.iter().filter(|m| {
                     m.friendly_name.to_ascii_lowercase().contains(&needle)
                         || m.display_label().to_ascii_lowercase().contains(&needle)
-                })
-                .collect();
-            match partial.as_slice() {
+                }));
+            }
+            match matches.as_slice() {
                 [only] => Ok(vec![(*only).clone()]),
                 [] => {
                     let available = monitors
@@ -3197,6 +3196,27 @@ mod tests {
                 is_primary: false,
             },
         ]
+    }
+
+    #[test]
+    fn windows_duplicate_monitor_models_require_a_specific_display() -> Result<()> {
+        let mut monitors = normalize_windows_monitors(sample_windows_monitors());
+        monitors[0].friendly_name = "Same Panel".into();
+        monitors[1].friendly_name = "Same Panel Pro".into();
+        let model = Monitors::Select("same panel".into());
+        assert_eq!(
+            select_windows_monitors(&monitors, &model)?,
+            [monitors[0].clone()]
+        );
+        monitors[1].friendly_name = "SAME PANEL".into();
+        let err = select_windows_monitors(&monitors, &model).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("ambiguous") && msg.contains("DISPLAY1") && msg.contains("DISPLAY2"));
+        for selector in ["2", "DISPLAY2"] {
+            let selected = select_windows_monitors(&monitors, &Monitors::Select(selector.into()))?;
+            assert_eq!(selected, [monitors[1].clone()]);
+        }
+        Ok(())
     }
 
     #[test]

@@ -75,6 +75,11 @@ pub struct Windows {
     pending_keys: Vec<EnigoKey>,
 }
 
+enum HeldInput<'a> {
+    Key(EnigoKey),
+    Button(&'a str),
+}
+
 impl Windows {
     pub fn new(monitor: Monitor) -> Self {
         Self {
@@ -137,6 +142,13 @@ impl Windows {
     }
 
     async fn move_to(&mut self, cursor: Cursor) -> Result<()> {
+        // The native SendInput path bypasses with_enigo, including its test double.
+        #[cfg(test)]
+        if self.key_events.is_some() {
+            ensure!(!self.fail_input, "Injected Windows input failure");
+            self.cursor = cursor;
+            return Ok(());
+        }
         let (sx, sy) = self.monitor.position(cursor);
         #[cfg(windows)]
         {
@@ -193,12 +205,14 @@ impl Windows {
             }
             if self.enigo.is_some() {
                 self.with_enigo(move |enigo| {
+                    let mut result = Ok(());
                     for key in keys {
-                        enigo
+                        let release = enigo
                             .key(key, Direction::Release)
-                            .map_err(|e| anyhow!("Windows key release failed: {e}"))?;
+                            .map_err(|e| anyhow!("Windows key release failed: {e}"));
+                        result = result.and(release);
                     }
-                    Ok(())
+                    result
                 })
                 .await?;
             }
@@ -351,12 +365,11 @@ impl Windows {
         }
         let target = cmd.get("to").unwrap_or(cmd);
         if target.get("x").is_none() && target.get("y").is_none() {
-            return self.button(button, true).await;
+            return self.hold_input(HeldInput::Button(button), true).await;
         }
         let start = self.cursor;
         let end = start.target(target, self.monitor.screen)?;
-        self.start_pointer_modifiers().await?;
-        self.button(button, true).await?;
+        self.hold_input(HeldInput::Button(button), true).await?;
         for i in 1..=8 {
             sleep(Duration::from_millis(15)).await;
             let interpolate = |x: u32, y: u32| (x * (8 - i) + y * i + 4) / 8;
@@ -366,10 +379,7 @@ impl Windows {
             })
             .await?;
         }
-        let up = self.button(button, false).await;
-        let release = self.release_pending_keys().await;
-        up?;
-        release
+        self.hold_input(HeldInput::Button(button), false).await
     }
 
     async fn key_edge(&mut self, key: EnigoKey, down: bool) -> Result<()> {
@@ -411,7 +421,7 @@ impl Windows {
             if down {
                 self.modifiers.push(key.to_owned());
             }
-            if !self.held_keys.is_empty() {
+            if !self.held_keys.is_empty() || !self.buttons.is_empty() {
                 self.key_edge(target, down).await?;
             }
             return Ok(());
@@ -424,7 +434,12 @@ impl Windows {
             },
             key => key,
         };
-        // Windows defers modifiers until an action needs them.
+        self.hold_input(HeldInput::Key(target), down).await
+    }
+
+    // A drag can span several commands. Keep deferred modifiers physically down
+    // until the last regular key or mouse button is released.
+    async fn hold_input(&mut self, input: HeldInput<'_>, down: bool) -> Result<()> {
         let mods = self
             .modifiers
             .iter()
@@ -435,8 +450,14 @@ impl Windows {
                 self.key_edge(m, true).await?;
             }
         }
-        self.key_edge(target, down).await?;
-        if !down && self.held_keys.iter().all(|k| mods.contains(k)) {
+        match input {
+            HeldInput::Key(key) => self.key_edge(key, down).await?,
+            HeldInput::Button(button) if self.buttons.contains(button) != down => {
+                self.button(button, down).await?;
+            }
+            HeldInput::Button(_) => {}
+        }
+        if !down && self.buttons.is_empty() && self.held_keys.iter().all(|k| mods.contains(k)) {
             for m in mods.into_iter().rev() {
                 self.key_edge(m, false).await?;
             }
@@ -450,8 +471,9 @@ impl Windows {
         #[cfg_attr(not(windows), allow(unused_mut))]
         let mut description = format!("display={w}x{h}; stream={}x{}", screen.width, screen.height);
         #[cfg(windows)]
-        if let Some(title) = foreground_window_title() {
-            description.push_str(&format!("; active_title={title}"));
+        {
+            use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+            append_window_info(&mut description, unsafe { GetForegroundWindow() });
         }
         description
     }
@@ -533,7 +555,7 @@ impl Windows {
                         self.move_to(self.cursor.target(cmd, self.monitor.screen)?)
                             .await?;
                     }
-                    self.button(&button, down).await?;
+                    self.hold_input(HeldInput::Button(&button), down).await?;
                 } else {
                     self.hold(&key.unwrap_or("").to_ascii_lowercase(), down)
                         .await?;
@@ -653,22 +675,69 @@ fn send_virtual_desktop_move(target_x: i32, target_y: i32) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn foreground_window_title() -> Option<String> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.is_null() {
-            return None;
-        }
-        let mut buf = [0u16; 256];
-        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-        if len <= 0 {
-            return None;
-        }
-        let title = String::from_utf16_lossy(&buf[..len as usize]);
-        let trimmed = title.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+fn append_window_info(description: &mut String, hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetWindowTextW, GetWindowThreadProcessId,
+    };
+    if hwnd.is_null() {
+        return;
     }
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if len > 0 {
+        let title = String::from_utf16_lossy(&buf[..len as usize]);
+        if !title.trim().is_empty() {
+            description.push_str(&format!("; active_title={}", title.trim()));
+        }
+    }
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if len > 0 {
+        let class = String::from_utf16_lossy(&buf[..len as usize]);
+        description.push_str(&format!("; active_class={class}"));
+    }
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if pid != 0
+        && let Some(name) = process_name(pid)
+    {
+        description.push_str(&format!("; active_process={name}"));
+    }
+}
+
+#[cfg(windows)]
+fn process_name(pid: u32) -> Option<String> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    // Protected processes can deny even a limited query. Keep the class and title.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let process = unsafe { OwnedHandle::from_raw_handle(handle) };
+    let mut path = vec![0u16; 32768];
+    let mut len = path.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            process.as_raw_handle(),
+            PROCESS_NAME_WIN32,
+            path.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    // Only the executable name belongs in command output, never its directory.
+    let path = String::from_utf16_lossy(&path[..len as usize]);
+    Some(
+        std::path::Path::new(&path)
+            .file_name()?
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 #[cfg(test)]
@@ -676,6 +745,46 @@ mod tests {
     use super::*;
     use crate::backend::capture::Compositor;
     use serde_json::json;
+
+    #[cfg(windows)]
+    #[test]
+    fn inspect_reads_a_message_only_window_without_exposing_its_process_path() -> Result<()> {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE,
+        };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                windows_sys::w!("STATIC"),
+                windows_sys::w!("Freefall — test"),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        ensure!(!hwnd.is_null(), "{}", std::io::Error::last_os_error());
+        let mut description = String::new();
+        append_window_info(&mut description, hwnd);
+        unsafe { DestroyWindow(hwnd) };
+        assert!(description.contains("active_title=Freefall — test"));
+        assert!(
+            description
+                .to_ascii_lowercase()
+                .contains("active_class=static")
+        );
+        let exe = std::env::current_exe()?;
+        let file_name = exe.file_name().unwrap().to_string_lossy();
+        assert!(description.contains(&format!("active_process={file_name}")));
+        assert!(!description.contains('\\'));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn windows_input_tracks_modifiers_and_initializes_enigo_lazily() -> Result<()> {
@@ -889,6 +998,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recorded_pointer_moves_honor_input_failures_without_moving_the_cursor() {
+        let mut win = recording_input();
+        let initial = win.cursor;
+        win.fail_input = true;
+        let err = win
+            .execute("computer.move", &json!({"x": 25, "y": 50}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Injected Windows input failure"));
+        assert_eq!(win.cursor, initial);
+    }
+
+    #[tokio::test]
     async fn scroll_moves_to_position_and_disambiguates_legacy_y() -> Result<()> {
         let mut win = recording_input();
         let initial = win.cursor;
@@ -908,6 +1030,39 @@ mod tests {
         assert_eq!(win.cursor, Cursor { x: 400, y: 500 });
 
         assert_eq!(win.scroll_events.unwrap(), [(0, -3), (2, 0), (0, -4)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn split_drags_keep_modifiers_until_the_last_held_input_is_released() -> Result<()> {
+        use Direction::{Press, Release};
+        for kind in ["computer.hold", "computer.drag"] {
+            let mut win = recording_input();
+            win.hold("shift", true).await?;
+            win.execute(kind, &json!({"button": "left"})).await?;
+            assert_eq!(win.held_keys, [EnigoKey::Shift]);
+            win.execute("computer.move", &json!({"x": 150, "y": 90}))
+                .await?;
+            win.hold("ctrl", true).await?;
+            win.hold("space", true).await?;
+            win.hold("space", false).await?;
+            assert_eq!(win.held_keys, [EnigoKey::Shift, EnigoKey::Control]);
+            win.execute("computer.release", &json!({"button": "left"}))
+                .await?;
+            assert!(win.buttons.is_empty() && win.held_keys.is_empty());
+            assert_eq!(win.modifiers, ["shift", "ctrl"]);
+            assert_eq!(
+                win.key_events.unwrap(),
+                [
+                    (EnigoKey::Shift, Press),
+                    (EnigoKey::Control, Press),
+                    (EnigoKey::Space, Press),
+                    (EnigoKey::Space, Release),
+                    (EnigoKey::Control, Release),
+                    (EnigoKey::Shift, Release),
+                ]
+            );
+        }
         Ok(())
     }
 
