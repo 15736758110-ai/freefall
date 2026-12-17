@@ -1196,16 +1196,37 @@ impl Session<'_> {
                             self.set_working(false);
                         }
                         results.push(protocol::result(id, self.start, result.is_ok()));
-                        if !superseded && let Some(planner) = &self.planner {
-                            let reply_text = if reply { cmd["text"].as_str() } else { None };
-                            if planner.command(
+                        let reply_text = if reply {
+                            // Keep X11 placement instructions out of the planner, bar, logs, and speech.
+                            #[cfg(target_os = "linux")]
+                            {
+                                let strip_x11 = self.opts.replies.is_some()
+                                    || (self.opts.bar && backend.capture.is_x11());
+                                cmd["text"].as_str().map(|text| {
+                                    if strip_x11 {
+                                        ink::x11_caption_text(text)
+                                    } else {
+                                        text
+                                    }
+                                })
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            {
+                                cmd["text"].as_str()
+                            }
+                        } else {
+                            None
+                        };
+                        if !superseded
+                            && let Some(planner) = &self.planner
+                            && planner.command(
                                 directive.as_deref(),
                                 kind,
                                 result.is_ok(),
                                 reply_text,
-                            ) {
-                                self.refresh_planner_activity(planner).await?;
-                            }
+                            )
+                        {
+                            self.refresh_planner_activity(planner).await?;
                         }
                         match (result, action) {
                             (Err(e), _) => {
@@ -1248,14 +1269,7 @@ impl Session<'_> {
                                 }
                             }
                             (Ok(false), None) if reply => {
-                                let text = cmd["text"].as_str().unwrap_or_default();
-                                // Keep X11 placement instructions out of the bar and speech.
-                                #[cfg(target_os = "linux")]
-                                let text = if self.opts.replies.is_some() {
-                                    ink::x11_caption_text(text)
-                                } else {
-                                    text
-                                };
+                                let text = reply_text.unwrap_or_default();
                                 if self.opts.transport() == Transport::Rust {
                                     println!("[SKYDIVE TEXT] {}", marker_text(text));
                                 }

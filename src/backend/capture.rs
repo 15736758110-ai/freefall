@@ -1667,6 +1667,15 @@ impl Capture {
         Ok(CaptureTarget::Linux(target))
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_x11(&self) -> bool {
+        matches!(
+            &self.source,
+            Source::Linux(target)
+                if target.borrow().as_ref().is_some_and(|d| d.monitor.x11.is_some())
+        )
+    }
+
     pub(crate) fn layout(&self) -> Option<String> {
         match &self.source {
             Source::Linux(target) => target.borrow().as_ref()?.monitor.describe_layout(),

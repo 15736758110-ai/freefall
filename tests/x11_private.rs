@@ -223,6 +223,13 @@ async fn exercise() -> Result<()> {
     opts.set_overlay(true);
     opts.bar = true;
     let mut live = Backend::open(&opts).await?;
+    let prepared = live.screen.prepare_session(&opts, &live.capture).await?;
+    assert!(
+        prepared["context"]
+            .as_str()
+            .is_some_and(|text| text.contains("@label ")),
+        "X11 bar session context should document @label"
+    );
     // Send actual text1 commands to the bar renderer. Even a reply at a bad
     // point must result in one bounded, click-through, non-activating window.
     conn.set_input_focus(InputFocus::PARENT, id, x11rb::CURRENT_TIME)?
@@ -278,7 +285,9 @@ async fn exercise() -> Result<()> {
     assert!(
         interior
             .data
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|p| p[..3].iter().all(|&c| c > 150)),
         "Missing text inside the box after a reply"
     );
@@ -314,13 +323,77 @@ async fn exercise() -> Result<()> {
             .data)
     };
     let before = read_caption()?;
+    // Erasing a diagram box and its label must remove its glyphs without
+    // dismissing the active floating reply window.
+    live.execute(&json!({"type":"computer.ink","tool":"eraser","size":120,"points":[[220,450]]}))
+        .await?;
+    assert!(
+        read_caption()? == before,
+        "Erasing a diagram label dismissed the floating reply"
+    );
+    let erased = conn
+        .get_image(ImageFormat::Z_PIXMAP, root, 160, 420, 120, 60, u32::MAX)?
+        .reply()?;
+    assert!(
+        !erased
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[..3].iter().all(|&c| c > 150)),
+        "Diagram label glyphs remained after erasure"
+    );
     let trace = Trace::default();
-    let (session, events, peer) = session::pair(&opts, &trace, &live.capture);
+    let (session, events, mut peer) = session::pair(&opts, &trace, &live.capture);
     let (tx, mut observer) = tokio::sync::mpsc::unbounded_channel();
     let driver = async {
         peer.incoming
             .send(json!({"kind":"dc_recv","raw":json!({"type":"session.created"}).to_string()}))
             .await?;
+        while let Some(packet) = peer.outgoing.recv().await {
+            if let session::Packet::Frame(_, delivery) = packet {
+                delivery
+                    .transmit(async { Ok::<_, anyhow::Error>(()) })
+                    .await?;
+                break;
+            }
+        }
+        peer.incoming
+            .send(json!({
+                "kind": "dc_recv",
+                "raw": json!({
+                    "type": "computer.commands",
+                    "updates": [{
+                        "op": "ready",
+                        "command_id": "cmd-label",
+                        "command": {
+                            "type": "computer.ink",
+                            "tool": "text1",
+                            "color": "white",
+                            "points": [[120, 120]],
+                            "text": "@label Callout"
+                        }
+                    }]
+                })
+                .to_string()
+            }))
+            .await?;
+        let mut saw_callout = false;
+        while let Some(event) = observer.recv().await {
+            if let session::SessionEvent::Reply(text) = event {
+                assert_eq!(text, "Callout");
+                saw_callout = true;
+                break;
+            }
+        }
+        assert!(
+            saw_callout,
+            "Missing stripped SessionEvent::Reply for @label"
+        );
+        assert!(
+            read_caption()? == before,
+            "Explicit @label callout should not replace the floating reply"
+        );
         let start = json!({"type":"computer.safety.started"});
         safety_event(&peer, &mut observer, start.clone(), "Safety check…").await?;
         let checking = read_caption()?;

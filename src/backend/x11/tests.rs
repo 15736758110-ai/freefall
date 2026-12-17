@@ -349,9 +349,61 @@ fn only_compact_text_inside_intact_boxes_becomes_ink() -> Result<()> {
     let label = json!({"type":"text1","points":["+5,+0"],"text":"Review"});
     assert_eq!(ink.caption(&label, &layout)?, None);
     // Erase the label and break the top edge. The old bounds should no
-    // longer capture a short reply at the same point.
-    assert!(ink.apply(&json!({"type":"eraser","size":105,"points":[[170,100]]}))?);
+    // longer capture a short reply at the same point, and erasing a diagram
+    // label must not report a cleared floating reply.
+    assert!(!ink.apply(&json!({"type":"eraser","size":105,"points":[[170,100]]}))?);
+    let image = layout.paint(&ink)?;
+    let interior_white = (85..120)
+        .flat_map(|row| (120..220).map(move |col| (col, row)))
+        .filter(|&(col, row)| image.pixel(col as u32, row as u32).unwrap().red() > 150)
+        .count();
+    assert_eq!(interior_white, 0, "Diagram label was not erased");
     assert_eq!(ink.caption(&label, &layout)?, Some("Review"));
+    Ok(())
+}
+
+#[test]
+fn label_box_rejects_open_retraced_strokes_and_prefers_innermost_box() -> Result<()> {
+    let layout = Layout::resolve(&[output(1, "test", 0, 0, 1280, 720)], &Monitors::All)?;
+    let mut ink = Ink::new(layout.screen.width, layout.screen.height);
+    // Retraced L-shape and C-shape: every segment lies on the bounding box
+    // edges and start == end, but the stroke does not enclose the rectangle.
+    ink.apply(
+        &json!({"type":"pen","size":4,"points":["80,80","260,80","260,140","260,80","80,80"]}),
+    )?;
+    ink.apply(&json!({"type":"pen","size":4,
+        "points":["320,80","500,80","500,140","320,140","500,140","500,80","320,80"]}))?;
+    for (x, y) in [(170, 110), (410, 110)] {
+        let cmd = json!({"type":"text1","points":[[x,y]],"text":"Not a box"});
+        assert_eq!(ink.caption(&cmd, &layout)?, Some("Not a box"));
+    }
+
+    // Draw an inner box first, then an outer grouping frame around it.
+    // A label placed inside the inner box must center in the inner box,
+    // not jump to the center of the outer frame.
+    ink.apply(
+        &json!({"type":"pen","size":4,"points":["80,220","260,220","260,280","80,280","80,220"]}),
+    )?;
+    ink.apply(
+        &json!({"type":"pen","size":4,"points":["60,200","660,200","660,360","60,360","60,200"]}),
+    )?;
+    let inner_label = json!({"type":"text1","color":"white","points":[[120,245]],"text":"Plan\n"});
+    assert_eq!(ink.caption(&inner_label, &layout)?, None);
+    let image = layout.paint(&ink)?;
+    let count_white = |xs: std::ops::Range<u32>, ys: std::ops::Range<u32>| {
+        ys.flat_map(|row| xs.clone().map(move |col| (col, row)))
+            .filter(|&(col, row)| image.pixel(col, row).unwrap().red() > 150)
+            .count()
+    };
+    assert!(
+        count_white(110..230, 230..270) > 10,
+        "Inner box should contain the centered label"
+    );
+    assert_eq!(
+        count_white(300..420, 260..300),
+        0,
+        "Outer frame center should remain empty"
+    );
     Ok(())
 }
 

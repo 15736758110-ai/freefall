@@ -22,6 +22,7 @@ pub(super) struct Card {
     placement: Transform,
     above: Vec<Rect>,
     erasers: Vec<Eraser>,
+    is_reply: bool,
 }
 
 impl Card {
@@ -38,7 +39,12 @@ impl Card {
             placement: Transform::identity(),
             above: Vec::new(),
             erasers: Vec::new(),
+            is_reply: true,
         }
+    }
+
+    pub(super) fn is_reply(&self) -> bool {
+        self.is_reply
     }
 
     #[cfg(target_os = "linux")]
@@ -51,9 +57,10 @@ impl Card {
         // Shape at the same readable desktop size as X11 callouts, then place
         // the whole card (including shadow) in the box in video coordinates.
         let mut card = Self::new((0., 0.), 17., 0.5, color);
+        card.is_reply = false;
         let width = (area.width() / scale).min(480.) as i32;
         let height = (area.height() / scale) as i32;
-        card.shape(text, width, height, false)?;
+        card.shape(text.trim(), width, height, false)?;
         // Leave prose and anything that would shrink below 12 desktop
         // pixels to the floating reply window.
         if card.lines.len() > 2 || card.size * card.placement.sx < 12. {

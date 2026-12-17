@@ -969,12 +969,15 @@ impl Ink {
     }
 
     // The ink protocol draws boxes as closed pen paths. Only infer a label
-    // inside an intact rectangle, never from the bounds of an arrow or line.
+    // inside an intact rectangle, never from the bounds of an arrow, line, or
+    // retraced open corner. For nested boxes, prefer the innermost containing
+    // box (breaking ties by most recently drawn).
     #[cfg(target_os = "linux")]
     fn label_box(&self, x: f32, y: f32) -> Option<Rect> {
-        self.items.iter().rev().find_map(|item| {
+        let mut best: Option<(f32, Rect)> = None;
+        for item in self.items.iter().rev() {
             let InkItem::Pen(stroke) = item else {
-                return None;
+                continue;
             };
             let rect = stroke.path.bounds();
             let points = stroke.path.points();
@@ -991,11 +994,34 @@ impl Ink {
                         || (a.y == b.y && (a.y == rect.top() || a.y == rect.bottom()))
                 })
             {
-                return None;
+                continue;
+            }
+            // A closed boundary path encloses |W| * width * height area.
+            // Requiring |2 * signed_area| >= width * height guarantees winding
+            // number |W| >= 1, rejecting retraced L/C shapes with missing sides.
+            let (ox, oy) = (f64::from(rect.left()), f64::from(rect.top()));
+            let twice_area: f64 = points
+                .windows(2)
+                .map(|pair| {
+                    let (ax, ay) = (f64::from(pair[0].x) - ox, f64::from(pair[0].y) - oy);
+                    let (bx, by) = (f64::from(pair[1].x) - ox, f64::from(pair[1].y) - oy);
+                    ax * by - bx * ay
+                })
+                .sum();
+            let box_area = f64::from(rect.width()) * f64::from(rect.height());
+            if twice_area.abs() < box_area {
+                continue;
             }
             let inset = stroke.width / 2. + 1.;
-            rect.inset(inset, inset)
-        })
+            let Some(inner) = rect.inset(inset, inset) else {
+                continue;
+            };
+            let area = rect.width() * rect.height();
+            if best.is_none_or(|(best_area, _)| area < best_area) {
+                best = Some((area, inner));
+            }
+        }
+        best.map(|(_, rect)| rect)
     }
 
     #[cfg(target_os = "linux")]
@@ -1123,7 +1149,7 @@ impl Ink {
                     }
                     InkItem::Card(card) => {
                         let outcome = card.erase(&path, &eraser)?;
-                        cleared |= outcome != EraseOutcome::Missed;
+                        cleared |= card.is_reply() && outcome != EraseOutcome::Missed;
                         outcome
                     }
                 };
@@ -1173,12 +1199,14 @@ impl Ink {
         if self.base_replies.is_none()
             && self.items[..compact_end]
                 .iter()
-                .any(|item| matches!(item, InkItem::Card(_)))
+                .any(|item| matches!(item, InkItem::Card(card) if card.is_reply()))
         {
             self.base_replies = Some(self.surface()?);
         }
         for item in self.items.drain(..compact_end) {
-            if let (InkItem::Card(card), Some(coverage)) = (&item, &mut self.base_replies) {
+            if let (InkItem::Card(card), Some(coverage)) = (&item, &mut self.base_replies)
+                && card.is_reply()
+            {
                 let bounds = card.bounds();
                 let mask = card.coverage()?;
                 coverage.draw_pixmap(
