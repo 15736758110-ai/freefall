@@ -9,6 +9,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.PowerManager
+import android.os.SystemClock
 import android.service.voice.VoiceInteractionSession
 import android.text.TextUtils
 import android.util.TypedValue
@@ -55,6 +56,7 @@ class FreefallVoiceInteractionSession(
     private var muteButton: TextView? = null
     private var endButton: TextView? = null
     private var setupMessage: String? = null
+    private var shownAtElapsedMs: Long = 0L
 
     override fun onCreateContentView(): View {
         val dp = context.resources.displayMetrics.density
@@ -183,6 +185,7 @@ class FreefallVoiceInteractionSession(
         showFlags: Int,
     ) {
         super.onShow(args, showFlags)
+        shownAtElapsedMs = SystemClock.elapsedRealtime()
         setupMessage = null
         val locked = keyguard?.isKeyguardLocked == true || power?.isInteractive == false
         when (val result = controller.startFromAssistant(locked)) {
@@ -212,6 +215,17 @@ class FreefallVoiceInteractionSession(
                 }
             }
         }
+    }
+
+    override fun onCloseSystemDialogs() {
+        // Waking DisplayGroup 0 from Doze for the virtual display makes DreamController broadcast
+        // ACTION_CLOSE_SYSTEM_DIALOGS right after onShow(); keep the assistant card visible during
+        // that startup wake window while still letting normal Home/system-dialog closes dismiss it.
+        val sinceShowMs = SystemClock.elapsedRealtime() - shownAtElapsedMs
+        if (sinceShowMs in 0L until STARTUP_CLOSE_DIALOGS_GRACE_MS && controller.sessionState.value.active) {
+            return
+        }
+        super.onCloseSystemDialogs()
     }
 
     override fun onHide() {
@@ -287,5 +301,9 @@ class FreefallVoiceInteractionSession(
                 }
             context.startActivity(intent)
         }.getOrNull()
+    }
+
+    private companion object {
+        private const val STARTUP_CLOSE_DIALOGS_GRACE_MS = 2_000L
     }
 }
