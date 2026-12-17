@@ -1,0 +1,1 @@
+* Changed: Removed Android voice barge-in and its VoIP echo-cancellation fallback. Android listening sessions now always use voice-recognition capture and pause the microphone while spoken replies play.

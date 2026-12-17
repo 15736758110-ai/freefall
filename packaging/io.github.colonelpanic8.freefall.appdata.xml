@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.12.8" date="2026-12-17">
+      <description>
+        <p>Removed Android voice barge-in and its VoIP echo-cancellation fallback so Android listening sessions always use voice-recognition capture and pause the microphone while spoken replies play.</p>
+      </description>
+    </release>
     <release version="0.12.7" date="2026-12-17">
       <description>
         <p>Android listening sessions now use voice-recognition capture instead of VoIP call mode by default so other audio playback stays clean while Freefall is active, and spoken replies request transient ducking audio focus.</p>

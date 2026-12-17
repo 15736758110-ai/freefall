@@ -2,6 +2,11 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.12.8]
+
+### Changed
+- Removed Android voice barge-in and its VoIP echo-cancellation fallback. Android listening sessions now always use voice-recognition capture and pause the microphone while spoken replies play.
+
 ## [0.12.7]
 
 ### Fixed
