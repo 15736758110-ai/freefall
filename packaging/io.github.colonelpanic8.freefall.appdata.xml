@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.12.7" date="2026-12-17">
+      <description>
+        <p>Android listening sessions now use voice-recognition capture instead of VoIP call mode by default so other audio playback stays clean while Freefall is active, and spoken replies request transient ducking audio focus.</p>
+      </description>
+    </release>
     <release version="0.12.6" date="2026-12-17">
       <description>
         <p>Android users can choose Freefall for Bluetooth headset voice commands. A searchable Apps grid replaces the empty secondary home screen on locked phones. Assistant controls stay clear of the taskbar on foldables.</p>

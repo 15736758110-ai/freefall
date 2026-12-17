@@ -2,6 +2,12 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.12.7]
+
+### Fixed
+- Android listening sessions use voice-recognition capture without hardware echo cancellation by default so other audio playback stays clean while Freefall is active. Speakerphone barge-in (`Always`) keeps echo cancellation when enabled.
+- Spoken Android replies request transient ducking audio focus while speaking and release it afterward, and assistant chimes render at 48 kHz.
+
 ## [0.12.6]
 
 ### Fixed
