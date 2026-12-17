@@ -751,11 +751,14 @@ impl Monitor {
                 #[cfg(not(windows))]
                 xcap: None,
                 #[cfg(windows)]
-                win_capturer: Some(Arc::new(Mutex::new(WinCapturer::new(MonitorTarget {
-                    id: target.id,
-                    offset: (x, y),
-                    dimensions: (w, h),
-                })))),
+                win_capturer: Some(Arc::new(Mutex::new(WinCapturer::new(
+                    MonitorTarget {
+                        id: target.id,
+                        offset: (x, y),
+                        dimensions: (w, h),
+                    },
+                    Some(target.device_name.clone()),
+                )))),
                 #[cfg(target_os = "linux")]
                 portal: None,
                 #[cfg(target_os = "linux")]
@@ -895,18 +898,21 @@ impl Monitor {
         let windows_targets = if compositor == Compositor::Windows {
             vec![WindowsCaptureTarget {
                 id: target.id().unwrap_or(0),
-                device_name: name,
+                device_name: name.clone(),
                 rect: (offset.0, offset.1, w, h),
             }]
         } else {
             Vec::new()
         };
         #[cfg(windows)]
-        let win_capturer = Some(Arc::new(Mutex::new(WinCapturer::new(MonitorTarget {
-            id: target.id().unwrap_or(0),
-            offset,
-            dimensions: (w, h),
-        }))));
+        let win_capturer = Some(Arc::new(Mutex::new(WinCapturer::new(
+            MonitorTarget {
+                id: target.id().unwrap_or(0),
+                offset,
+                dimensions: (w, h),
+            },
+            Some(name),
+        ))));
         Ok(Self {
             compositor,
             output: None,
@@ -2142,13 +2148,17 @@ async fn capture_xcap(
             .await?;
         }
         if let Some(capturer) = monitor.win_capturer.clone() {
+            let live_offset = monitor.windows_offset.clone();
             return tokio::task::spawn_blocking(move || {
                 let mut guard = capturer
                     .lock()
                     .map_err(|_| anyhow::anyhow!("Windows capture lock poisoned"))?;
-                let (jpeg, source_dims) = guard.capture_jpeg(screen, banner.as_ref())?;
-                *dimensions.write().unwrap() = source_dims;
-                Ok(VideoFrame::jpeg(jpeg))
+                let captured = guard.capture_frame(screen, banner.as_ref(), encoding)?;
+                *dimensions.write().unwrap() = captured.dimensions;
+                if let Some(offset_lock) = &live_offset {
+                    *offset_lock.write().unwrap() = captured.offset;
+                }
+                Ok(captured.frame)
             })
             .await?;
         }
@@ -2286,6 +2296,7 @@ pub(crate) fn prepare_frame_from_rgba(
 }
 
 #[cfg(any(windows, test))]
+#[cfg(test)]
 pub(crate) fn encode_rgba(
     image: RgbaImage,
     screen: Screen,
