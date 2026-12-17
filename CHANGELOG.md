@@ -2,6 +2,13 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.10.0]
+
+### Added
+- Live interactive virtual-display preview in the Android app (with tap/swipe pass-through, Back/Home buttons, and fullscreen expand) that automatically pauses preview copies when backgrounded or locked.
+- Android Digital Assistant registration (`VoiceInteractionService`, `RecognitionService`, and `ACTION_ASSIST`/`ACTION_VOICE_ASSIST`), including keyguard/lock-screen activation and a **Settings → Voice & Assistant** shortcut.
+- On-device text-to-speech readout for Skydive replies (**Off** / **When locked** / **Always**, defaulting to **When locked**) with automatic microphone gating while speaking to prevent echo loops.
+
 ## [0.9.1]
 
 ### Fixed

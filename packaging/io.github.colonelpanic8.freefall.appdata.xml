@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.10.0" date="2026-12-16">
+      <description>
+        <p>Added live interactive virtual-display preview, Android Digital Assistant registration with lock-screen support, and text-to-speech reply readout with echo-safe microphone gating on Android.</p>
+      </description>
+    </release>
     <release version="0.9.1" date="2026-12-16">
       <description>
         <p>Fixed an Android crash on launch (StackOverflowError) caused by circular lazy initialization between shizukuHost and controller when Shizuku is already running.</p>

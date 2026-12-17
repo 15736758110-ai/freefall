@@ -1,0 +1,3 @@
+* Added: Live interactive virtual-display preview in the Android app (with tap/swipe pass-through, Back/Home buttons, and fullscreen expand) that automatically pauses preview copies when backgrounded or locked.
+* Added: Android Digital Assistant registration (`VoiceInteractionService`, `RecognitionService`, and `ACTION_ASSIST`/`ACTION_VOICE_ASSIST`), including keyguard/lock-screen activation and a **Settings → Voice & Assistant** shortcut.
+* ...see CHANGELOG.md for the rest.
