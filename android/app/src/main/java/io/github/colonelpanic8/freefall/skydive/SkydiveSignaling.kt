@@ -28,6 +28,7 @@ class SkydiveSignaling(
     client: OkHttpClient = OkHttpClient(),
     private val replies: Replies = Replies.OVERLAY,
     private val virtualDisplay: Boolean = false,
+    private val ttsReplies: Boolean = false,
     private val endpointUrl: String = "https://chatgpt.com/realtime/sd",
 ) : SkydiveSignaler {
     enum class Replies(
@@ -117,7 +118,7 @@ class SkydiveSignaling(
                         put("client_action_freshness", true)
                     }
                 }
-                put("context", SkydivePrompts.context(display, replies, supportsPinch, virtualDisplay))
+                put("context", SkydivePrompts.context(display, replies, supportsPinch, virtualDisplay, ttsReplies))
                 if (goal.isNotBlank()) {
                     putJsonArray("input") {
                         addJsonObject {

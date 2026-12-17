@@ -65,14 +65,13 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        if (intent?.getBooleanExtra(EXTRA_OPEN_SETTINGS, false) == true) {
-            settingsOpen = true
-        }
+        handleIntent(intent)
         requestNotificationPermissionIfNeeded()
         val controller = freefall.controller
         setContent {
             val settings by controller.settings.state.collectAsState()
             val session by controller.sessionState.collectAsState()
+            val virtualPreview by controller.virtualPreview.collectAsState()
             val account by controller.account.collectAsState()
             val signInState by controller.signInState.collectAsState()
             val screenControl by controller.screenControl.collectAsState()
@@ -82,6 +81,7 @@ class MainActivity : ComponentActivity() {
             FreefallTheme(mode = settings.themeMode) {
                 FreefallApp(
                     session = session,
+                    virtualPreview = virtualPreview,
                     settings = settings,
                     account = account,
                     signInState = signInState,
@@ -113,6 +113,10 @@ class MainActivity : ComponentActivity() {
                         controller.settings.setVirtualDisplay(enabled)
                         controller.refreshScreenControl()
                     },
+                    onTtsModeChange = controller.settings::setTtsMode,
+                    onVirtualTap = controller::sendVirtualTap,
+                    onVirtualSwipe = controller::sendVirtualSwipe,
+                    onVirtualGlobal = controller::sendVirtualGlobal,
                     onFloatingPillChange = controller.settings::setFloatingPill,
                     onRestModeChange = controller.settings::setRestMode,
                     onTapFeedbackChange = controller.settings::setTapFeedback,
@@ -131,8 +135,19 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        handleIntent(intent)
+    }
+
+    private fun handleIntent(intent: Intent?) {
+        if (intent == null) return
         if (intent.getBooleanExtra(EXTRA_OPEN_SETTINGS, false)) {
             settingsOpen = true
+        }
+        if (intent.action == Intent.ACTION_ASSIST || intent.action == "android.intent.action.VOICE_ASSIST") {
+            val controller = freefall.controller
+            if (controller.accountStore.signedIn && !controller.sessionState.value.active) {
+                submit(null)
+            }
         }
     }
 

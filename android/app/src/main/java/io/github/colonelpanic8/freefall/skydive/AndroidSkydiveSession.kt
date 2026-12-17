@@ -18,6 +18,7 @@ import io.github.colonelpanic8.freefall.control.ScreenPoint
 import io.github.colonelpanic8.freefall.control.ScreenTransport
 import io.github.colonelpanic8.freefall.data.FreefallSettings
 import io.github.colonelpanic8.freefall.data.OverlayRestMode
+import io.github.colonelpanic8.freefall.data.TtsMode
 import io.github.colonelpanic8.freefall.skydive.overlay.FreefallHudOverlay
 import io.github.colonelpanic8.freefall.skydive.overlay.HudActions
 import io.github.colonelpanic8.freefall.skydive.overlay.HudTone
@@ -40,6 +41,12 @@ import org.webrtc.VideoFrame
 import org.webrtc.YuvHelper
 import java.nio.ByteBuffer
 import kotlin.math.hypot
+
+data class VirtualPreviewFrame(
+    val bitmap: Bitmap,
+    val screenWidth: Int,
+    val screenHeight: Int,
+)
 
 internal class ScreenRoute(
     val name: String,
@@ -68,6 +75,7 @@ internal class AndroidSkydiveSession(
     private val onOpenApp: (openSettings: Boolean) -> Unit = {},
     private val onEndRequested: () -> Unit = {},
     private val onMuteChanged: (Boolean) -> Unit = {},
+    private val onPreviewFrame: (VirtualPreviewFrame?) -> Unit = {},
 ) : SkydiveSession {
     private val keyguard = checkNotNull(context.getSystemService(KeyguardManager::class.java))
     private val power = checkNotNull(context.getSystemService(PowerManager::class.java))
@@ -89,6 +97,9 @@ internal class AndroidSkydiveSession(
     private val level = { factory.screenLevel.level }
 
     @Volatile private var userMuted = false
+
+    @Volatile private var ttsSpeaking = false
+    private val tts = FreefallTts(app, ::onTtsSpeakingChanged)
 
     @Volatile override var streamProblem: String? = null
         private set
@@ -161,12 +172,27 @@ internal class AndroidSkydiveSession(
         if (silent != null) return
         userMuted = !userMuted
         val active = microphoneProblem == null && (isVirtual || backgroundSince.value != null)
-        if (::peer.isInitialized) peer.listen(active)
+        if (::peer.isInitialized) peer.listen(active && !ttsSpeaking)
         onMuteChanged(!active)
         if (!isVirtual && Build.VERSION.SDK_INT >= 26 && backgroundSince.value != null) {
             updateHud(listening = active)
         }
     }
+
+    private fun onTtsSpeakingChanged(speaking: Boolean) {
+        ttsSpeaking = speaking
+        if (::peer.isInitialized) {
+            val active = !ttsSpeaking && microphoneProblem == null && (isVirtual || backgroundSince.value != null)
+            peer.listen(active)
+        }
+    }
+
+    private fun shouldSpeakReply(): Boolean =
+        when (settings.current.ttsMode) {
+            TtsMode.OFF -> false
+            TtsMode.ALWAYS -> true
+            TtsMode.LOCKED -> keyguard.isKeyguardLocked || !power.isInteractive
+        }
 
     private fun hideOverlays(keepBanner: Boolean = false) {
         if (Build.VERSION.SDK_INT >= 26) {
@@ -251,6 +277,8 @@ internal class AndroidSkydiveSession(
                     }
                 }
             var missedFrame = false
+            var lastPreviewAt = 0L
+            var previewActive = false
             try {
                 while (isActive) {
                     val background =
@@ -287,6 +315,18 @@ internal class AndroidSkydiveSession(
                         if (currentToken == background && inputGeneration == generation) {
                             detail = video.send(it.bitmap, cursor, peer)
                             sentGeneration = generation
+                            if (isVirtual) {
+                                if (backgroundSince.value == null) {
+                                    if (started - lastPreviewAt >= PREVIEW_INTERVAL_MS) {
+                                        lastPreviewAt = started
+                                        previewActive = true
+                                        onPreviewFrame(VirtualPreviewFrame(video.snapshot(), display.screenWidth, display.screenHeight))
+                                    }
+                                } else if (previewActive) {
+                                    previewActive = false
+                                    onPreviewFrame(null)
+                                }
+                            }
                             updateStream(background, started)
                         }
                     }
@@ -295,6 +335,7 @@ internal class AndroidSkydiveSession(
                 }
             } finally {
                 pauses?.cancel()
+                if (previewActive) onPreviewFrame(null)
                 video.close()
             }
         }
@@ -327,7 +368,7 @@ internal class AndroidSkydiveSession(
             if (currentToken != background) return@withContext
             frameFor = background
             streamProblem = warning
-            peer.listen(problem == null)
+            peer.listen(problem == null && !ttsSpeaking)
             onMuteChanged(problem != null)
             val shown = if (isVirtual) false else updateHud(listening = problem == null)
             if (announceListening && (!shown || problem != null) && !isVirtual) {
@@ -399,6 +440,7 @@ internal class AndroidSkydiveSession(
 
     override suspend fun showReply(text: String?) {
         val clean = text?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        if (shouldSpeakReply()) tts.speak(clean)
         withContext(Dispatchers.Main.immediate) {
             if (Build.VERSION.SDK_INT >= 26 && overlayProblem == null) {
                 ensureHudOverlay()?.showReplyPeek(clean)
@@ -407,6 +449,7 @@ internal class AndroidSkydiveSession(
     }
 
     override suspend fun showStopReason(reason: String) {
+        if (shouldSpeakReply()) tts.speak(reason)
         withContext(Dispatchers.Main.immediate) {
             if (backgroundSince.value == null) return@withContext
             if (Build.VERSION.SDK_INT >= 26 && overlayPermissionGranted(app)) {
@@ -519,6 +562,8 @@ internal class AndroidSkydiveSession(
     }
 
     override suspend fun close() {
+        onPreviewFrame(null)
+        tts.close()
         withContext(Dispatchers.Main.immediate) {
             hideOverlays(keepBanner = keepBannerOnClose)
         }
@@ -526,6 +571,10 @@ internal class AndroidSkydiveSession(
             if (::peer.isInitialized) peer.close()
             if (::route.isInitialized) runCatching { route.release() }
         }
+    }
+
+    private companion object {
+        const val PREVIEW_INTERVAL_MS = 140L
     }
 }
 
@@ -576,6 +625,8 @@ private class ScreenVideo(
             frame.release()
         }
     }
+
+    fun snapshot(): Bitmap = checkNotNull(image.copy(Bitmap.Config.ARGB_8888, false))
 
     fun close() = image.recycle()
 }

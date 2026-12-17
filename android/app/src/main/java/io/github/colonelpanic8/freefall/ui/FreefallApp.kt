@@ -7,15 +7,19 @@ import android.content.Intent
 import android.os.Build
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -64,26 +68,36 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.net.toUri
 import io.github.colonelpanic8.freefall.SessionUiState
 import io.github.colonelpanic8.freefall.auth.ChatGptAccount
 import io.github.colonelpanic8.freefall.auth.SignInState
 import io.github.colonelpanic8.freefall.control.ScreenControlStatus
+import io.github.colonelpanic8.freefall.control.ScreenPrimitives
 import io.github.colonelpanic8.freefall.control.ShizukuControlHost
 import io.github.colonelpanic8.freefall.data.OverlayRestMode
 import io.github.colonelpanic8.freefall.data.SettingsSnapshot
 import io.github.colonelpanic8.freefall.data.ThemeMode
+import io.github.colonelpanic8.freefall.data.TtsMode
 import io.github.colonelpanic8.freefall.skydive.SessionPhase
+import io.github.colonelpanic8.freefall.skydive.VirtualPreviewFrame
+import kotlin.math.hypot
 
 @Composable
 internal fun FreefallApp(
     session: SessionUiState,
+    virtualPreview: VirtualPreviewFrame?,
     settings: SettingsSnapshot,
     account: ChatGptAccount?,
     signInState: SignInState,
@@ -106,6 +120,10 @@ internal fun FreefallApp(
     onEffortChange: (String) -> Unit,
     onPreferredRouteChange: (String) -> Unit,
     onVirtualDisplayChange: (Boolean) -> Unit,
+    onTtsModeChange: (TtsMode) -> Unit,
+    onVirtualTap: (Float, Float) -> Unit,
+    onVirtualSwipe: (Float, Float, Float, Float) -> Unit,
+    onVirtualGlobal: (Int) -> Unit,
     onFloatingPillChange: (Boolean) -> Unit,
     onRestModeChange: (OverlayRestMode) -> Unit,
     onTapFeedbackChange: (Boolean) -> Unit,
@@ -157,7 +175,13 @@ internal fun FreefallApp(
                     }
 
                     if (session.active) {
-                        ActiveSessionContent(session = session)
+                        ActiveSessionContent(
+                            session = session,
+                            virtualPreview = virtualPreview,
+                            onVirtualTap = onVirtualTap,
+                            onVirtualSwipe = onVirtualSwipe,
+                            onVirtualGlobal = onVirtualGlobal,
+                        )
                     } else {
                         ReadyAndSetupContent(
                             settings = settings,
@@ -259,6 +283,7 @@ internal fun FreefallApp(
             onEffortChange = onEffortChange,
             onPreferredRouteChange = onPreferredRouteChange,
             onVirtualDisplayChange = onVirtualDisplayChange,
+            onTtsModeChange = onTtsModeChange,
             onRequestShizuku = onRequestShizuku,
             onOpenShizuku = onOpenShizuku,
             onRestartShizuku = onRestartShizuku,
@@ -679,7 +704,13 @@ private fun SignInCard(
 }
 
 @Composable
-private fun ActiveSessionContent(session: SessionUiState) {
+private fun ActiveSessionContent(
+    session: SessionUiState,
+    virtualPreview: VirtualPreviewFrame?,
+    onVirtualTap: (Float, Float) -> Unit,
+    onVirtualSwipe: (Float, Float, Float, Float) -> Unit,
+    onVirtualGlobal: (Int) -> Unit,
+) {
     val colors = MaterialTheme.colorScheme
     BorderedCard {
         Column(
@@ -716,6 +747,16 @@ private fun ActiveSessionContent(session: SessionUiState) {
                 color = colors.onSurfaceVariant,
             )
         }
+    }
+
+    if (session.virtualDisplay) {
+        VirtualDisplayPreviewCard(
+            preview = virtualPreview,
+            onTap = onVirtualTap,
+            onSwipe = onVirtualSwipe,
+            onBack = { onVirtualGlobal(ScreenPrimitives.GLOBAL_BACK) },
+            onHome = { onVirtualGlobal(ScreenPrimitives.GLOBAL_HOME) },
+        )
     }
 
     session.latestReply?.takeIf { it.isNotBlank() }?.let { reply ->
@@ -900,6 +941,195 @@ private fun ComposerBar(
             }
         }
     }
+}
+
+@Composable
+private fun VirtualDisplayPreviewCard(
+    preview: VirtualPreviewFrame?,
+    onTap: (Float, Float) -> Unit,
+    onSwipe: (Float, Float, Float, Float) -> Unit,
+    onBack: () -> Unit,
+    onHome: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    var expanded by rememberSaveable { mutableStateOf(false) }
+
+    BorderedCard {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "VIRTUAL DISPLAY",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.primary,
+                )
+                if (preview != null) {
+                    TextButton(onClick = { expanded = true }) {
+                        Text("Expand")
+                    }
+                }
+            }
+
+            if (preview != null && !preview.bitmap.isRecycled) {
+                VirtualDisplayViewport(
+                    preview = preview,
+                    modifier = Modifier.heightIn(max = 420.dp),
+                    onTap = onTap,
+                    onSwipe = onSwipe,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onBack,
+                        modifier = Modifier.weight(1f).heightIn(min = 40.dp),
+                        border = BorderStroke(1.dp, colors.outlineVariant),
+                    ) {
+                        Text("Back", style = MaterialTheme.typography.labelLarge)
+                    }
+                    OutlinedButton(
+                        onClick = onHome,
+                        modifier = Modifier.weight(1f).heightIn(min = 40.dp),
+                        border = BorderStroke(1.dp, colors.outlineVariant),
+                    ) {
+                        Text("Home", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    Text(
+                        text = "Waiting for virtual display frame…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+    }
+
+    if (expanded && preview != null && !preview.bitmap.isRecycled) {
+        Dialog(
+            onDismissRequest = { expanded = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Surface(
+                modifier = Modifier.fillMaxSize(),
+                color = colors.background,
+            ) {
+                Column(
+                    modifier =
+                        Modifier
+                            .fillMaxSize()
+                            .statusBarsPadding()
+                            .navigationBarsPadding()
+                            .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Box(
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        VirtualDisplayViewport(
+                            preview = preview,
+                            modifier = Modifier.fillMaxSize(),
+                            onTap = onTap,
+                            onSwipe = onSwipe,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = onBack,
+                            modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                            border = BorderStroke(1.dp, colors.outlineVariant),
+                        ) {
+                            Text("Back")
+                        }
+                        OutlinedButton(
+                            onClick = onHome,
+                            modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                            border = BorderStroke(1.dp, colors.outlineVariant),
+                        ) {
+                            Text("Home")
+                        }
+                        Button(
+                            onClick = { expanded = false },
+                            modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                        ) {
+                            Text("Close")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VirtualDisplayViewport(
+    preview: VirtualPreviewFrame,
+    modifier: Modifier = Modifier,
+    onTap: (Float, Float) -> Unit,
+    onSwipe: (Float, Float, Float, Float) -> Unit,
+) {
+    val aspect = (preview.screenWidth.toFloat() / preview.screenHeight.coerceAtLeast(1).toFloat()).coerceIn(0.3f, 3f)
+    val imageBitmap = remember(preview.bitmap) { preview.bitmap.asImageBitmap() }
+    val shape = RoundedCornerShape(10.dp)
+    Image(
+        bitmap = imageBitmap,
+        contentDescription = "Live virtual display preview",
+        contentScale = ContentScale.FillBounds,
+        modifier =
+            modifier
+                .aspectRatio(aspect)
+                .clip(shape)
+                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, shape)
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val start = down.position
+                        var last = start
+                        var moved = false
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            last = change.position
+                            if (hypot((last.x - start.x).toDouble(), (last.y - start.y).toDouble()) > 24.0) {
+                                moved = true
+                            }
+                            if (moved) change.consume()
+                            if (!change.pressed) break
+                        }
+                        if (size.width > 0 && size.height > 0) {
+                            val sx = (start.x / size.width).coerceIn(0f, 1f)
+                            val sy = (start.y / size.height).coerceIn(0f, 1f)
+                            if (moved) {
+                                val ex = (last.x / size.width).coerceIn(0f, 1f)
+                                val ey = (last.y / size.height).coerceIn(0f, 1f)
+                                onSwipe(sx, sy, ex, ey)
+                            } else {
+                                onTap(sx, sy)
+                            }
+                        }
+                    }
+                },
+    )
 }
 
 private fun copyText(

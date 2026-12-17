@@ -15,9 +15,12 @@ import io.github.colonelpanic8.freefall.auth.SubscriptionAccess
 import io.github.colonelpanic8.freefall.control.PortalClient
 import io.github.colonelpanic8.freefall.control.PortalHealth
 import io.github.colonelpanic8.freefall.control.ScreenControlStatus
+import io.github.colonelpanic8.freefall.control.ScreenPoint
+import io.github.colonelpanic8.freefall.control.ScreenPrimitives
 import io.github.colonelpanic8.freefall.control.ScreenRouteStatus
 import io.github.colonelpanic8.freefall.control.ShizukuControlHost
 import io.github.colonelpanic8.freefall.data.FreefallSettings
+import io.github.colonelpanic8.freefall.data.TtsMode
 import io.github.colonelpanic8.freefall.service.FreefallService
 import io.github.colonelpanic8.freefall.service.NotificationSnapshot
 import io.github.colonelpanic8.freefall.skydive.AndroidSkydiveSession
@@ -29,6 +32,7 @@ import io.github.colonelpanic8.freefall.skydive.SessionPhase
 import io.github.colonelpanic8.freefall.skydive.SessionResult
 import io.github.colonelpanic8.freefall.skydive.SkydiveAgent
 import io.github.colonelpanic8.freefall.skydive.SkydiveSignaling
+import io.github.colonelpanic8.freefall.skydive.VirtualPreviewFrame
 import io.github.colonelpanic8.freefall.skydive.overlay.overlayPermissionGranted
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -40,6 +44,18 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
+
+sealed interface AssistantLaunchResult {
+    data class Started(
+        val virtualDisplay: Boolean,
+    ) : AssistantLaunchResult
+
+    data object AlreadyActive : AssistantLaunchResult
+
+    data class NeedsSetup(
+        val reason: String,
+    ) : AssistantLaunchResult
+}
 
 data class SessionUiState(
     val active: Boolean = false,
@@ -72,6 +88,9 @@ class FreefallController(
 
     private val mutableScreenControl = MutableStateFlow(ScreenControlStatus())
     val screenControl: StateFlow<ScreenControlStatus> = mutableScreenControl.asStateFlow()
+
+    private val mutableVirtualPreview = MutableStateFlow<VirtualPreviewFrame?>(null)
+    val virtualPreview: StateFlow<VirtualPreviewFrame?> = mutableVirtualPreview.asStateFlow()
 
     val account: StateFlow<ChatGptAccount?> = accountStore.account
     val signInState: StateFlow<SignInState> = signInHelper.state
@@ -246,6 +265,7 @@ class FreefallController(
                         activeSession = null
                         activeJob = null
                     }
+                    mutableVirtualPreview.value = null
                     FreefallService.stop(app)
                     refreshScreenControl()
                 }
@@ -263,6 +283,71 @@ class FreefallController(
 
     fun toggleMute() {
         activeSession?.toggleMute()
+    }
+
+    fun startFromAssistant(locked: Boolean): AssistantLaunchResult {
+        if (mutableSession.value.active) return AssistantLaunchResult.AlreadyActive
+        if (!accountStore.signedIn) {
+            return AssistantLaunchResult.NeedsSetup("Open Freefall to sign in to ChatGPT.")
+        }
+        if (!settings.current.liveMic) {
+            return AssistantLaunchResult.NeedsSetup("Turn on Live microphone in Freefall to use voice assistant.")
+        }
+        if (!hasMicPermission()) {
+            return AssistantLaunchResult.NeedsSetup("Open Freefall to allow microphone access.")
+        }
+        if (locked && (!settings.current.virtualDisplay || !virtualDisplaySupported)) {
+            return AssistantLaunchResult.NeedsSetup("Enable Virtual display in Freefall settings to use Freefall while locked.")
+        }
+        val virtual = settings.current.virtualDisplay && virtualDisplaySupported
+        startOrFollowUp(prompt = null, returnToSharedApp = {})
+        return AssistantLaunchResult.Started(virtualDisplay = virtual)
+    }
+
+    fun sendVirtualTap(
+        normX: Float,
+        normY: Float,
+    ) {
+        val frame = mutableVirtualPreview.value ?: return
+        val host = shizukuHost ?: return
+        if (!mutableSession.value.active || !mutableSession.value.virtualDisplay) return
+        val x = (normX.coerceIn(0f, 1f) * (frame.screenWidth - 1)).toInt()
+        val y = (normY.coerceIn(0f, 1f) * (frame.screenHeight - 1)).toInt()
+        scope.launch {
+            runCatching { host.asVirtualTransport().command(ScreenPrimitives.tap(ScreenPoint(x, y))) }
+        }
+    }
+
+    fun sendVirtualSwipe(
+        normStartX: Float,
+        normStartY: Float,
+        normEndX: Float,
+        normEndY: Float,
+    ) {
+        val frame = mutableVirtualPreview.value ?: return
+        val host = shizukuHost ?: return
+        if (!mutableSession.value.active || !mutableSession.value.virtualDisplay) return
+        val start =
+            ScreenPoint(
+                (normStartX.coerceIn(0f, 1f) * (frame.screenWidth - 1)).toInt(),
+                (normStartY.coerceIn(0f, 1f) * (frame.screenHeight - 1)).toInt(),
+            )
+        val end =
+            ScreenPoint(
+                (normEndX.coerceIn(0f, 1f) * (frame.screenWidth - 1)).toInt(),
+                (normEndY.coerceIn(0f, 1f) * (frame.screenHeight - 1)).toInt(),
+            )
+        scope.launch {
+            runCatching { host.asVirtualTransport().command(ScreenPrimitives.swipe(start, end, 300)) }
+        }
+    }
+
+    fun sendVirtualGlobal(action: Int) {
+        val host = shizukuHost ?: return
+        if (!mutableSession.value.active || !mutableSession.value.virtualDisplay) return
+        scope.launch {
+            runCatching { host.asVirtualTransport().command(ScreenPrimitives.global(action)) }
+        }
     }
 
     fun interruptSession(reason: String) {
@@ -364,6 +449,7 @@ class FreefallController(
                         SkydiveSignaling.Replies.IN_APP
                     },
                 virtualDisplay = virtual,
+                ttsReplies = current.ttsMode != TtsMode.OFF,
             )
         return AndroidSkydiveSession(
             context = app,
@@ -387,6 +473,9 @@ class FreefallController(
             onEndRequested = ::endSession,
             onMuteChanged = { muted ->
                 mutableSession.value = mutableSession.value.copy(micMuted = muted)
+            },
+            onPreviewFrame = { frame ->
+                mutableVirtualPreview.value = frame
             },
         )
     }

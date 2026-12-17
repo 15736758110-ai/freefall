@@ -71,6 +71,25 @@ class SkydiveSignalingTest {
         val context = session.str("context").orEmpty()
         assertTrue(context.contains(SkydivePrompts.LIVE_VIRTUAL_DISPLAY))
         assertTrue(context.contains(SkydivePrompts.LIVE_IN_APP.substringBefore("Use computer.text")))
+        assertFalse(context.contains(SkydivePrompts.LIVE_TTS_REPLIES))
+    }
+
+    @Test
+    fun `tts-enabled sessions advertise spoken reply hint`() {
+        val access = SubscriptionAccess { error("No network") }
+        val signaling =
+            SkydiveSignaling(
+                access = access,
+                effort = "low",
+                replies = SkydiveSignaling.Replies.IN_APP,
+                virtualDisplay = true,
+                ttsReplies = true,
+            )
+        val session =
+            signaling.payload("offer", "", SkydiveDisplay(720, 1600, 720, 1600), supportsPinch = true).getValue("session").jsonObject
+        val context = session.str("context").orEmpty()
+        assertTrue(context.contains(SkydivePrompts.LIVE_VIRTUAL_DISPLAY))
+        assertTrue(context.contains(SkydivePrompts.LIVE_TTS_REPLIES))
     }
 
     @Test

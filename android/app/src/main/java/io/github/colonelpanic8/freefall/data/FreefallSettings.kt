@@ -18,11 +18,18 @@ enum class OverlayRestMode {
     PILL,
 }
 
+enum class TtsMode {
+    OFF,
+    LOCKED,
+    ALWAYS,
+}
+
 data class SettingsSnapshot(
     val liveMic: Boolean = true,
     val effort: String = "low",
     val backends: List<String> = listOf("shizuku", "portal"),
     val virtualDisplay: Boolean = false,
+    val ttsMode: TtsMode = TtsMode.LOCKED,
     val portalPort: Int = 8080,
     val hasPortalToken: Boolean = false,
     val floatingPill: Boolean = true,
@@ -63,6 +70,11 @@ class FreefallSettings(
     fun setVirtualDisplay(enabled: Boolean) {
         prefs.edit { putBoolean(KEY_VIRTUAL_DISPLAY, enabled) }
         mutable.value = mutable.value.copy(virtualDisplay = enabled)
+    }
+
+    fun setTtsMode(mode: TtsMode) {
+        prefs.edit { putString(KEY_TTS_MODE, mode.name) }
+        mutable.value = mutable.value.copy(ttsMode = mode)
     }
 
     fun setPortalPort(port: Int) {
@@ -149,11 +161,15 @@ class FreefallSettings(
         val theme =
             runCatching { ThemeMode.valueOf(prefs.getString(KEY_THEME, ThemeMode.SYSTEM.name).orEmpty()) }
                 .getOrDefault(ThemeMode.SYSTEM)
+        val tts =
+            runCatching { TtsMode.valueOf(prefs.getString(KEY_TTS_MODE, TtsMode.LOCKED.name).orEmpty()) }
+                .getOrDefault(TtsMode.LOCKED)
         return SettingsSnapshot(
             liveMic = prefs.getBoolean(KEY_LIVE_MIC, true),
             effort = effort,
             backends = backends,
             virtualDisplay = prefs.getBoolean(KEY_VIRTUAL_DISPLAY, false),
+            ttsMode = tts,
             portalPort = prefs.getInt(KEY_PORTAL_PORT, 8080).coerceIn(1, 65535),
             hasPortalToken = !portalToken().isNullOrBlank(),
             floatingPill = prefs.getBoolean(KEY_FLOATING_PILL, true),
@@ -172,6 +188,7 @@ class FreefallSettings(
         private const val KEY_EFFORT = "effort"
         private const val KEY_BACKENDS = "backends"
         private const val KEY_VIRTUAL_DISPLAY = "virtual_display"
+        private const val KEY_TTS_MODE = "tts_mode"
         private const val KEY_PORTAL_PORT = "portal_port"
         private const val KEY_FLOATING_PILL = "floating_pill"
         private const val KEY_REST_MODE = "rest_mode"

@@ -58,11 +58,16 @@ object SkydivePrompts {
             "their apps. The taskbar at the bottom has an app drawer button on the left; tap it or " +
             "press Home to open apps."
 
+    const val LIVE_TTS_REPLIES =
+        "When the phone is locked or spoken replies are enabled, Freefall reads your text1 replies " +
+            "aloud with text-to-speech, so keep replies concise and conversational."
+
     fun context(
         display: SkydiveDisplay,
         replies: SkydiveSignaling.Replies,
         supportsPinch: Boolean,
         virtualDisplay: Boolean = false,
+        ttsReplies: Boolean = false,
     ): String {
         val base =
             LIVE_BASE
@@ -84,6 +89,7 @@ object SkydivePrompts {
         return buildList {
             add(base)
             if (virtualDisplay) add(LIVE_VIRTUAL_DISPLAY)
+            if (ttsReplies) add(LIVE_TTS_REPLIES)
             add(replyInstruction)
             if (supportsPinch) add(LIVE_PINCH)
         }.joinToString("\n")

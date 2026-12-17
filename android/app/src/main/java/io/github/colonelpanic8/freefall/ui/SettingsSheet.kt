@@ -61,12 +61,25 @@ import io.github.colonelpanic8.freefall.data.FreefallSettings
 import io.github.colonelpanic8.freefall.data.OverlayRestMode
 import io.github.colonelpanic8.freefall.data.SettingsSnapshot
 import io.github.colonelpanic8.freefall.data.ThemeMode
+import io.github.colonelpanic8.freefall.data.TtsMode
 
 internal fun Context.openOverlayPermissionSettings() {
     try {
         startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, "package:$packageName".toUri()))
     } catch (_: ActivityNotFoundException) {
         Toast.makeText(this, "Allow Freefall to display over other apps in Android settings.", Toast.LENGTH_LONG).show()
+    }
+}
+
+internal fun Context.openAssistantSettings() {
+    try {
+        startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS))
+    } catch (_: ActivityNotFoundException) {
+        try {
+            startActivity(Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, "Open Android Settings → Apps → Default apps → Digital assistant app.", Toast.LENGTH_LONG).show()
+        }
     }
 }
 
@@ -82,6 +95,7 @@ internal fun SettingsSheet(
     onEffortChange: (String) -> Unit,
     onPreferredRouteChange: (String) -> Unit,
     onVirtualDisplayChange: (Boolean) -> Unit,
+    onTtsModeChange: (TtsMode) -> Unit,
     onRequestShizuku: () -> Unit,
     onOpenShizuku: () -> Unit,
     onRestartShizuku: () -> Unit,
@@ -151,6 +165,42 @@ internal fun SettingsSheet(
                         checked = settings.virtualDisplay,
                         onCheckedChange = onVirtualDisplayChange,
                     )
+                }
+            }
+
+            // 2b. Voice & Assistant
+            SectionLabel("VOICE & ASSISTANT")
+            BorderedCard {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("Speak replies (TTS)", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Read Skydive's replies aloud and gate the mic while speaking",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    SegmentedRow(
+                        options = listOf("OFF" to "Off", "LOCKED" to "When locked", "ALWAYS" to "Always"),
+                        selected = settings.ttsMode.name,
+                        onSelect = { onTtsModeChange(TtsMode.valueOf(it)) },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Digital assistant", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "Set Freefall as Android's assistant to launch it from the power button or lock screen",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        TextButton(onClick = { context.openAssistantSettings() }) { Text("Choose") }
+                    }
                 }
             }
 
