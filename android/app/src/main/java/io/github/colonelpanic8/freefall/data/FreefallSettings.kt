@@ -29,6 +29,7 @@ data class SettingsSnapshot(
     val effort: String = "low",
     val backends: List<String> = listOf("shizuku", "portal"),
     val virtualDisplay: Boolean = false,
+    val assistantHandsFree: Boolean = true,
     val ttsMode: TtsMode = TtsMode.LOCKED,
     val portalPort: Int = 8080,
     val hasPortalToken: Boolean = false,
@@ -70,6 +71,11 @@ class FreefallSettings(
     fun setVirtualDisplay(enabled: Boolean) {
         prefs.edit { putBoolean(KEY_VIRTUAL_DISPLAY, enabled) }
         mutable.value = mutable.value.copy(virtualDisplay = enabled)
+    }
+
+    fun setAssistantHandsFree(enabled: Boolean) {
+        prefs.edit { putBoolean(KEY_ASSISTANT_HANDS_FREE, enabled) }
+        mutable.value = mutable.value.copy(assistantHandsFree = enabled)
     }
 
     fun setTtsMode(mode: TtsMode) {
@@ -169,6 +175,7 @@ class FreefallSettings(
             effort = effort,
             backends = backends,
             virtualDisplay = prefs.getBoolean(KEY_VIRTUAL_DISPLAY, false),
+            assistantHandsFree = prefs.getBoolean(KEY_ASSISTANT_HANDS_FREE, true),
             ttsMode = tts,
             portalPort = prefs.getInt(KEY_PORTAL_PORT, 8080).coerceIn(1, 65535),
             hasPortalToken = !portalToken().isNullOrBlank(),
@@ -188,6 +195,7 @@ class FreefallSettings(
         private const val KEY_EFFORT = "effort"
         private const val KEY_BACKENDS = "backends"
         private const val KEY_VIRTUAL_DISPLAY = "virtual_display"
+        private const val KEY_ASSISTANT_HANDS_FREE = "assistant_hands_free"
         private const val KEY_TTS_MODE = "tts_mode"
         private const val KEY_PORTAL_PORT = "portal_port"
         private const val KEY_FLOATING_PILL = "floating_pill"

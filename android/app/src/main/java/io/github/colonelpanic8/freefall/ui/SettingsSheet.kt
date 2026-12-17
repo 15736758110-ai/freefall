@@ -83,18 +83,28 @@ internal fun Context.openAssistantSettings() {
     }
 }
 
+internal fun Context.openNotificationListenerSettings() {
+    try {
+        startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+    } catch (_: ActivityNotFoundException) {
+        Toast.makeText(this, "Open Android Settings → Notifications → Notification read, reply & control.", Toast.LENGTH_LONG).show()
+    }
+}
+
 @Composable
 internal fun SettingsSheet(
     settings: SettingsSnapshot,
     account: ChatGptAccount?,
     screenControl: ScreenControlStatus,
     canDrawOverlay: Boolean,
+    canReadNotifications: Boolean,
     shizukuSupported: Boolean,
     virtualDisplaySupported: Boolean,
     onDismiss: () -> Unit,
     onEffortChange: (String) -> Unit,
     onPreferredRouteChange: (String) -> Unit,
     onVirtualDisplayChange: (Boolean) -> Unit,
+    onAssistantHandsFreeChange: (Boolean) -> Unit,
     onTtsModeChange: (TtsMode) -> Unit,
     onRequestShizuku: () -> Unit,
     onOpenShizuku: () -> Unit,
@@ -172,10 +182,20 @@ internal fun SettingsSheet(
             SectionLabel("VOICE & ASSISTANT")
             BorderedCard {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (virtualDisplaySupported) {
+                        SettingSwitchRow(
+                            title = "Voice assistant mode",
+                            subtitle =
+                                "When launched as your assistant, always use the virtual display, live mic, and spoken replies—works locked or unlocked without changing normal sessions.",
+                            checked = settings.assistantHandsFree,
+                            onCheckedChange = onAssistantHandsFreeChange,
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    }
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text("Speak replies (TTS)", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "Read Skydive's replies aloud and gate the mic while speaking",
+                            "For normal sessions (always on in Voice assistant mode)",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -200,6 +220,30 @@ internal fun SettingsSheet(
                             )
                         }
                         TextButton(onClick = { context.openAssistantSettings() }) { Text("Choose") }
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Notification access", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                if (canReadNotifications) {
+                                    "Granted — virtual display and Voice assistant can view and manage notifications"
+                                } else {
+                                    "Allow Freefall to read, open, and dismiss notifications on the virtual display"
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (!canReadNotifications) {
+                            TextButton(onClick = { context.openNotificationListenerSettings() }) { Text("Allow") }
+                        } else {
+                            LeadGlyph(LeadGlyphKind.FILLED, MaterialTheme.colorScheme.primary)
+                        }
                     }
                 }
             }

@@ -235,4 +235,14 @@ class SkydiveCommandsTest {
         assertFalse(commands.isLocalGesture(literal))
         assertEquals(ScreenPrimitives.inputCommand("@ff zoom in", false), (commands.parse(literal) as ScreenCommand.Input).command)
     }
+
+    @Test
+    fun `local @ff notifications command dispatches global notifications action`() {
+        val pinchCommands = SkydiveCommands(SkydiveDisplay(640, 1152, 1080, 1920), supportsPinch = true)
+        val json = Json.parseToJsonElement("""{"type":"computer.text","text":"@ff notifications"}""").jsonObject
+        assertTrue(pinchCommands.isLocalGesture(json))
+        val parsed = pinchCommands.parse(json) as ScreenCommand.Input
+        assertEquals(ScreenPrimitives.global(ScreenPrimitives.GLOBAL_NOTIFICATIONS), parsed.command)
+        assertEquals("notifications", parsed.kind)
+    }
 }

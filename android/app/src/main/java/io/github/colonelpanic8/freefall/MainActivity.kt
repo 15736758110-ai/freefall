@@ -17,6 +17,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import io.github.colonelpanic8.freefall.notifications.FreefallNotificationListener
 import io.github.colonelpanic8.freefall.service.FreefallService
 import io.github.colonelpanic8.freefall.skydive.overlay.overlayPermissionGranted
 import io.github.colonelpanic8.freefall.ui.DictateSpeech
@@ -29,6 +30,7 @@ class MainActivity : ComponentActivity() {
     private var settingsOpen by mutableStateOf(false)
     private var permissionRevision by mutableIntStateOf(0)
     private var pendingPrompt: String? = null
+    private var pendingVoiceAssistant = false
     private var awaitingMicPermission = false
     private var dictating = false
 
@@ -36,12 +38,16 @@ class MainActivity : ComponentActivity() {
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             val waiting = awaitingMicPermission
             val prompt = pendingPrompt
+            val voiceAssistant = pendingVoiceAssistant
             awaitingMicPermission = false
             pendingPrompt = null
+            pendingVoiceAssistant = false
             permissionRevision++
             if (!waiting) return@registerForActivityResult
-            if (!granted && prompt == null) {
+            if (!granted && (voiceAssistant || prompt == null)) {
                 Toast.makeText(this, "Allow microphone access or type a request to start Freefall.", Toast.LENGTH_LONG).show()
+            } else if (voiceAssistant) {
+                freefall.controller.startVoiceAssistant(prompt, ::returnToSharedApp)
             } else {
                 freefall.controller.startOrFollowUp(prompt, ::returnToSharedApp)
             }
@@ -75,8 +81,9 @@ class MainActivity : ComponentActivity() {
             val account by controller.account.collectAsState()
             val signInState by controller.signInState.collectAsState()
             val screenControl by controller.screenControl.collectAsState()
-            // Read permissionRevision to re-evaluate overlay grant after returning from Android settings.
+            // Read permissionRevision to re-evaluate overlay and notification listener grants after returning from settings.
             val canDrawOverlay = permissionRevision >= 0 && overlayPermissionGranted(this)
+            val canReadNotifications = permissionRevision >= 0 && FreefallNotificationListener.isPermissionGranted(this)
 
             FreefallTheme(mode = settings.themeMode) {
                 FreefallApp(
@@ -87,6 +94,7 @@ class MainActivity : ComponentActivity() {
                     signInState = signInState,
                     screenControl = screenControl,
                     canDrawOverlay = canDrawOverlay,
+                    canReadNotifications = canReadNotifications,
                     shizukuSupported = freefall.shizukuHost != null,
                     virtualDisplaySupported = controller.virtualDisplaySupported,
                     settingsOpen = settingsOpen,
@@ -113,6 +121,7 @@ class MainActivity : ComponentActivity() {
                         controller.settings.setVirtualDisplay(enabled)
                         controller.refreshScreenControl()
                     },
+                    onAssistantHandsFreeChange = controller.settings::setAssistantHandsFree,
                     onTtsModeChange = controller.settings::setTtsMode,
                     onVirtualTap = controller::sendVirtualTap,
                     onVirtualSwipe = controller::sendVirtualSwipe,
@@ -124,6 +133,7 @@ class MainActivity : ComponentActivity() {
                     onClearOnStopChange = controller.settings::setClearOnStop,
                     onThemeModeChange = controller.settings::setThemeMode,
                     onSubmit = ::submit,
+                    onStartVoiceAssistant = ::launchVoiceAssistant,
                     onDictate = ::launchDictation,
                     onResume = ::returnToSharedApp,
                     onEndSession = controller::endSession,
@@ -146,7 +156,11 @@ class MainActivity : ComponentActivity() {
         if (intent.action == Intent.ACTION_ASSIST || intent.action == "android.intent.action.VOICE_ASSIST") {
             val controller = freefall.controller
             if (controller.accountStore.signedIn && !controller.sessionState.value.active) {
-                submit(null)
+                if (controller.settings.current.assistantHandsFree) {
+                    launchVoiceAssistant()
+                } else {
+                    submit(null)
+                }
             }
         }
     }
@@ -179,10 +193,26 @@ class MainActivity : ComponentActivity() {
                 ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
         if (needsMic) {
             pendingPrompt = text
+            pendingVoiceAssistant = false
             awaitingMicPermission = true
             micPermission.launch(Manifest.permission.RECORD_AUDIO)
         } else {
             controller.startOrFollowUp(text, ::returnToSharedApp)
+        }
+    }
+
+    private fun launchVoiceAssistant() {
+        val controller = freefall.controller
+        val needsMic =
+            !controller.sessionState.value.active &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+        if (needsMic) {
+            pendingPrompt = null
+            pendingVoiceAssistant = true
+            awaitingMicPermission = true
+            micPermission.launch(Manifest.permission.RECORD_AUDIO)
+        } else {
+            controller.startVoiceAssistant(prompt = null, returnToSharedApp = ::returnToSharedApp)
         }
     }
 

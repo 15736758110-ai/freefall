@@ -70,6 +70,7 @@ internal class AndroidSkydiveSession(
     private val routes: List<ScreenRoute>,
     private val settings: FreefallSettings,
     private val backgroundSince: StateFlow<Long?> = MutableStateFlow(0L),
+    private val forceTts: Boolean = false,
     private val microphone: () -> String? = { "This session has no microphone." },
     private val unavailable: () -> String?,
     private val onOpenApp: (openSettings: Boolean) -> Unit = {},
@@ -188,11 +189,12 @@ internal class AndroidSkydiveSession(
     }
 
     private fun shouldSpeakReply(): Boolean =
-        when (settings.current.ttsMode) {
-            TtsMode.OFF -> false
-            TtsMode.ALWAYS -> true
-            TtsMode.LOCKED -> keyguard.isKeyguardLocked || !power.isInteractive
-        }
+        forceTts ||
+            when (settings.current.ttsMode) {
+                TtsMode.OFF -> false
+                TtsMode.ALWAYS -> true
+                TtsMode.LOCKED -> keyguard.isKeyguardLocked || !power.isInteractive
+            }
 
     private fun hideOverlays(keepBanner: Boolean = false) {
         if (Build.VERSION.SDK_INT >= 26) {

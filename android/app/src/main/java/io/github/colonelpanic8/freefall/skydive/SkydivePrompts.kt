@@ -56,7 +56,9 @@ object SkydivePrompts {
     const val LIVE_VIRTUAL_DISPLAY =
         "You are operating an offscreen virtual display on the user's Android phone with access to " +
             "their apps. The taskbar at the bottom has an app drawer button on the left; tap it or " +
-            "press Home to open apps."
+            "press Home to open apps. Virtual displays do not have a top notification shade; send " +
+            "@ff notifications in a computer.text action to open Freefall's live Notifications panel " +
+            "on this display (where you can view, open, act on, or dismiss notifications)."
 
     const val LIVE_TTS_REPLIES =
         "When the phone is locked or spoken replies are enabled, Freefall reads your text1 replies " +
@@ -68,6 +70,7 @@ object SkydivePrompts {
         supportsPinch: Boolean,
         virtualDisplay: Boolean = false,
         ttsReplies: Boolean = false,
+        notificationsSummary: String? = null,
     ): String {
         val base =
             LIVE_BASE
@@ -89,6 +92,7 @@ object SkydivePrompts {
         return buildList {
             add(base)
             if (virtualDisplay) add(LIVE_VIRTUAL_DISPLAY)
+            if (!notificationsSummary.isNullOrBlank()) add(notificationsSummary)
             if (ttsReplies) add(LIVE_TTS_REPLIES)
             add(replyInstruction)
             if (supportsPinch) add(LIVE_PINCH)

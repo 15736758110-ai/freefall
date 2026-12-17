@@ -238,6 +238,13 @@ internal class SkydiveCommands(
                 .drop(3)
                 .trim()
                 .lowercase()
+        if (body == "notifications" || body == "notifs" || body == "notification" || body == "shade") {
+            return ScreenCommand.Input(
+                command = ScreenPrimitives.global(ScreenPrimitives.GLOBAL_NOTIFICATIONS),
+                detail = "Open notifications",
+                kind = "notifications",
+            )
+        }
         val (zoomIn, rest) =
             when {
                 body == "zoom in" || body.startsWith("zoom in ") -> true to body.removePrefix("zoom in").trim()

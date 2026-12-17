@@ -5,6 +5,8 @@ import io.github.colonelpanic8.freefall.auth.ChatGptTokens
 import io.github.colonelpanic8.freefall.auth.SubscriptionAccess
 import io.github.colonelpanic8.freefall.auth.obj
 import io.github.colonelpanic8.freefall.auth.str
+import io.github.colonelpanic8.freefall.notifications.FreefallNotificationListener
+import io.github.colonelpanic8.freefall.notifications.NotificationItem
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
@@ -90,6 +92,38 @@ class SkydiveSignalingTest {
         val context = session.str("context").orEmpty()
         assertTrue(context.contains(SkydivePrompts.LIVE_VIRTUAL_DISPLAY))
         assertTrue(context.contains(SkydivePrompts.LIVE_TTS_REPLIES))
+    }
+
+    @Test
+    fun `notification summary omits ongoing items and is embedded in virtual display context`() {
+        val now = 10_000_000L
+        val summary =
+            FreefallNotificationListener.formatPromptSummary(
+                items =
+                    listOf(
+                        NotificationItem("k1", "com.msg", "Messages", "Mom", "Dinner at 7?", now - 120_000L, true, false, emptyList()),
+                        NotificationItem("k2", "com.music", "Music", "Now Playing", "Track", now - 60_000L, false, true, emptyList()),
+                    ),
+                nowMillis = now,
+            )
+        assertTrue(summary.orEmpty().contains("Messages (2m ago): Mom — Dinner at 7?"))
+        assertFalse(summary.orEmpty().contains("Now Playing"))
+
+        val access = SubscriptionAccess { error("No network") }
+        val signaling =
+            SkydiveSignaling(
+                access = access,
+                effort = "low",
+                replies = SkydiveSignaling.Replies.IN_APP,
+                virtualDisplay = true,
+                ttsReplies = true,
+                notificationsSummary = summary,
+            )
+        val session =
+            signaling.payload("offer", "", SkydiveDisplay(720, 1600, 720, 1600), supportsPinch = true).getValue("session").jsonObject
+        val context = session.str("context").orEmpty()
+        assertTrue(context.contains("Dinner at 7?"))
+        assertTrue(context.contains("@ff notifications"))
     }
 
     @Test

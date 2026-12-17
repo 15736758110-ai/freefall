@@ -187,7 +187,7 @@ class FreefallVoiceInteractionSession(
         val locked = keyguard?.isKeyguardLocked == true || power?.isInteractive == false
         when (val result = controller.startFromAssistant(locked)) {
             is AssistantLaunchResult.Started -> {
-                if (!locked && !result.virtualDisplay) {
+                if (!locked && !result.virtualDisplay && !result.assistantMode) {
                     hide()
                     return
                 }
@@ -246,7 +246,12 @@ class FreefallVoiceInteractionSession(
             renderSetupNotice(message)
             return
         }
-        val suffix = if (state.virtualDisplay) " · Virtual display" else ""
+        val suffix =
+            when {
+                state.assistantMode -> " · Voice assistant"
+                state.virtualDisplay -> " · Virtual display"
+                else -> ""
+            }
         titleView?.text =
             when {
                 !state.active -> "Freefall stopped"

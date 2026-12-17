@@ -103,6 +103,7 @@ internal fun FreefallApp(
     signInState: SignInState,
     screenControl: ScreenControlStatus,
     canDrawOverlay: Boolean,
+    canReadNotifications: Boolean,
     shizukuSupported: Boolean,
     virtualDisplaySupported: Boolean,
     settingsOpen: Boolean,
@@ -120,6 +121,7 @@ internal fun FreefallApp(
     onEffortChange: (String) -> Unit,
     onPreferredRouteChange: (String) -> Unit,
     onVirtualDisplayChange: (Boolean) -> Unit,
+    onAssistantHandsFreeChange: (Boolean) -> Unit,
     onTtsModeChange: (TtsMode) -> Unit,
     onVirtualTap: (Float, Float) -> Unit,
     onVirtualSwipe: (Float, Float, Float, Float) -> Unit,
@@ -131,6 +133,7 @@ internal fun FreefallApp(
     onClearOnStopChange: (Boolean) -> Unit,
     onThemeModeChange: (ThemeMode) -> Unit,
     onSubmit: (String?) -> Unit,
+    onStartVoiceAssistant: () -> Unit,
     onDictate: () -> Unit,
     onResume: () -> Unit,
     onEndSession: () -> Unit,
@@ -238,15 +241,48 @@ internal fun FreefallApp(
                             }
                         }
                     } else if (ready) {
-                        if (settings.liveMic && draft.isBlank()) {
-                            Button(
-                                onClick = { onSubmit(null) },
-                                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
-                                shape = CircleShape,
+                        if (draft.isBlank()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                LeadGlyph(LeadGlyphKind.FILLED, MaterialTheme.colorScheme.onPrimary)
-                                Spacer(Modifier.width(10.dp))
-                                Text("Start listening", style = MaterialTheme.typography.titleMedium)
+                                if (settings.liveMic) {
+                                    Button(
+                                        onClick = { onSubmit(null) },
+                                        modifier = Modifier.weight(1f).heightIn(min = 52.dp),
+                                        shape = CircleShape,
+                                    ) {
+                                        LeadGlyph(LeadGlyphKind.FILLED, MaterialTheme.colorScheme.onPrimary)
+                                        Spacer(Modifier.width(8.dp))
+                                        Text(
+                                            text = if (virtualDisplaySupported) "Share screen" else "Start listening",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                                if (virtualDisplaySupported) {
+                                    OutlinedButton(
+                                        onClick = onStartVoiceAssistant,
+                                        modifier = Modifier.weight(1f).heightIn(min = 52.dp),
+                                        shape = CircleShape,
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
+                                    ) {
+                                        Icon(
+                                            DictateIcon,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            text = "Voice assistant",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -277,12 +313,14 @@ internal fun FreefallApp(
             account = account,
             screenControl = screenControl,
             canDrawOverlay = canDrawOverlay,
+            canReadNotifications = canReadNotifications,
             shizukuSupported = shizukuSupported,
             virtualDisplaySupported = virtualDisplaySupported,
             onDismiss = onCloseSettings,
             onEffortChange = onEffortChange,
             onPreferredRouteChange = onPreferredRouteChange,
             onVirtualDisplayChange = onVirtualDisplayChange,
+            onAssistantHandsFreeChange = onAssistantHandsFreeChange,
             onTtsModeChange = onTtsModeChange,
             onRequestShizuku = onRequestShizuku,
             onOpenShizuku = onOpenShizuku,
@@ -345,6 +383,7 @@ private fun FreefallTopBar(
                             text =
                                 when {
                                     session.phase == SessionPhase.CONNECTING -> "Connecting"
+                                    session.assistantMode -> "Assistant"
                                     session.virtualDisplay -> "Virtual"
                                     else -> "Paused"
                                 },
@@ -721,6 +760,7 @@ private fun ActiveSessionContent(
                 text =
                     when {
                         session.phase == SessionPhase.CONNECTING -> "Connecting…"
+                        session.assistantMode -> "Voice assistant active"
                         session.virtualDisplay -> "Virtual display active"
                         else -> "Sharing paused"
                     },
@@ -731,6 +771,12 @@ private fun ActiveSessionContent(
                     when {
                         session.phase == SessionPhase.CONNECTING -> {
                             session.statusLine.ifBlank { "Connecting to OpenAI Skydive…" }
+                        }
+
+                        session.assistantMode -> {
+                            session.statusLine.ifBlank {
+                                "Operating your apps on a virtual display with spoken replies. You can watch below, switch apps, or lock your phone."
+                            }
                         }
 
                         session.virtualDisplay -> {
@@ -756,6 +802,7 @@ private fun ActiveSessionContent(
             onSwipe = onVirtualSwipe,
             onBack = { onVirtualGlobal(ScreenPrimitives.GLOBAL_BACK) },
             onHome = { onVirtualGlobal(ScreenPrimitives.GLOBAL_HOME) },
+            onNotifications = { onVirtualGlobal(ScreenPrimitives.GLOBAL_NOTIFICATIONS) },
         )
     }
 
@@ -950,6 +997,7 @@ private fun VirtualDisplayPreviewCard(
     onSwipe: (Float, Float, Float, Float) -> Unit,
     onBack: () -> Unit,
     onHome: () -> Unit,
+    onNotifications: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     var expanded by rememberSaveable { mutableStateOf(false) }
@@ -1001,6 +1049,13 @@ private fun VirtualDisplayPreviewCard(
                         border = BorderStroke(1.dp, colors.outlineVariant),
                     ) {
                         Text("Home", style = MaterialTheme.typography.labelLarge)
+                    }
+                    OutlinedButton(
+                        onClick = onNotifications,
+                        modifier = Modifier.weight(1f).heightIn(min = 40.dp),
+                        border = BorderStroke(1.dp, colors.outlineVariant),
+                    ) {
+                        Text("Notifs", style = MaterialTheme.typography.labelLarge)
                     }
                 }
             } else {
@@ -1067,6 +1122,13 @@ private fun VirtualDisplayPreviewCard(
                             border = BorderStroke(1.dp, colors.outlineVariant),
                         ) {
                             Text("Home")
+                        }
+                        OutlinedButton(
+                            onClick = onNotifications,
+                            modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                            border = BorderStroke(1.dp, colors.outlineVariant),
+                        ) {
+                            Text("Notifs")
                         }
                         Button(
                             onClick = { expanded = false },

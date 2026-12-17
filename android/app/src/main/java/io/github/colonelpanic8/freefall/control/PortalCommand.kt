@@ -23,6 +23,7 @@ object ScreenPrimitives {
     const val KEYCODE_ENTER = 66
     const val GLOBAL_BACK = 1
     const val GLOBAL_HOME = 2
+    const val GLOBAL_NOTIFICATIONS = 4
 
     fun tap(point: ScreenPoint) =
         PortalCommand(

@@ -21,6 +21,7 @@ import io.github.colonelpanic8.freefall.control.ScreenRouteStatus
 import io.github.colonelpanic8.freefall.control.ShizukuControlHost
 import io.github.colonelpanic8.freefall.data.FreefallSettings
 import io.github.colonelpanic8.freefall.data.TtsMode
+import io.github.colonelpanic8.freefall.notifications.FreefallNotificationListener
 import io.github.colonelpanic8.freefall.service.FreefallService
 import io.github.colonelpanic8.freefall.service.NotificationSnapshot
 import io.github.colonelpanic8.freefall.skydive.AndroidSkydiveSession
@@ -45,9 +46,22 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 
+enum class SessionMode {
+    SCREEN_SHARE,
+    VOICE_ASSISTANT,
+}
+
+internal data class SessionProfile(
+    val mode: SessionMode,
+    val virtualDisplay: Boolean,
+    val forceLiveMic: Boolean,
+    val forceTts: Boolean,
+)
+
 sealed interface AssistantLaunchResult {
     data class Started(
         val virtualDisplay: Boolean,
+        val assistantMode: Boolean = false,
     ) : AssistantLaunchResult
 
     data object AlreadyActive : AssistantLaunchResult
@@ -60,6 +74,7 @@ sealed interface AssistantLaunchResult {
 data class SessionUiState(
     val active: Boolean = false,
     val virtualDisplay: Boolean = false,
+    val assistantMode: Boolean = false,
     val phase: SessionPhase = SessionPhase.CONNECTING,
     val statusLine: String = "",
     val latestReply: String? = null,
@@ -99,6 +114,7 @@ class FreefallController(
     private var activeJob: Job? = null
     private var activeAgent: SkydiveAgent? = null
     private var activeSession: AndroidSkydiveSession? = null
+    private var activeProfile: SessionProfile? = null
     private val routeErrors = mutableMapOf<String, String>()
 
     init {
@@ -202,23 +218,70 @@ class FreefallController(
             if (!mutableSession.value.virtualDisplay) returnToSharedApp()
             return
         }
+        val profile =
+            SessionProfile(
+                mode = SessionMode.SCREEN_SHARE,
+                virtualDisplay = settings.current.virtualDisplay && virtualDisplaySupported,
+                forceLiveMic = false,
+                forceTts = false,
+            )
+        startSession(clean, profile, returnToSharedApp)
+    }
+
+    fun startVoiceAssistant(
+        prompt: String? = null,
+        returnToSharedApp: () -> Unit = {},
+    ) {
+        val clean = prompt?.trim().orEmpty()
+        val runningAgent = activeAgent
+        if (runningAgent != null && mutableSession.value.active) {
+            if (clean.isNotEmpty()) {
+                runningAgent.sendFollowUp(clean)
+            }
+            if (!mutableSession.value.virtualDisplay) returnToSharedApp()
+            return
+        }
+        val profile =
+            SessionProfile(
+                mode = SessionMode.VOICE_ASSISTANT,
+                virtualDisplay = virtualDisplaySupported,
+                forceLiveMic = true,
+                forceTts = true,
+            )
+        startSession(clean, profile, returnToSharedApp)
+    }
+
+    private fun startSession(
+        cleanPrompt: String,
+        profile: SessionProfile,
+        returnToSharedApp: () -> Unit,
+    ) {
         if (!accountStore.signedIn) {
             mutableSession.value = mutableSession.value.copy(errorBanner = "Sign in to ChatGPT before starting Freefall.")
             return
         }
-        val virtual = settings.current.virtualDisplay && virtualDisplaySupported
+        val assistantMode = profile.mode == SessionMode.VOICE_ASSISTANT
+        val micWanted = profile.forceLiveMic || settings.current.liveMic
+        activeProfile = profile
         mutableSession.value =
             SessionUiState(
                 active = true,
-                virtualDisplay = virtual,
+                virtualDisplay = profile.virtualDisplay,
+                assistantMode = assistantMode,
                 phase = SessionPhase.CONNECTING,
-                statusLine = if (virtual) "Starting virtual display…" else "Starting Freefall…",
-                micMuted = !settings.current.liveMic || !hasMicPermission(),
+                statusLine =
+                    when {
+                        assistantMode -> "Starting voice assistant…"
+                        profile.virtualDisplay -> "Starting virtual display…"
+                        else -> "Starting Freefall…"
+                    },
+                micMuted = !micWanted || !hasMicPermission(),
             )
         activeJob =
             scope.launch {
                 val promoted = FreefallService.ensureStarted(app)
                 if (!promoted) {
+                    activeProfile = null
                     mutableSession.value =
                         SessionUiState(
                             active = false,
@@ -226,14 +289,14 @@ class FreefallController(
                         )
                     return@launch
                 }
-                val session = createSession(virtual)
+                val session = createSession(profile)
                 val agent = SkydiveAgent(session)
                 activeSession = session
                 activeAgent = agent
-                if (!virtual) returnToSharedApp()
+                if (!profile.virtualDisplay) returnToSharedApp()
                 try {
                     val result =
-                        agent.run(clean) { progress ->
+                        agent.run(cleanPrompt) { progress ->
                             mutableSession.value =
                                 mutableSession.value.copy(
                                     active = true,
@@ -264,6 +327,7 @@ class FreefallController(
                         activeAgent = null
                         activeSession = null
                         activeJob = null
+                        activeProfile = null
                     }
                     mutableVirtualPreview.value = null
                     FreefallService.stop(app)
@@ -290,18 +354,37 @@ class FreefallController(
         if (!accountStore.signedIn) {
             return AssistantLaunchResult.NeedsSetup("Open Freefall to sign in to ChatGPT.")
         }
-        if (!settings.current.liveMic) {
+        val handsFree = settings.current.assistantHandsFree
+        if (!handsFree && !settings.current.liveMic) {
             return AssistantLaunchResult.NeedsSetup("Turn on Live microphone in Freefall to use voice assistant.")
         }
         if (!hasMicPermission()) {
             return AssistantLaunchResult.NeedsSetup("Open Freefall to allow microphone access.")
         }
-        if (locked && (!settings.current.virtualDisplay || !virtualDisplaySupported)) {
-            return AssistantLaunchResult.NeedsSetup("Enable Virtual display in Freefall settings to use Freefall while locked.")
+        val useVirtual =
+            if (handsFree) {
+                virtualDisplaySupported
+            } else {
+                settings.current.virtualDisplay && virtualDisplaySupported
+            }
+        if (locked && !useVirtual) {
+            val detail =
+                if (!virtualDisplaySupported) {
+                    "Locked assistant mode requires Android 13 or later with Shizuku."
+                } else {
+                    "Enable Voice assistant mode or Virtual display in Freefall settings to use Freefall while locked."
+                }
+            return AssistantLaunchResult.NeedsSetup(detail)
         }
-        val virtual = settings.current.virtualDisplay && virtualDisplaySupported
-        startOrFollowUp(prompt = null, returnToSharedApp = {})
-        return AssistantLaunchResult.Started(virtualDisplay = virtual)
+        val profile =
+            SessionProfile(
+                mode = if (handsFree) SessionMode.VOICE_ASSISTANT else SessionMode.SCREEN_SHARE,
+                virtualDisplay = useVirtual,
+                forceLiveMic = handsFree,
+                forceTts = handsFree,
+            )
+        startSession(cleanPrompt = "", profile = profile, returnToSharedApp = {})
+        return AssistantLaunchResult.Started(virtualDisplay = useVirtual, assistantMode = handsFree)
     }
 
     fun sendVirtualTap(
@@ -357,7 +440,10 @@ class FreefallController(
 
     fun isSessionActive(): Boolean = mutableSession.value.active
 
-    fun wantsMicrophone(): Boolean = settings.current.liveMic && hasMicPermission() && mutableSession.value.active
+    fun wantsMicrophone(): Boolean {
+        val micWanted = activeProfile?.forceLiveMic == true || settings.current.liveMic
+        return micWanted && hasMicPermission() && mutableSession.value.active
+    }
 
     fun wantsWakeLock(): Boolean = mutableSession.value.active && mutableSession.value.virtualDisplay
 
@@ -365,7 +451,12 @@ class FreefallController(
         val state = mutableSession.value
         val virtual = state.virtualDisplay
         val paused = !virtual && backgroundSince.value == null
-        val suffix = if (virtual) "Virtual display" else "Freefall"
+        val suffix =
+            when {
+                state.assistantMode -> "Voice assistant"
+                virtual -> "Virtual display"
+                else -> "Freefall"
+            }
         val title =
             when {
                 paused -> "Paused · open in Freefall"
@@ -376,32 +467,47 @@ class FreefallController(
             }
         val details =
             when {
-                paused -> state.latestReply ?: "Sharing paused while Freefall is open."
-                virtual -> state.latestReply ?: state.statusLine.ifBlank { "Operating apps on a virtual display." }
-                else -> state.latestReply ?: state.statusLine.ifBlank { "Sharing your screen with Skydive." }
+                paused -> {
+                    state.latestReply ?: "Sharing paused while Freefall is open."
+                }
+
+                state.assistantMode -> {
+                    state.latestReply
+                        ?: state.statusLine.ifBlank { "Listening with virtual display and spoken replies." }
+                }
+
+                virtual -> {
+                    state.latestReply ?: state.statusLine.ifBlank { "Operating apps on a virtual display." }
+                }
+
+                else -> {
+                    state.latestReply ?: state.statusLine.ifBlank { "Sharing your screen with Skydive." }
+                }
             }
+        val micWanted = activeProfile?.forceLiveMic == true || settings.current.liveMic
         return NotificationSnapshot(
             title = title,
             details = details,
             pausedInApp = paused,
             micMuted = state.micMuted,
-            canToggleMic = settings.current.liveMic && hasMicPermission(),
+            canToggleMic = micWanted && hasMicPermission(),
         )
     }
 
     private fun hasMicPermission(): Boolean =
         ContextCompat.checkSelfPermission(app, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
-    private fun microphoneProblem(): String? =
+    private fun microphoneProblem(forceLiveMic: Boolean = false): String? =
         when {
-            !settings.current.liveMic -> "The microphone is off in Freefall."
+            !forceLiveMic && !settings.current.liveMic -> "The microphone is off in Freefall."
             !hasMicPermission() -> "Allow Freefall to use the microphone."
             FreefallService.microphoneRefused -> "Android did not allow background microphone access."
             else -> null
         }
 
-    private fun createSession(virtual: Boolean): AndroidSkydiveSession {
+    private fun createSession(profile: SessionProfile): AndroidSkydiveSession {
         val current = settings.current
+        val virtual = profile.virtualDisplay
         val routes =
             if (virtual) {
                 val host = shizukuHost
@@ -438,6 +544,13 @@ class FreefallController(
                     }
                 }
             }
+        val notificationsSummary =
+            if (virtual && FreefallNotificationListener.isPermissionGranted(app)) {
+                FreefallNotificationListener.refresh()
+                FreefallNotificationListener.formatPromptSummary()
+            } else {
+                null
+            }
         val signaling =
             SkydiveSignaling(
                 access = SubscriptionAccess(accountStore),
@@ -449,7 +562,8 @@ class FreefallController(
                         SkydiveSignaling.Replies.IN_APP
                     },
                 virtualDisplay = virtual,
-                ttsReplies = current.ttsMode != TtsMode.OFF,
+                ttsReplies = profile.forceTts || current.ttsMode != TtsMode.OFF,
+                notificationsSummary = notificationsSummary,
             )
         return AndroidSkydiveSession(
             context = app,
@@ -458,7 +572,8 @@ class FreefallController(
             routes = routes,
             settings = settings,
             backgroundSince = backgroundSince,
-            microphone = ::microphoneProblem,
+            forceTts = profile.forceTts,
+            microphone = { microphoneProblem(forceLiveMic = profile.forceLiveMic) },
             unavailable = {
                 if (!accountStore.signedIn) "Freefall stopped because you signed out of ChatGPT." else null
             },

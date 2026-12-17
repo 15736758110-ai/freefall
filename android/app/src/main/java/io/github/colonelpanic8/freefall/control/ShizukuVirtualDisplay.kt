@@ -150,16 +150,13 @@ internal class ShizukuVirtualDisplay private constructor(
 
         override fun injectKey(event: KeyEvent): Boolean = inject(event)
 
-        override fun performGlobal(action: Int): Boolean {
-            val keyCode =
-                when (action) {
-                    1 -> KeyEvent.KEYCODE_BACK
-                    2 -> KeyEvent.KEYCODE_HOME
-                    4, 8 -> KeyEvent.KEYCODE_NOTIFICATION
-                    else -> return false
-                }
-            return sendKeyCode(keyCode)
-        }
+        override fun performGlobal(action: Int): Boolean =
+            when (action) {
+                1 -> sendKeyCode(KeyEvent.KEYCODE_BACK)
+                2 -> sendKeyCode(KeyEvent.KEYCODE_HOME)
+                4, 8 -> launchVirtualNotifications(displayId) || sendKeyCode(KeyEvent.KEYCODE_NOTIFICATION)
+                else -> false
+            }
 
         override fun replaceFocusedText(text: String): Boolean = false
 
@@ -206,6 +203,9 @@ internal class ShizukuVirtualDisplay private constructor(
     companion object {
         private const val TAG = "FreefallVirtualDisplay"
         private const val SHELL_PACKAGE = "com.android.shell"
+        private const val FREEFALL_RELEASE_PACKAGE = "io.github.colonelpanic8.freefall"
+        private const val FREEFALL_DEBUG_PACKAGE = "io.github.colonelpanic8.freefall.debug"
+        private const val NOTIFICATIONS_ACTIVITY = "io.github.colonelpanic8.freefall.notifications.VirtualNotificationsActivity"
         private const val INJECT_MODE_WAIT_FOR_FINISH = 2
         private const val POWER_MODE_OFF = 0
         private const val MIN_COPY_INTERVAL_MS = 80L
@@ -462,6 +462,36 @@ internal class ShizukuVirtualDisplay private constructor(
             }.onFailure {
                 Log.w(TAG, "Could not set physical display power mode=$mode", it)
             }.getOrDefault(false)
+
+        private fun launchVirtualNotifications(displayId: Int): Boolean {
+            val loaderDesc =
+                ShizukuVirtualDisplay::class.java.classLoader
+                    ?.toString()
+                    .orEmpty()
+            val pkg =
+                if (loaderDesc.contains(FREEFALL_DEBUG_PACKAGE)) {
+                    FREEFALL_DEBUG_PACKAGE
+                } else {
+                    FREEFALL_RELEASE_PACKAGE
+                }
+            return runCatching {
+                val process =
+                    ProcessBuilder(
+                        "am",
+                        "start",
+                        "--display",
+                        displayId.toString(),
+                        "-n",
+                        "$pkg/$NOTIFICATIONS_ACTIVITY",
+                    ).redirectErrorStream(true).start()
+                val output = process.inputStream.bufferedReader().readText()
+                val ok = process.waitFor() == 0 && !output.contains("Error:")
+                if (!ok) Log.w(TAG, "am start notifications failed: $output")
+                ok
+            }.onFailure {
+                Log.w(TAG, "Could not launch VirtualNotificationsActivity on display $displayId", it)
+            }.getOrDefault(false)
+        }
 
         private fun imageToBitmap(
             image: Image,
