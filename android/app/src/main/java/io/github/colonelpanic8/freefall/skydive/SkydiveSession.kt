@@ -88,6 +88,11 @@ interface SkydiveSession {
 
     suspend fun connect(goal: String): SkydiveDisplay
 
+    fun interrupt()
+
+    /** Discard the previous command channel and negotiate a fresh, empty conversation. */
+    suspend fun reconnect(): SkydiveDisplay
+
     suspend fun stream()
 
     fun send(event: String): Boolean
@@ -97,7 +102,10 @@ interface SkydiveSession {
         y: Int,
     )
 
-    suspend fun perform(command: PortalCommand)
+    suspend fun perform(
+        command: PortalCommand,
+        current: () -> Boolean = { true },
+    ): Boolean
 
     suspend fun close()
 }

@@ -1,10 +1,10 @@
 package io.github.colonelpanic8.freefall.skydive
 
 import io.github.colonelpanic8.freefall.auth.SubscriptionAccess
+import io.github.colonelpanic8.freefall.auth.awaitResponse
 import io.github.colonelpanic8.freefall.auth.obj
 import io.github.colonelpanic8.freefall.auth.str
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -16,7 +16,7 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import okhttp3.Call
-import okhttp3.Callback
+import okhttp3.EventListener
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -24,8 +24,11 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.IOException
 import java.util.concurrent.TimeUnit
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
+import java.util.concurrent.atomic.AtomicBoolean
+
+internal class OfferNotSent(
+    cause: Throwable? = null,
+) : IOException("The network changed before signaling.", cause)
 
 /** Subscription-only SkydiveEvents/1 WebRTC signaling endpoint (`POST /realtime/sd`). */
 class SkydiveSignaling(
@@ -35,7 +38,7 @@ class SkydiveSignaling(
     private val replies: Replies = Replies.OVERLAY,
     private val virtualDisplay: Boolean = false,
     private val ttsReplies: Boolean = false,
-    private val notificationsSummary: String? = null,
+    private val notificationsSummary: () -> String? = { null },
     private val endpointUrl: String = "https://chatgpt.com/realtime/sd",
 ) : SkydiveSignaler {
     enum class Replies(
@@ -51,7 +54,7 @@ class SkydiveSignaling(
             .newBuilder()
             .retryOnConnectionFailure(false)
             .followRedirects(false)
-            .connectTimeout(15, TimeUnit.SECONDS)
+            .connectTimeout(5, TimeUnit.SECONDS)
             .callTimeout(25, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
             .build()
@@ -61,6 +64,14 @@ class SkydiveSignaling(
         goal: String,
         display: SkydiveDisplay,
         supportsPinch: Boolean,
+    ): String = answerWhenReady(offer, goal, display, supportsPinch) {}
+
+    internal suspend fun answerWhenReady(
+        offer: String,
+        goal: String,
+        display: SkydiveDisplay,
+        supportsPinch: Boolean,
+        beforeSend: () -> Unit,
     ): String =
         withContext(Dispatchers.IO) {
             val request =
@@ -70,55 +81,41 @@ class SkydiveSignaling(
                     .header("OAI-Client-Version", "26.1213.1002518")
                     .post(payload(offer, goal, display, supportsPinch).toString().toRequestBody("application/json".toMediaType()))
                     .build()
-            suspendCancellableCoroutine { continuation ->
-                val call = http.newCall(request)
-                continuation.invokeOnCancellation { call.cancel() }
-                call.enqueue(
-                    object : Callback {
-                        override fun onFailure(
-                            call: Call,
-                            e: IOException,
-                        ) {
-                            if (continuation.isActive) {
-                                continuation.resumeWithException(e)
+            val submitted = AtomicBoolean()
+            val client =
+                http
+                    .newBuilder()
+                    .eventListener(
+                        object : EventListener() {
+                            override fun requestHeadersStart(call: Call) {
+                                submitted.set(true)
                             }
-                        }
-
-                        override fun onResponse(
-                            call: Call,
-                            response: Response,
-                        ) {
-                            val result =
-                                runCatching {
-                                    response.use { res ->
-                                        if (!res.isSuccessful) {
-                                            val reason =
-                                                when (res.code) {
-                                                    401 -> "Sign in to ChatGPT again."
-                                                    403 -> "This ChatGPT account may not have Skydive access."
-                                                    429 -> "The account has reached a Skydive usage limit."
-                                                    else -> "The experimental service rejected the screen session."
-                                                }
-                                            throw SkydiveFailure("Skydive HTTP ${res.code}. $reason")
-                                        }
-                                        val answer =
-                                            Json
-                                                .parseToJsonElement(res.body.string())
-                                                .jsonObject
-                                                .obj("transport")
-                                                ?.str("sdp")
-                                        answer?.takeIf { it.isNotBlank() } ?: throw SkydiveFailure("Skydive returned no WebRTC answer.")
-                                    }
-                                }
-                            if (continuation.isActive) {
-                                result.fold(
-                                    onSuccess = { continuation.resume(it) },
-                                    onFailure = { continuation.resumeWithException(it) },
-                                )
+                        },
+                    ).build()
+            beforeSend()
+            try {
+                client.newCall(request).awaitResponse { response ->
+                    if (!response.isSuccessful) {
+                        val reason =
+                            when (response.code) {
+                                401 -> "Sign in to ChatGPT again."
+                                403 -> "This ChatGPT account may not have Skydive access."
+                                429 -> "The account has reached a Skydive usage limit."
+                                else -> "The experimental service rejected the screen session."
                             }
-                        }
-                    },
-                )
+                        throw SkydiveFailure("Skydive HTTP ${response.code}. $reason")
+                    }
+                    val answer =
+                        Json
+                            .parseToJsonElement(response.body.string())
+                            .jsonObject
+                            .obj("transport")
+                            ?.str("sdp")
+                    answer?.takeIf { it.isNotBlank() } ?: throw SkydiveFailure("Skydive returned no WebRTC answer.")
+                }
+            } catch (error: IOException) {
+                if (!submitted.get()) throw OfferNotSent(error)
+                throw SkydiveFailure("The connection dropped while starting Skydive. Try again.")
             }
         }
 
@@ -151,7 +148,7 @@ class SkydiveSignaling(
                 }
                 put(
                     "context",
-                    SkydivePrompts.context(display, replies, supportsPinch, virtualDisplay, ttsReplies, notificationsSummary),
+                    SkydivePrompts.context(display, replies, supportsPinch, virtualDisplay, ttsReplies, notificationsSummary()),
                 )
                 if (goal.isNotBlank()) {
                     putJsonArray("input") {

@@ -2,11 +2,13 @@ package io.github.colonelpanic8.freefall
 
 import android.Manifest
 import android.content.ActivityNotFoundException
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
+import android.service.voice.VoiceInteractionService
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -18,6 +20,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import io.github.colonelpanic8.freefall.assistant.FreefallVoiceInteractionService
 import io.github.colonelpanic8.freefall.notifications.FreefallNotificationListener
 import io.github.colonelpanic8.freefall.service.FreefallService
 import io.github.colonelpanic8.freefall.skydive.overlay.overlayPermissionGranted
@@ -71,6 +74,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (onSessionDisplay()) {
+            finish()
+            return
+        }
         enableEdgeToEdge()
         handleIntent(intent)
         requestNotificationPermissionIfNeeded()
@@ -127,6 +134,20 @@ class MainActivity : ComponentActivity() {
                         controller.refreshScreenControl()
                     },
                     onAssistantHandsFreeChange = controller.settings::setAssistantHandsFree,
+                    onAllowLockedChange = controller.settings::setAllowLockedAssistant,
+                    onNotificationSummaryChange = controller.settings::setShareNotificationSummary,
+                    onRequestMicrophone = { micPermission.launch(Manifest.permission.RECORD_AUDIO) },
+                    microphoneGranted =
+                        permissionRevision >= 0 && ContextCompat.checkSelfPermission(
+                            this,
+                            Manifest.permission.RECORD_AUDIO,
+                        ) == PackageManager.PERMISSION_GRANTED,
+                    defaultAssistant =
+                        permissionRevision >= 0 &&
+                            VoiceInteractionService.isActiveService(
+                                this,
+                                ComponentName(this, FreefallVoiceInteractionService::class.java),
+                            ),
                     onTtsModeChange = controller.settings::setTtsMode,
                     onBargeInModeChange = controller.settings::setBargeInMode,
                     onAssistantRetriggerInterruptChange = controller.settings::setAssistantRetriggerInterrupt,
@@ -161,21 +182,11 @@ class MainActivity : ComponentActivity() {
         if (intent.getBooleanExtra(EXTRA_OPEN_SETTINGS, false)) {
             settingsOpen = true
         }
-        if (intent.action == Intent.ACTION_ASSIST || intent.action == "android.intent.action.VOICE_ASSIST") {
-            val controller = freefall.controller
-            if (controller.sessionState.value.active) {
-                if (controller.settings.current.assistantRetriggerInterrupt) {
-                    controller.interruptCurrentOutput()
-                }
-            } else if (controller.accountStore.signedIn) {
-                if (controller.settings.current.assistantHandsFree) {
-                    launchVoiceAssistant()
-                } else {
-                    submit(null)
-                }
-            }
-        }
     }
+
+    private fun onSessionDisplay(): Boolean =
+        Build.VERSION.SDK_INT >= 30 &&
+            display?.let { freefall.controller.isSessionDisplay(it.displayId) } == true
 
     override fun onStart() {
         super.onStart()
@@ -185,6 +196,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (onSessionDisplay()) {
+            finish()
+            return
+        }
         permissionRevision++
         FreefallService.retryUpgrade(this)
         freefall.shizukuHost?.onHostResumed()

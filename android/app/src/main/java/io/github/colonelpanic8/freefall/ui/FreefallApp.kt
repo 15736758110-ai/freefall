@@ -124,6 +124,11 @@ internal fun FreefallApp(
     onPreferredRouteChange: (String) -> Unit,
     onVirtualDisplayChange: (Boolean) -> Unit,
     onAssistantHandsFreeChange: (Boolean) -> Unit,
+    onAllowLockedChange: (Boolean) -> Unit,
+    onNotificationSummaryChange: (Boolean) -> Unit,
+    onRequestMicrophone: () -> Unit,
+    microphoneGranted: Boolean,
+    defaultAssistant: Boolean,
     onTtsModeChange: (TtsMode) -> Unit,
     onBargeInModeChange: (BargeInMode) -> Unit,
     onAssistantRetriggerInterruptChange: (Boolean) -> Unit,
@@ -219,10 +224,7 @@ internal fun FreefallApp(
                 ) {
                     if (session.active) {
                         val extra = LocalFreefallColors.current
-                        val canInterrupt =
-                            session.speaking ||
-                                session.phase == SessionPhase.ACTING ||
-                                session.phase == SessionPhase.THINKING
+                        val canInterrupt = session.canInterrupt
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -293,7 +295,7 @@ internal fun FreefallApp(
                                 }
                                 if (virtualDisplaySupported) {
                                     OutlinedButton(
-                                        onClick = onStartVoiceAssistant,
+                                        onClick = if (screenControl.shizukuReady) onStartVoiceAssistant else onRequestShizuku,
                                         modifier = Modifier.weight(1f).heightIn(min = 52.dp),
                                         shape = CircleShape,
                                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
@@ -305,7 +307,7 @@ internal fun FreefallApp(
                                         )
                                         Spacer(Modifier.width(6.dp))
                                         Text(
-                                            text = "Voice assistant",
+                                            text = if (screenControl.shizukuReady) "Voice assistant" else "Set up Shizuku",
                                             style = MaterialTheme.typography.labelLarge,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
@@ -351,6 +353,11 @@ internal fun FreefallApp(
             onPreferredRouteChange = onPreferredRouteChange,
             onVirtualDisplayChange = onVirtualDisplayChange,
             onAssistantHandsFreeChange = onAssistantHandsFreeChange,
+            onAllowLockedChange = onAllowLockedChange,
+            onNotificationSummaryChange = onNotificationSummaryChange,
+            onRequestMicrophone = onRequestMicrophone,
+            microphoneGranted = microphoneGranted,
+            defaultAssistant = defaultAssistant,
             onTtsModeChange = onTtsModeChange,
             onBargeInModeChange = onBargeInModeChange,
             onAssistantRetriggerInterruptChange = onAssistantRetriggerInterruptChange,
@@ -793,6 +800,7 @@ private fun ActiveSessionContent(
                 text =
                     when {
                         session.phase == SessionPhase.CONNECTING -> "Connecting…"
+                        session.micIssue != null -> "Microphone unavailable"
                         session.speaking -> if (session.assistantMode) "Voice assistant speaking" else "Speaking…"
                         session.assistantMode -> "Voice assistant active"
                         session.virtualDisplay -> "Virtual display active"
@@ -807,15 +815,19 @@ private fun ActiveSessionContent(
                             session.statusLine.ifBlank { "Connecting to OpenAI Skydive…" }
                         }
 
+                        session.micIssue != null -> {
+                            session.micIssue
+                        }
+
                         session.assistantMode -> {
                             session.statusLine.ifBlank {
-                                "Operating your apps on a virtual display with spoken replies. You can watch below, switch apps, or lock your phone."
+                                "Operating your apps on a virtual display with spoken replies. You can watch below or switch apps."
                             }
                         }
 
                         session.virtualDisplay -> {
                             session.statusLine.ifBlank {
-                                "Skydive is operating an offscreen virtual display with your apps. You can stay here, switch apps, or lock your phone."
+                                "Skydive is operating an offscreen virtual display with your apps. You can stay here or switch apps."
                             }
                         }
 

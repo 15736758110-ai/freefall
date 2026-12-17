@@ -10,11 +10,17 @@ import android.os.IBinder
 import android.os.RemoteException
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.Lifecycle
+import io.github.colonelpanic8.freefall.skydive.FrameStamp
 import io.github.colonelpanic8.freefall.skydive.ScreenFrame
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -24,6 +30,8 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.lang.ref.WeakReference
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 class ShizukuUnavailableException(
     message: String,
@@ -65,7 +73,7 @@ private class AndroidShizukuBridge(
             .daemon(false)
             .processNameSuffix("device_control")
             .tag("freefall-device-control")
-            .version(3)
+            .version(4)
 
     private var permissionListener: rikka.shizuku.Shizuku.OnRequestPermissionResultListener? = null
     private var binderDeadListener: rikka.shizuku.Shizuku.OnBinderDeadListener? = null
@@ -135,6 +143,7 @@ private class AndroidShizukuBridge(
 class ShizukuControlHost internal constructor(
     private val bridge: ShizukuBridge,
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    ipcDispatcher: CoroutineDispatcher = mainDispatcher,
     private val bindTimeoutMillis: Long = BIND_TIMEOUT_MILLIS,
     private val foregroundSurfaceOverride: (() -> Boolean)? = null,
     onAccessChanged: () -> Unit = {},
@@ -144,6 +153,7 @@ class ShizukuControlHost internal constructor(
         onAccessChanged: () -> Unit = {},
     ) : this(
         bridge = AndroidShizukuBridge(context.applicationContext),
+        ipcDispatcher = Dispatchers.IO.limitedParallelism(6),
         onAccessChanged = onAccessChanged,
     )
 
@@ -153,6 +163,7 @@ class ShizukuControlHost internal constructor(
     @Volatile
     private var listenersRegistered = false
 
+    private val ipcExecutor = ipcDispatcher.asExecutor()
     private var surface: WeakReference<ComponentActivity>? = null
     private var service: IDeviceControl? = null
     private var pendingPermission: CompletableDeferred<Boolean>? = null
@@ -218,9 +229,12 @@ class ShizukuControlHost internal constructor(
     }
 
     fun onHostResumed() {
-        if (bridge.pingBinder() && bridge.permissionGranted()) {
-            permissionDenied = false
-            pendingPermission?.complete(true)
+        val permission = pendingPermission ?: return
+        CoroutineScope(mainDispatcher).launch {
+            if (accessStatus() == ALLOWED && pendingPermission === permission) {
+                permissionDenied = false
+                permission.complete(true)
+            }
         }
     }
 
@@ -228,24 +242,37 @@ class ShizukuControlHost internal constructor(
 
     suspend fun unavailableReason(): String? =
         withContext(mainDispatcher) {
-            when {
-                !bridge.pingBinder() -> if (bridge.isInstalled()) SERVER_STOPPED else NOT_INSTALLED
-                bridge.isPreV11() -> UPDATE_SHIZUKU
-                bridge.permissionGranted() -> null
-                permissionDenied -> PERMISSION_DENIED
-                !hasForegroundSurface() -> SURFACE_REQUIRED
-                else -> null
+            when (val status = accessStatus()) {
+                ALLOWED -> {
+                    null
+                }
+
+                NOT_ALLOWED -> {
+                    when {
+                        permissionDenied -> PERMISSION_DENIED
+                        !hasForegroundSurface() -> SURFACE_REQUIRED
+                        else -> null
+                    }
+                }
+
+                else -> {
+                    status
+                }
             }
         }
 
     suspend fun accessStatus(): String =
-        withContext(mainDispatcher) {
-            when {
-                !bridge.pingBinder() -> if (bridge.isInstalled()) SERVER_STOPPED else NOT_INSTALLED
-                bridge.isPreV11() -> UPDATE_SHIZUKU
-                bridge.permissionGranted() -> ALLOWED
-                else -> NOT_ALLOWED
+        try {
+            ipc(bindTimeoutMillis) {
+                when {
+                    !bridge.pingBinder() -> if (bridge.isInstalled()) SERVER_STOPPED else NOT_INSTALLED
+                    bridge.isPreV11() -> UPDATE_SHIZUKU
+                    bridge.permissionGranted() -> ALLOWED
+                    else -> NOT_ALLOWED
+                }
             }
+        } catch (error: ShizukuUnavailableException) {
+            error.message ?: SERVER_STOPPED
         }
 
     suspend fun requestAccess(): String =
@@ -263,7 +290,7 @@ class ShizukuControlHost internal constructor(
             service = null
             pendingBinding?.cancel()
             pendingBinding = null
-            runCatching { bridge.unbindUserService(connection) }.getOrNull()
+            runCatching { ipc(bindTimeoutMillis) { bridge.unbindUserService(connection) } }
             delay(HELPER_EXIT_MILLIS)
             requireService(interactive = true)
         }
@@ -282,41 +309,102 @@ class ShizukuControlHost internal constructor(
             ScreenFrame(bitmap, size[0], size[1])
         }
 
-    suspend fun openVirtualDisplay(
-        width: Int = VIRTUAL_WIDTH,
-        height: Int = VIRTUAL_HEIGHT,
-        densityDpi: Int = VIRTUAL_DENSITY_DPI,
-    ): Int = withHelper { it.openVirtualDisplay(width, height, densityDpi, TIMEOUT_MILLIS) }
+    internal inner class VirtualControl(
+        private val leaseId: Long,
+        private val allowSharedWake: Boolean = false,
+    ) : ScreenTransport {
+        @Volatile private var helper: IDeviceControl? = null
 
-    suspend fun closeVirtualDisplay() {
-        val helper = withContext(mainDispatcher) { service?.takeIf { bridge.isServiceAlive(it) } } ?: return
-        withContext(Dispatchers.IO) {
-            runCatching { helper.closeVirtualDisplay() }
+        @Volatile var displayId: Int? = null
+            private set
+
+        suspend fun open() {
+            val bound = withContext(mainDispatcher) { requireService(interactive = false) }
+            helper = bound
+            displayId =
+                call(bound, VIRTUAL_TIMEOUT_MILLIS) {
+                    bound.openVirtualDisplay(
+                        leaseId,
+                        VIRTUAL_WIDTH,
+                        VIRTUAL_HEIGHT,
+                        VIRTUAL_DENSITY_DPI,
+                        allowSharedWake,
+                        VIRTUAL_TIMEOUT_MILLIS,
+                    )
+                }
         }
+
+        suspend fun close() {
+            val bound = helper ?: return
+            helper = null
+            displayId = null
+            ipc(1_000L) { bound.closeVirtualDisplay(leaseId) }
+        }
+
+        override suspend fun command(command: PortalCommand) {
+            val bound = checkNotNull(helper) { "The virtual display is closed." }
+            val raw =
+                call(bound, VIRTUAL_TIMEOUT_MILLIS) {
+                    bound.virtualCommand(leaseId, command.method, command.params.toString(), VIRTUAL_TIMEOUT_MILLIS)
+                }
+            checkReply(raw)
+        }
+
+        suspend fun frame(): ScreenFrame {
+            val bound = checkNotNull(helper) { "The virtual display is closed." }
+            return call(bound, VIRTUAL_TIMEOUT_MILLIS) {
+                val size = IntArray(2)
+                val meta = LongArray(4)
+                val bitmap = bound.virtualVideoFrame(leaseId, size, meta, VIRTUAL_TIMEOUT_MILLIS)
+                ScreenFrame(bitmap, size[0], size[1], FrameStamp(meta[0], meta[1], meta[2], meta[3]))
+            }
+        }
+
+        override suspend fun screenshot(): ByteArray = error("Use frame() for virtual capture.")
     }
 
-    suspend fun virtualCommand(
-        method: String,
-        params: JsonObject,
-        timeoutMillis: Long = TIMEOUT_MILLIS,
-    ): String = withHelper { it.virtualCommand(method, params.toString(), timeoutMillis) }
+    // A synchronous Binder transaction may outlive its client. Detach the waiter on cancellation
+    // and release any frame delivered after the deadline.
+    private suspend fun <T : Any> ipc(
+        timeout: Long,
+        block: () -> T,
+    ): T =
+        withTimeoutOrNull(timeout) {
+            suspendCancellableCoroutine { continuation ->
+                ipcExecutor.execute {
+                    if (!continuation.isActive) return@execute
+                    try {
+                        continuation.resume(block()) { _, value, _ -> (value as? ScreenFrame)?.close() }
+                    } catch (error: Exception) {
+                        continuation.resumeWithException(error)
+                    }
+                }
+            }
+        } ?: throw ShizukuUnavailableException(HELPER_TIMEOUT)
 
-    internal suspend fun virtualVideoFrame(): ScreenFrame =
-        withHelper { helper ->
-            val size = IntArray(2)
-            val bitmap = helper.virtualVideoFrame(size, TIMEOUT_MILLIS)
-            ScreenFrame(bitmap, size[0], size[1])
-        }
-
-    private suspend fun <T> withHelper(block: (IDeviceControl) -> T): T {
+    private suspend fun <T : Any> withHelper(block: (IDeviceControl) -> T): T {
         val helper = withContext(mainDispatcher) { requireService(interactive = false) }
-        return try {
-            withContext(Dispatchers.IO) { block(helper) }
+        return call(helper, TIMEOUT_MILLIS) { block(helper) }
+    }
+
+    private suspend fun <T : Any> call(
+        helper: IDeviceControl,
+        timeout: Long,
+        block: () -> T,
+    ): T =
+        try {
+            ipc(timeout + 500L, block)
         } catch (error: RemoteException) {
             withContext(mainDispatcher) {
                 if (service === helper) service = null
             }
             throw ShizukuUnavailableException(SERVER_STOPPED).apply { initCause(error) }
+        }
+
+    private fun checkReply(raw: String) {
+        val reply = Json.parseToJsonElement(raw).jsonObject
+        if (reply["ok"]?.jsonPrimitive?.booleanOrNull != true) {
+            throw PortalCommandFailure(reply["detail"]?.jsonPrimitive?.contentOrNull.orEmpty())
         }
     }
 
@@ -324,10 +412,7 @@ class ShizukuControlHost internal constructor(
         object : ScreenTransport {
             override suspend fun command(command: PortalCommand) {
                 val raw = command(command.method, command.params, TIMEOUT_MILLIS)
-                val reply = Json.parseToJsonElement(raw).jsonObject
-                if (reply["ok"]?.jsonPrimitive?.booleanOrNull != true) {
-                    throw PortalCommandFailure(reply["detail"]?.jsonPrimitive?.contentOrNull.orEmpty())
-                }
+                checkReply(raw)
             }
 
             override suspend fun screenshot(): ByteArray {
@@ -335,29 +420,10 @@ class ShizukuControlHost internal constructor(
             }
         }
 
-    fun asVirtualTransport(): ScreenTransport =
-        object : ScreenTransport {
-            override suspend fun command(command: PortalCommand) {
-                val raw = virtualCommand(command.method, command.params, TIMEOUT_MILLIS)
-                val reply = Json.parseToJsonElement(raw).jsonObject
-                if (reply["ok"]?.jsonPrimitive?.booleanOrNull != true) {
-                    throw PortalCommandFailure(reply["detail"]?.jsonPrimitive?.contentOrNull.orEmpty())
-                }
-            }
-
-            override suspend fun screenshot(): ByteArray {
-                error("Use virtualVideoFrame() for Shizuku virtual display capture.")
-            }
-        }
-
     private suspend fun requireService(interactive: Boolean): IDeviceControl {
-        if (!bridge.pingBinder()) {
-            throw ShizukuUnavailableException(if (bridge.isInstalled()) SERVER_STOPPED else NOT_INSTALLED)
-        }
-        if (bridge.isPreV11()) {
-            throw ShizukuUnavailableException(UPDATE_SHIZUKU)
-        }
-        if (!bridge.permissionGranted()) {
+        val status = accessStatus()
+        if (status != ALLOWED) {
+            if (status != NOT_ALLOWED) throw ShizukuUnavailableException(status)
             if (!hasForegroundSurface()) throw ShizukuUnavailableException(SURFACE_REQUIRED)
             if (!requestPermission(replaceExisting = interactive)) throw ShizukuUnavailableException(PERMISSION_DENIED)
         } else {
@@ -369,7 +435,10 @@ class ShizukuControlHost internal constructor(
         pendingBinding = binding
         binding.invokeOnCompletion { if (pendingBinding === binding) pendingBinding = null }
         try {
-            bridge.bindUserService(connection)
+            ipc(bindTimeoutMillis) { bridge.bindUserService(connection) }
+        } catch (error: CancellationException) {
+            binding.cancel()
+            throw error
         } catch (error: Exception) {
             binding.completeExceptionally(ShizukuUnavailableException(error.message ?: SERVER_STOPPED))
         }
@@ -380,7 +449,7 @@ class ShizukuControlHost internal constructor(
         val connected = withTimeoutOrNull(bindTimeoutMillis) { binding.await() }
         if (connected != null) return connected
         binding.cancel()
-        runCatching { bridge.unbindUserService(connection) }.getOrNull()
+        runCatching { ipc(bindTimeoutMillis) { bridge.unbindUserService(connection) } }
         throw ShizukuUnavailableException(HELPER_TIMEOUT)
     }
 
@@ -396,7 +465,7 @@ class ShizukuControlHost internal constructor(
         pendingPermission = permission
         permission.invokeOnCompletion { if (pendingPermission === permission) pendingPermission = null }
         try {
-            bridge.requestPermission(PERMISSION_REQUEST_CODE)
+            ipc(bindTimeoutMillis) { bridge.requestPermission(PERMISSION_REQUEST_CODE) }
         } catch (error: Exception) {
             permission.completeExceptionally(ShizukuUnavailableException(error.message ?: SERVER_STOPPED))
         }
@@ -423,6 +492,7 @@ class ShizukuControlHost internal constructor(
         private const val HELPER_EXIT_MILLIS = 300L
         private const val BIND_TIMEOUT_MILLIS = 10_000L
         private const val TIMEOUT_MILLIS = 15_000L
+        private const val VIRTUAL_TIMEOUT_MILLIS = 5_000L
         private const val VIRTUAL_WIDTH = 720
         private const val VIRTUAL_HEIGHT = 1600
         private const val VIRTUAL_DENSITY_DPI = 320

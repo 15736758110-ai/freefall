@@ -36,8 +36,10 @@ data class SettingsSnapshot(
     val backends: List<String> = listOf("shizuku", "portal"),
     val virtualDisplay: Boolean = false,
     val assistantHandsFree: Boolean = true,
+    val allowLockedAssistant: Boolean = false,
+    val shareNotificationSummary: Boolean = false,
     val ttsMode: TtsMode = TtsMode.LOCKED,
-    val bargeInMode: BargeInMode = BargeInMode.HEADPHONES,
+    val bargeInMode: BargeInMode = BargeInMode.OFF,
     val assistantRetriggerInterrupt: Boolean = true,
     val portalPort: Int = 8080,
     val hasPortalToken: Boolean = false,
@@ -54,6 +56,7 @@ class FreefallSettings(
     private val secrets: SecretStore = SecretStore(context),
 ) {
     private val prefs = context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+    private val access = context.applicationContext.getSharedPreferences("freefall.access", Context.MODE_PRIVATE)
     private val mutable = MutableStateFlow(load())
     val state: StateFlow<SettingsSnapshot> = mutable.asStateFlow()
 
@@ -84,6 +87,16 @@ class FreefallSettings(
     fun setAssistantHandsFree(enabled: Boolean) {
         prefs.edit { putBoolean(KEY_ASSISTANT_HANDS_FREE, enabled) }
         mutable.value = mutable.value.copy(assistantHandsFree = enabled)
+    }
+
+    fun setAllowLockedAssistant(enabled: Boolean) {
+        access.edit { putBoolean(KEY_LOCKED_ASSISTANT, enabled) }
+        mutable.value = mutable.value.copy(allowLockedAssistant = enabled)
+    }
+
+    fun setShareNotificationSummary(enabled: Boolean) {
+        access.edit { putBoolean(KEY_NOTIFICATION_SUMMARY, enabled) }
+        mutable.value = mutable.value.copy(shareNotificationSummary = enabled)
     }
 
     fun setTtsMode(mode: TtsMode) {
@@ -189,14 +202,16 @@ class FreefallSettings(
             runCatching { TtsMode.valueOf(prefs.getString(KEY_TTS_MODE, TtsMode.LOCKED.name).orEmpty()) }
                 .getOrDefault(TtsMode.LOCKED)
         val bargeIn =
-            runCatching { BargeInMode.valueOf(prefs.getString(KEY_BARGE_IN_MODE, BargeInMode.HEADPHONES.name).orEmpty()) }
-                .getOrDefault(BargeInMode.HEADPHONES)
+            runCatching { BargeInMode.valueOf(prefs.getString(KEY_BARGE_IN_MODE, BargeInMode.OFF.name).orEmpty()) }
+                .getOrDefault(BargeInMode.OFF)
         return SettingsSnapshot(
             liveMic = prefs.getBoolean(KEY_LIVE_MIC, true),
             effort = effort,
             backends = backends,
             virtualDisplay = prefs.getBoolean(KEY_VIRTUAL_DISPLAY, false),
             assistantHandsFree = prefs.getBoolean(KEY_ASSISTANT_HANDS_FREE, true),
+            allowLockedAssistant = access.getBoolean(KEY_LOCKED_ASSISTANT, false),
+            shareNotificationSummary = access.getBoolean(KEY_NOTIFICATION_SUMMARY, false),
             ttsMode = tts,
             bargeInMode = bargeIn,
             assistantRetriggerInterrupt = prefs.getBoolean(KEY_ASSISTANT_RETRIGGER_INTERRUPT, true),
@@ -219,6 +234,8 @@ class FreefallSettings(
         private const val KEY_BACKENDS = "backends"
         private const val KEY_VIRTUAL_DISPLAY = "virtual_display"
         private const val KEY_ASSISTANT_HANDS_FREE = "assistant_hands_free"
+        private const val KEY_LOCKED_ASSISTANT = "allow_locked_assistant"
+        private const val KEY_NOTIFICATION_SUMMARY = "share_notification_summary"
         private const val KEY_TTS_MODE = "tts_mode"
         private const val KEY_BARGE_IN_MODE = "barge_in_mode"
         private const val KEY_ASSISTANT_RETRIGGER_INTERRUPT = "assistant_retrigger_interrupt"

@@ -9,15 +9,16 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.PowerManager
-import android.os.SystemClock
 import android.service.voice.VoiceInteractionSession
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import io.github.colonelpanic8.freefall.AssistantLaunchResult
 import io.github.colonelpanic8.freefall.FreefallApplication
@@ -33,15 +34,37 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
-/**
- * Assistant overlay session invoked when the user triggers Android's digital assistant (including
- * while the device is locked). Starts a Freefall listening session in virtual-display mode when
- * locked, or hands off cleanly to the current app / MainActivity when unlocked.
- */
-@SuppressLint("SetTextI18n")
 class FreefallVoiceInteractionSession(
     context: Context,
 ) : VoiceInteractionSession(context) {
+    private val card = AssistantCard(context, ::hide)
+
+    override fun onCreateContentView(): View = card.createView()
+
+    override fun onShow(
+        args: Bundle?,
+        showFlags: Int,
+    ) {
+        super.onShow(args, showFlags)
+        card.show()
+    }
+
+    override fun onHide() {
+        card.dismiss()
+        super.onHide()
+    }
+
+    override fun onDestroy() {
+        card.destroy()
+        super.onDestroy()
+    }
+}
+
+@SuppressLint("SetTextI18n")
+internal class AssistantCard(
+    private val context: Context,
+    private val hide: () -> Unit,
+) {
     private val app get() = context.applicationContext as FreefallApplication
     private val controller get() = app.controller
     private val keyguard get() = context.getSystemService(KeyguardManager::class.java)
@@ -57,9 +80,9 @@ class FreefallVoiceInteractionSession(
     private var muteButton: TextView? = null
     private var endButton: TextView? = null
     private var setupMessage: String? = null
-    private var shownAtElapsedMs: Long = 0L
+    private var awaitingReady = false
 
-    override fun onCreateContentView(): View {
+    fun createView(): View {
         val dp = context.resources.displayMetrics.density
 
         fun px(value: Float): Int = (value * dp).toInt()
@@ -116,7 +139,7 @@ class FreefallVoiceInteractionSession(
                 setPadding(0, px(6f), 0, px(12f))
             }
 
-        val buttonRow =
+        fun buttonRow() =
             LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.END
@@ -134,7 +157,8 @@ class FreefallVoiceInteractionSession(
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
                 setTypeface(typeface, Typeface.BOLD)
                 gravity = Gravity.CENTER
-                setPadding(px(14f), px(9f), px(14f), px(9f))
+                minHeight = px(48f)
+                setPadding(px(6f), px(8f), px(6f), px(8f))
                 background =
                     GradientDrawable().apply {
                         setColor(fill)
@@ -143,10 +167,11 @@ class FreefallVoiceInteractionSession(
                 layoutParams =
                     LinearLayout
                         .LayoutParams(
+                            0,
                             ViewGroup.LayoutParams.WRAP_CONTENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            1f,
                         ).apply {
-                            marginStart = px(8f)
+                            setMargins(px(3f), px(3f), px(3f), px(3f))
                         }
                 setOnClickListener { onClick() }
             }
@@ -171,46 +196,59 @@ class FreefallVoiceInteractionSession(
                 hide()
             }
 
-        buttonRow.addView(interrupt)
-        buttonRow.addView(mute)
-        buttonRow.addView(end)
-        buttonRow.addView(close)
-
         card.addView(title)
         card.addView(body)
-        card.addView(buttonRow)
-        root.addView(card)
+        card.addView(
+            buttonRow().apply {
+                addView(interrupt)
+                addView(mute)
+            },
+        )
+        card.addView(
+            buttonRow().apply {
+                addView(close)
+                addView(end)
+            },
+        )
+        root.addView(
+            ScrollView(context).apply { addView(card) },
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM),
+        )
 
         titleView = title
         bodyView = body
         interruptButton = interrupt
         muteButton = mute
         endButton = end
+        if (collectJob != null || setupMessage != null) renderSession(controller.sessionState.value)
         return root
     }
 
-    override fun onShow(
-        args: Bundle?,
-        showFlags: Int,
-    ) {
-        super.onShow(args, showFlags)
-        shownAtElapsedMs = SystemClock.elapsedRealtime()
+    fun show(fromKeyguard: Boolean = false) {
+        dismiss()
         setupMessage = null
-        val locked = keyguard?.isKeyguardLocked == true || power?.isInteractive == false
+        val locked = fromKeyguard || keyguard?.isKeyguardLocked == true || keyguard?.isDeviceLocked == true || power?.isInteractive == false
         when (val result = controller.startFromAssistant(locked)) {
             is AssistantLaunchResult.Started -> {
                 if (!locked && !result.virtualDisplay && !result.assistantMode) {
                     hide()
                     return
                 }
-                startObserving()
+                awaitingReady = result.assistantMode
+                observe()
             }
 
             AssistantLaunchResult.AlreadyActive -> {
-                if (controller.settings.current.assistantRetriggerInterrupt) {
+                val state = controller.sessionState.value
+                if (!state.assistantMode) {
+                    if (!locked) openMainApp()
+                    hide()
+                    return
+                }
+                if (controller.settings.current.assistantRetriggerInterrupt && state.canInterrupt) {
                     controller.interruptCurrentOutput()
                 }
-                startObserving()
+                observe()
             }
 
             is AssistantLaunchResult.NeedsSetup -> {
@@ -229,34 +267,20 @@ class FreefallVoiceInteractionSession(
         }
     }
 
-    override fun onCloseSystemDialogs() {
-        // Waking DisplayGroup 0 from Doze for the virtual display makes DreamController broadcast
-        // ACTION_CLOSE_SYSTEM_DIALOGS right after onShow(); keep the assistant card visible during
-        // that startup wake window while still letting normal Home/system-dialog closes dismiss it.
-        val sinceShowMs = SystemClock.elapsedRealtime() - shownAtElapsedMs
-        if (sinceShowMs in 0L until STARTUP_CLOSE_DIALOGS_GRACE_MS && controller.sessionState.value.active) {
-            return
-        }
-        super.onCloseSystemDialogs()
-    }
-
-    override fun onHide() {
+    fun dismiss() {
+        awaitingReady = false
         collectJob?.cancel()
         collectJob = null
         noticeTts?.close()
         noticeTts = null
-        super.onHide()
     }
 
-    override fun onDestroy() {
-        collectJob?.cancel()
-        noticeTts?.close()
-        noticeTts = null
+    fun destroy() {
+        dismiss()
         scope.cancel()
-        super.onDestroy()
     }
 
-    private fun startObserving() {
+    fun observe() {
         collectJob?.cancel()
         collectJob =
             scope.launch {
@@ -268,9 +292,14 @@ class FreefallVoiceInteractionSession(
 
     private fun renderSession(state: SessionUiState) {
         val message = setupMessage
-        if (message != null && !state.active) {
+        if (message != null) {
             renderSetupNotice(message)
             return
+        }
+        if (state.active && state.assistantMode && state.phase == SessionPhase.CONNECTING) awaitingReady = true
+        if (awaitingReady && state.active && state.phase == SessionPhase.LISTENING && !state.micMuted && state.micIssue == null) {
+            awaitingReady = false
+            titleView?.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         }
         val suffix =
             when {
@@ -284,20 +313,21 @@ class FreefallVoiceInteractionSession(
                 state.phase == SessionPhase.CONNECTING -> "Connecting$suffix"
                 state.speaking -> "Speaking$suffix"
                 state.phase == SessionPhase.ACTING -> "Acting$suffix"
+                state.micIssue != null -> "Microphone unavailable"
+                state.phase == SessionPhase.THINKING -> "Thinking$suffix"
                 state.micMuted -> "Mic muted$suffix"
                 else -> "Listening$suffix"
             }
         bodyView?.text =
             when {
                 !state.active -> state.errorBanner ?: state.latestReply ?: state.lastResult?.summary ?: "Session ended."
+                state.micIssue != null -> state.micIssue
+                state.phase == SessionPhase.CONNECTING -> state.statusLine
                 !state.latestReply.isNullOrBlank() -> state.latestReply
                 state.statusLine.isNotBlank() -> state.statusLine
                 else -> "Speak a request for Freefall."
             }
-        val canInterrupt =
-            state.active &&
-                (state.speaking || state.phase == SessionPhase.ACTING || state.phase == SessionPhase.THINKING)
-        interruptButton?.visibility = if (canInterrupt) View.VISIBLE else View.GONE
+        interruptButton?.visibility = if (state.canInterrupt) View.VISIBLE else View.GONE
         muteButton?.visibility = if (state.active) View.VISIBLE else View.GONE
         muteButton?.text = if (state.micMuted) "Unmute" else "Mute"
         endButton?.visibility = if (state.active) View.VISIBLE else View.GONE
@@ -319,9 +349,5 @@ class FreefallVoiceInteractionSession(
                 }
             context.startActivity(intent)
         }.getOrNull()
-    }
-
-    private companion object {
-        private const val STARTUP_CLOSE_DIALOGS_GRACE_MS = 2_000L
     }
 }

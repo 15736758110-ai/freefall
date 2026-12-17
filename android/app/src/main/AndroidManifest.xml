@@ -58,6 +58,16 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".assistant.AssistantActivity"
+            android:exported="true"
+            android:permission="android.permission.BIND_VOICE_INTERACTION"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop"
+            android:taskAffinity="${applicationId}.assistant"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
             <intent-filter>
                 <action android:name="android.intent.action.ASSIST" />
                 <action android:name="android.intent.action.VOICE_ASSIST" />
@@ -69,8 +79,10 @@
             android:name=".notifications.VirtualNotificationsActivity"
             android:excludeFromRecents="true"
             android:exported="true"
+            android:permission="android.permission.DUMP"
+            android:taskAffinity="${applicationId}.notifications"
             android:launchMode="singleTop"
-            tools:ignore="ExportedActivity" />
+            />
 
         <service
             android:name=".notifications.FreefallNotificationListener"

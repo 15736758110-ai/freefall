@@ -2,6 +2,7 @@
 
 package io.github.colonelpanic8.freefall.skydive
 
+import io.github.colonelpanic8.freefall.auth.str
 import io.github.colonelpanic8.freefall.control.PortalCommand
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
@@ -24,6 +25,15 @@ class SkydiveAgentTest {
     private val agent = SkydiveAgent(peer, currentTimeMillis = { 1_000 })
     private val tap = ready("tap", """"type":"computer.click","button":"left"""")
     private val done = ready("done", """"type":"computer.hangup"""")
+
+    @Test
+    fun `post input frame needs both a newer sequence and a newer producer timestamp`() {
+        assertTrue(FrameStamp(1, 50, 0, 0).fresh)
+        assertFalse(FrameStamp(8, 120, 8, 100).fresh)
+        assertFalse(FrameStamp(9, 90, 8, 100).fresh)
+        assertFalse(FrameStamp(9, 100, 8, 100).fresh)
+        assertTrue(FrameStamp(9, 101, 8, 100).fresh)
+    }
 
     @Test
     fun `replayed IDs and older frames cannot issue a second tap`() =
@@ -156,7 +166,7 @@ class SkydiveAgentTest {
         }
 
     @Test
-    fun `soft interrupt aborts active sleep and batch remainder without blocking future batches`() =
+    fun `interrupt abandons pending inputs and queued batches and reopens on a fresh connection`() =
         runTest {
             peer.batch(
                 ready("sleep", """"type":"computer.sleep","ms":50000"""),
@@ -164,17 +174,87 @@ class SkydiveAgentTest {
             )
             val result = async { agent.run("Wait then tap") {} }
             runCurrent()
-            assertFalse(result.isCompleted)
-            agent.interruptCurrentWork()
-            runCurrent()
-            assertFalse(result.isCompleted)
-            assertEquals(emptyList<PortalCommand>(), peer.inputs)
+            val old = peer.events
             peer.batch(tap)
             peer.batch(done)
-            val ended = result.await()
-            assertEquals(SessionOutcome.COMPLETED, ended.outcome)
-            assertEquals(listOf("failed", "failed", "succeeded", "succeeded"), peer.statuses())
+            agent.sendFollowUp("Stale follow-up")
+            agent.interruptCurrentWork()
+            agent.sendFollowUp("Fresh request")
+            runCurrent()
+            assertFalse(result.isCompleted)
+            assertEquals(1, peer.reconnections)
+            assertTrue(peer.events !== old)
+            assertTrue(peer.inputs.isEmpty())
+            val followUp = peer.sent.single { it.str("type") == "input.text.append" }
+            assertEquals("Fresh request", followUp.str("text"))
+            peer.batch(ready("tooEarly", """"type":"computer.click""""))
+            peer.event("""{"type":"input.accepted","client_event_id":${followUp["event_id"]}}""")
+            peer.batch(tap)
+            peer.batch(done)
+            assertEquals(SessionOutcome.COMPLETED, result.await().outcome)
+            assertEquals(listOf("failed", "succeeded", "succeeded"), peer.statuses())
             assertEquals(1, peer.inputs.size)
+        }
+
+    @Test
+    fun `interrupt while previewing an input prevents dispatch and drops late acknowledgments`() =
+        runTest {
+            val phases = mutableListOf<SessionPhase>()
+            peer.onShowInput = { awaitCancellation() }
+            peer.batch(tap)
+            val result = async { agent.run("Tap") { phases += it.phase } }
+            runCurrent()
+            assertEquals(1, peer.visuals.size)
+            val old = peer.events
+            agent.interruptCurrentWork()
+            runCurrent()
+            old.trySend("""{"type":"input.accepted","client_event_id":"late"}""")
+            old.trySend("""{"type":"computer.label.updated","text":"Stale reply"}""")
+            runCurrent()
+            assertEquals(SessionPhase.LISTENING, phases.last())
+            assertTrue(peer.inputs.isEmpty())
+            assertTrue(peer.replies.isEmpty())
+            peer.batch(done)
+            assertEquals(SessionOutcome.COMPLETED, result.await().outcome)
+        }
+
+    @Test
+    fun `interrupt discards held modifiers even for a command already dispatched`() =
+        runTest {
+            val accepted = CompletableDeferred<Unit>()
+            peer.execute = { accepted.await() }
+            peer.batch(tap, ready("queued", """"type":"computer.text","text":"old""""))
+            val result = async { agent.run("Type") {} }
+            runCurrent()
+            agent.interruptCurrentWork()
+            runCurrent()
+            assertEquals(0, peer.reconnections)
+            accepted.complete(Unit)
+            runCurrent()
+            assertEquals(1, peer.inputs.size)
+            assertEquals(1, peer.reconnections)
+            peer.batch(ready("hold", """"type":"computer.hold","key":"shift""""))
+            runCurrent()
+            assertEquals(
+                1,
+                peer.sent
+                    .last()["held_modifiers"]
+                    ?.jsonArray
+                    ?.size,
+            )
+            agent.interruptCurrentWork()
+            runCurrent()
+            peer.batch(ready("new", """"type":"computer.text","text":"fresh""""))
+            peer.batch(done)
+            assertEquals(SessionOutcome.COMPLETED, result.await().outcome)
+            assertTrue(
+                peer.sent
+                    .last()
+                    .getValue("held_modifiers")
+                    .jsonArray
+                    .isEmpty(),
+            )
+            assertEquals(2, peer.inputs.size)
         }
 
     private fun ready(
@@ -189,7 +269,18 @@ class SkydiveAgentTest {
         override var streamProblem: String? = null
         override var visibleSinceMillis: Long? = 0L
         override var frameAfterInput = true
-        override val events = Channel<String>(Channel.UNLIMITED)
+        override var events = Channel<String>(Channel.UNLIMITED)
+        var reconnections = 0
+        var onShowInput: suspend () -> Unit = {}
+
+        override fun interrupt() = Unit
+
+        override suspend fun reconnect(): SkydiveDisplay {
+            reconnections++
+            events = Channel(Channel.UNLIMITED)
+            return connect("")
+        }
+
         val sent = mutableListOf<JsonObject>()
         val inputs = mutableListOf<PortalCommand>()
         val visuals = mutableListOf<InputVisual>()
@@ -214,6 +305,7 @@ class SkydiveAgentTest {
 
         override suspend fun showInput(visual: InputVisual) {
             visuals += visual
+            onShowInput()
         }
 
         override suspend fun draw(ink: SkydiveInk): String? {
@@ -243,9 +335,14 @@ class SkydiveAgentTest {
             y: Int,
         ) = Unit
 
-        override suspend fun perform(command: PortalCommand) {
+        override suspend fun perform(
+            command: PortalCommand,
+            current: () -> Boolean,
+        ): Boolean {
+            if (!current()) return false
             inputs += command
             execute()
+            return true
         }
 
         override suspend fun close() {

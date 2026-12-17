@@ -21,11 +21,6 @@ class ScreenWebRtcFactory(
         )
     }
 
-    internal val screenLevel = MicrophoneLevel()
-
-    @Volatile internal var screenMicrophoneFailed = false
-        private set
-
     internal val screenFactory: PeerConnectionFactory by lazy {
         initialized
         var nextBuffer = 0L
@@ -53,7 +48,7 @@ class ScreenWebRtcFactory(
         }
     }
 
-    internal val listeningScreenFactory: PeerConnectionFactory by lazy {
+    internal fun createListeningFactory(screenLevel: MicrophoneLevel): PeerConnectionFactory {
         initialized
         val microphone =
             JavaAudioDeviceModule
@@ -67,32 +62,32 @@ class ScreenWebRtcFactory(
                 .setAudioRecordErrorCallback(
                     object : JavaAudioDeviceModule.AudioRecordErrorCallback {
                         override fun onWebRtcAudioRecordInitError(message: String?) {
-                            screenMicrophoneFailed = true
+                            screenLevel.failed = true
                         }
 
                         override fun onWebRtcAudioRecordStartError(
                             code: JavaAudioDeviceModule.AudioRecordStartErrorCode?,
                             message: String?,
                         ) {
-                            screenMicrophoneFailed = true
+                            screenLevel.failed = true
                         }
 
                         override fun onWebRtcAudioRecordError(message: String?) {
-                            screenMicrophoneFailed = true
+                            screenLevel.failed = true
                         }
                     },
                 ).setAudioRecordStateCallback(
                     object : JavaAudioDeviceModule.AudioRecordStateCallback {
                         override fun onWebRtcAudioRecordStart() {
                             screenLevel.reset()
-                            screenMicrophoneFailed = false
+                            screenLevel.failed = false
                         }
 
                         override fun onWebRtcAudioRecordStop() = screenLevel.reset()
                     },
                 ).createAudioDeviceModule()
         microphone.setSpeakerMute(true)
-        try {
+        return try {
             PeerConnectionFactory
                 .builder()
                 .setAudioDeviceModule(microphone)

@@ -117,7 +117,7 @@ class SkydiveSignalingTest {
                 replies = SkydiveSignaling.Replies.IN_APP,
                 virtualDisplay = true,
                 ttsReplies = true,
-                notificationsSummary = summary,
+                notificationsSummary = { summary },
             )
         val session =
             signaling.payload("offer", "", SkydiveDisplay(720, 1600, 720, 1600), supportsPinch = true).getValue("session").jsonObject

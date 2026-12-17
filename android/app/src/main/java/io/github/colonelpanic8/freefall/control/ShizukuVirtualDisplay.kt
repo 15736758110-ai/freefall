@@ -27,9 +27,11 @@ import android.view.MotionEvent
 import android.view.Surface
 import androidx.annotation.RequiresApi
 import androidx.core.graphics.createBitmap
-import dalvik.system.PathClassLoader
 import kotlinx.serialization.json.JsonObject
+import java.io.File
 import java.lang.reflect.InvocationTargetException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Manages a headless offscreen [VirtualDisplay] owned by `com.android.shell` (UID 2000) inside the
@@ -42,85 +44,145 @@ internal class ShizukuVirtualDisplay private constructor(
     val width: Int,
     val height: Int,
     private val readerThread: HandlerThread,
-    private val reader: ImageReader,
     private val virtualDisplay: VirtualDisplay,
-    private val frameLock: Any,
     private val frameState: FrameState,
     private val inputManager: Any,
     private val powerManager: Any?,
 ) {
     private class FrameState {
-        var latestBitmap: Bitmap? = null
-        var lastCopyMs: Long = 0L
-        var frameCount: Long = 0L
-    }
+        @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
+        val lock = Object()
+        private var source: ImageReader? = null
+        private var redrawFor = 0L
+        var image: Image? = null
+        var sequence = 0L
+        var lastInputSequence = 0L
+        var lastInputNanos = 0L
+        var closed = false
 
-    val displayId: Int = virtualDisplay.display.displayId
-    private val injector = DisplayInputInjector(displayId, inputManager)
-    private var cutPhysicalPower = false
-    private var closed = false
-
-    fun prime() {
-        ensureAwake()
-        injector.sendKeyCode(KeyEvent.KEYCODE_HOME)
-    }
-
-    fun captureFrame(timeoutMillis: Long): Bitmap {
-        check(!closed) { "Virtual display is closed" }
-        ensureAwake()
-        val deadline = SystemClock.uptimeMillis() + timeoutMillis.coerceAtMost(FIRST_FRAME_TIMEOUT_MILLIS)
-        var nudgedHome = false
-        synchronized(frameLock) {
-            while (frameState.latestBitmap == null) {
-                val remaining = deadline - SystemClock.uptimeMillis()
-                if (remaining <= 0) break
-                if (!nudgedHome && remaining < FIRST_FRAME_TIMEOUT_MILLIS - HOME_NUDGE_DELAY_MILLIS) {
-                    nudgedHome = true
-                    runCatching { injector.sendKeyCode(KeyEvent.KEYCODE_HOME) }
-                }
-                @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
-                (frameLock as Object).wait(remaining.coerceAtMost(200L))
+        fun newSurface(
+            width: Int,
+            height: Int,
+            thread: HandlerThread,
+        ): Surface =
+            synchronized(lock) {
+                check(!closed)
+                image?.close()
+                image = null
+                source?.close()
+                val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
+                source = reader
+                reader.setOnImageAvailableListener(::accept, Handler(thread.looper))
+                reader.surface
             }
-            val current = frameState.latestBitmap ?: error("The virtual display produced no frames.")
-            return checkNotNull(current.copy(Bitmap.Config.ARGB_8888, false)) {
-                "Could not copy virtual display frame."
+
+        // A no-op gesture can leave a static surface with no subsequent buffer. Request one
+        // new composition without ever treating a cached frame as post-input.
+        fun needsRedraw(): Boolean =
+            synchronized(lock) {
+                val barrier = lastInputNanos
+                if (closed || barrier == 0L || redrawFor == barrier || System.nanoTime() - barrier < 350_000_000L) return false
+                if (sequence > lastInputSequence && (image?.timestamp ?: 0L) > barrier) return false
+                redrawFor = barrier
+                true
+            }
+
+        private fun accept(reader: ImageReader) {
+            synchronized(lock) {
+                if (closed || reader !== source) return
+                val latest = reader.acquireLatestImage() ?: return
+                image?.close()
+                image = latest
+                sequence++
+                lock.notifyAll()
+            }
+        }
+
+        fun close() {
+            synchronized(lock) {
+                closed = true
+                image?.close()
+                image = null
+                source?.close()
+                source = null
+                lock.notifyAll()
             }
         }
     }
 
+    val displayId: Int = virtualDisplay.display.displayId
+    private val closed = AtomicBoolean()
+    private val injector = DisplayInputInjector(displayId, inputManager, closed)
+
+    private var sharedPowerGroup = true
+
+    private fun prime(allowSharedWake: Boolean) {
+        val infoType = Class.forName("android.view.DisplayInfo")
+        val info = infoType.getDeclaredConstructor().newInstance()
+        val valid = Display::class.java.getMethod("getDisplayInfo", infoType).invoke(virtualDisplay.display, info) as Boolean
+        val group = infoType.getField("displayGroupId").getInt(info)
+        check(valid && displayId > Display.DEFAULT_DISPLAY && group >= 0) { "Android did not create a valid virtual display." }
+        // Android 17 can put an OWN_DISPLAY_GROUP display in group 0.
+        sharedPowerGroup = group == 0
+        val unlocked = Display::class.java.getField("FLAG_ALWAYS_UNLOCKED").getInt(null)
+        check(virtualDisplay.display.flags and unlocked != 0) { "Android refused an unlocked virtual display." }
+        ensureAwake(allowSharedWake)
+        check(injector.sendKeyCode(KeyEvent.KEYCODE_HOME)) { "Could not open Home on the virtual display." }
+        Log.i(TAG, "Virtual display ready id=$displayId group=$group")
+    }
+
+    fun captureFrame(
+        timeoutMillis: Long,
+        metadata: LongArray,
+    ): Bitmap {
+        ensureAwake()
+        val deadline = SystemClock.uptimeMillis() + timeoutMillis.coerceAtMost(FIRST_FRAME_TIMEOUT_MILLIS)
+        if (frameState.needsRedraw()) virtualDisplay.surface = frameState.newSurface(width, height, readerThread)
+        synchronized(frameState.lock) {
+            while (frameState.image == null && !frameState.closed) {
+                val remaining = deadline - SystemClock.uptimeMillis()
+                if (remaining <= 0) break
+                frameState.lock.wait(remaining)
+            }
+            val image = checkNotNull(frameState.image) { "The virtual display produced no frames." }
+            metadata[0] = frameState.sequence
+            metadata[1] = image.timestamp
+            metadata[2] = frameState.lastInputSequence
+            metadata[3] = frameState.lastInputNanos
+            return imageToBitmap(image, width, height)
+        }
+    }
+
+    @Synchronized
     fun runCommand(
         method: String,
         params: JsonObject,
     ) {
-        check(!closed) { "Virtual display is closed" }
         ensureAwake()
         ShizukuPrimitives.run(injector, method, params)
+        synchronized(frameState.lock) {
+            frameState.lastInputSequence = frameState.sequence
+            frameState.lastInputNanos = System.nanoTime()
+        }
     }
 
     fun close() {
-        if (closed) return
-        closed = true
-        val shouldSleep = cutPhysicalPower
-        cutPhysicalPower = false
-        runCatching { virtualDisplay.release() }
-        runCatching { reader.close() }
-        synchronized(frameLock) {
-            frameState.latestBitmap?.recycle()
-            frameState.latestBitmap = null
-        }
-        runCatching { readerThread.quitSafely() }
-        if (shouldSleep && isKeyguardLocked() != false) {
-            runCatching { sleepDefaultDisplay(powerManager) }
-                .onFailure { Log.w(TAG, "Could not return physical display to sleep", it) }
-        }
+        if (!closed.compareAndSet(false, true)) return
+        frameState.close()
+        runCatching { virtualDisplay.release() }.onFailure { Log.w(TAG, "Virtual display release failed", it) }
+        readerThread.quitSafely()
     }
 
-    private fun ensureAwake() {
-        val interactive = isDisplayInteractive(powerManager, displayId, virtualDisplay.display)
-        if (interactive) return
+    private fun ensureAwake(allowSharedWake: Boolean = false) {
+        check(!closed.get() && !Thread.currentThread().isInterrupted) { "Virtual display is closed" }
+        if (isDisplayInteractive(powerManager, displayId, virtualDisplay.display)) return
+        check(!sharedPowerGroup || allowSharedWake) { "The virtual display shares the phone’s power state. Wake the phone and try again." }
+        checkNotNull(powerManager) { "This Android build cannot wake the virtual display independently." }
         wakeDisplay(powerManager, displayId)
-        if (setPhysicalDisplayPowerMode(POWER_MODE_OFF)) {
-            cutPhysicalPower = true
+        val deadline = SystemClock.uptimeMillis() + WAKE_TIMEOUT_MILLIS
+        while (!isDisplayInteractive(powerManager, displayId, virtualDisplay.display)) {
+            check(!closed.get() && SystemClock.uptimeMillis() < deadline) { "The virtual display did not wake." }
+            Thread.sleep(25)
         }
     }
 
@@ -141,6 +203,7 @@ internal class ShizukuVirtualDisplay private constructor(
     private class DisplayInputInjector(
         private val displayId: Int,
         private val inputManager: Any,
+        private val closed: AtomicBoolean,
     ) : ShizukuPrimitives.InputInjector {
         private val setDisplayIdMethod = InputEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
         private val injectMethod =
@@ -154,7 +217,7 @@ internal class ShizukuVirtualDisplay private constructor(
             when (action) {
                 1 -> sendKeyCode(KeyEvent.KEYCODE_BACK)
                 2 -> sendKeyCode(KeyEvent.KEYCODE_HOME)
-                4, 8 -> launchVirtualNotifications(displayId) || sendKeyCode(KeyEvent.KEYCODE_NOTIFICATION)
+                4, 8 -> launchVirtualNotifications(displayId)
                 else -> false
             }
 
@@ -193,8 +256,9 @@ internal class ShizukuVirtualDisplay private constructor(
 
         private fun inject(event: InputEvent): Boolean =
             try {
+                check(!closed.get() && !Thread.currentThread().isInterrupted) { "Virtual input was cancelled." }
                 setDisplayIdMethod.invoke(event, displayId)
-                injectMethod.invoke(inputManager, event, INJECT_MODE_WAIT_FOR_FINISH) as Boolean
+                injectMethod.invoke(inputManager, event, INJECT_MODE_WAIT_FOR_RESULT) as Boolean
             } catch (error: InvocationTargetException) {
                 throw error.targetException
             }
@@ -206,11 +270,9 @@ internal class ShizukuVirtualDisplay private constructor(
         private const val FREEFALL_RELEASE_PACKAGE = "io.github.colonelpanic8.freefall"
         private const val FREEFALL_DEBUG_PACKAGE = "io.github.colonelpanic8.freefall.debug"
         private const val NOTIFICATIONS_ACTIVITY = "io.github.colonelpanic8.freefall.notifications.VirtualNotificationsActivity"
-        private const val INJECT_MODE_WAIT_FOR_FINISH = 2
-        private const val POWER_MODE_OFF = 0
-        private const val MIN_COPY_INTERVAL_MS = 80L
+        private const val INJECT_MODE_WAIT_FOR_RESULT = 1
         private const val FIRST_FRAME_TIMEOUT_MILLIS = 4_000L
-        private const val HOME_NUDGE_DELAY_MILLIS = 600L
+        private const val WAKE_TIMEOUT_MILLIS = 1_500L
 
         private val VIRTUAL_DISPLAY_FLAG_NAMES =
             listOf(
@@ -222,6 +284,8 @@ internal class ShizukuVirtualDisplay private constructor(
                 "VIRTUAL_DISPLAY_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS",
                 "VIRTUAL_DISPLAY_FLAG_TRUSTED",
                 "VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP",
+                "VIRTUAL_DISPLAY_FLAG_OWN_FOCUS",
+                "VIRTUAL_DISPLAY_FLAG_STEAL_TOP_FOCUS_DISABLED",
                 "VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED",
                 "VIRTUAL_DISPLAY_FLAG_TOUCH_FEEDBACK_DISABLED",
             )
@@ -230,61 +294,34 @@ internal class ShizukuVirtualDisplay private constructor(
             width: Int,
             height: Int,
             densityDpi: Int,
+            allowSharedWake: Boolean,
         ): ShizukuVirtualDisplay {
             require(width in 320..2400 && height in 320..2400) { "Invalid virtual display dimensions" }
             require(densityDpi in 120..640) { "Invalid virtual display density" }
 
-            val frameLock = Any()
             val frameState = FrameState()
-            val readerThread = HandlerThread("freefall-virtual-display").apply { start() }
-            val readerHandler = Handler(readerThread.looper)
-            val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
-
-            reader.setOnImageAvailableListener({ availableReader ->
-                val image = availableReader.acquireLatestImage() ?: return@setOnImageAvailableListener
-                try {
-                    val now = SystemClock.uptimeMillis()
-                    synchronized(frameLock) {
-                        frameState.frameCount++
-                        if (frameState.latestBitmap == null || now - frameState.lastCopyMs >= MIN_COPY_INTERVAL_MS) {
-                            val bitmap = imageToBitmap(image, width, height)
-                            frameState.latestBitmap?.recycle()
-                            frameState.latestBitmap = bitmap
-                            frameState.lastCopyMs = now
-                            @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
-                            (frameLock as Object).notifyAll()
-                        }
-                    }
-                } catch (error: Throwable) {
-                    Log.w(TAG, "Failed to copy virtual display frame", error)
-                } finally {
-                    image.close()
-                }
-            }, readerHandler)
-
+            val readerThread = HandlerThread("freefall-virtual-display")
+            var opened: VirtualDisplay? = null
             return try {
-                val flags = collectFlags()
-                val virtualDisplay = createVirtualDisplay(width, height, densityDpi, reader.surface, flags)
+                readerThread.start()
+                val surface = frameState.newSurface(width, height, readerThread)
+                val virtualDisplay = createVirtualDisplay(width, height, densityDpi, surface, collectFlags())
+                opened = virtualDisplay
                 val inputManager = obtainInputManager()
                 val powerManager = runCatching { obtainPowerManager() }.getOrNull()
                 ShizukuVirtualDisplay(
                     width = width,
                     height = height,
                     readerThread = readerThread,
-                    reader = reader,
                     virtualDisplay = virtualDisplay,
-                    frameLock = frameLock,
                     frameState = frameState,
                     inputManager = inputManager,
                     powerManager = powerManager,
-                ).apply { prime() }
+                ).apply { prime(allowSharedWake) }
             } catch (error: Throwable) {
-                runCatching { reader.close() }
-                synchronized(frameLock) {
-                    frameState.latestBitmap?.recycle()
-                    frameState.latestBitmap = null
-                }
-                runCatching { readerThread.quitSafely() }
+                frameState.close()
+                runCatching { opened?.release() }.onFailure(error::addSuppressed)
+                runCatching { readerThread.quitSafely() }.onFailure(error::addSuppressed)
                 if (error is SecurityException) {
                     throw IllegalStateException(
                         "This Android build does not allow Shizuku to create an unlocked virtual display.",
@@ -302,7 +339,7 @@ internal class ShizukuVirtualDisplay private constructor(
                     val field = DisplayManager::class.java.getDeclaredField(name)
                     field.isAccessible = true
                     combined = combined or field.getInt(null)
-                }
+                }.getOrNull()
             }
             return combined
         }
@@ -354,15 +391,6 @@ internal class ShizukuVirtualDisplay private constructor(
             return stub.getMethod("asInterface", IBinder::class.java).invoke(null, binder)!!
         }
 
-        private fun isKeyguardLocked(): Boolean? =
-            runCatching {
-                val serviceManager = Class.forName("android.os.ServiceManager")
-                val binder = serviceManager.getMethod("getService", String::class.java).invoke(null, "window") as IBinder
-                val stub = Class.forName("android.view.IWindowManager\$Stub")
-                val windowManager = stub.getMethod("asInterface", IBinder::class.java).invoke(null, binder)!!
-                windowManager.javaClass.getMethod("isKeyguardLocked").invoke(windowManager) as Boolean
-            }.getOrNull()
-
         private fun isDisplayInteractive(
             powerManager: Any?,
             displayId: Int,
@@ -382,94 +410,19 @@ internal class ShizukuVirtualDisplay private constructor(
         }
 
         private fun wakeDisplay(
-            powerManager: Any?,
+            powerManager: Any,
             displayId: Int,
         ) {
-            if (powerManager == null) return
-            val now = SystemClock.uptimeMillis()
-            val woken =
-                runCatching {
-                    powerManager
-                        .javaClass
-                        .getMethod(
-                            "wakeUpWithDisplayId",
-                            Long::class.javaPrimitiveType,
-                            Int::class.javaPrimitiveType,
-                            String::class.java,
-                            String::class.java,
-                            Int::class.javaPrimitiveType,
-                        ).invoke(powerManager, now, 0, "freefall-virtual", SHELL_PACKAGE, displayId)
-                    true
-                }.getOrDefault(false)
-            if (!woken) {
-                runCatching {
-                    powerManager
-                        .javaClass
-                        .getMethod(
-                            "wakeUp",
-                            Long::class.javaPrimitiveType,
-                            Int::class.javaPrimitiveType,
-                            String::class.java,
-                            String::class.java,
-                        ).invoke(powerManager, now, 0, "freefall-virtual", SHELL_PACKAGE)
-                }
-            }
+            powerManager.javaClass
+                .getMethod(
+                    "wakeUpWithDisplayId",
+                    Long::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
+                    String::class.java,
+                    String::class.java,
+                    Int::class.javaPrimitiveType,
+                ).invoke(powerManager, SystemClock.uptimeMillis(), 0, "freefall-virtual", SHELL_PACKAGE, displayId)
         }
-
-        private fun sleepDefaultDisplay(powerManager: Any?) {
-            if (powerManager == null) return
-            val now = SystemClock.uptimeMillis()
-            val slept =
-                runCatching {
-                    powerManager
-                        .javaClass
-                        .getMethod(
-                            "goToSleepWithDisplayId",
-                            Int::class.javaPrimitiveType,
-                            Long::class.javaPrimitiveType,
-                            Int::class.javaPrimitiveType,
-                            Int::class.javaPrimitiveType,
-                        ).invoke(powerManager, Display.DEFAULT_DISPLAY, now, 0, 0)
-                    true
-                }.getOrDefault(false)
-            if (!slept) {
-                runCatching {
-                    powerManager
-                        .javaClass
-                        .getMethod(
-                            "goToSleep",
-                            Long::class.javaPrimitiveType,
-                            Int::class.javaPrimitiveType,
-                            Int::class.javaPrimitiveType,
-                        ).invoke(powerManager, now, 0, 0)
-                }
-            }
-        }
-
-        private fun setPhysicalDisplayPowerMode(mode: Int): Boolean =
-            runCatching {
-                val cl = PathClassLoader("/system/framework/services.jar", ClassLoader.getSystemClassLoader())
-                val dc = cl.loadClass("com.android.server.display.DisplayControl")
-                val loadLib = Runtime::class.java.getDeclaredMethod("loadLibrary0", Class::class.java, String::class.java)
-                loadLib.isAccessible = true
-                loadLib.invoke(Runtime.getRuntime(), dc, "android_servers")
-                val ids = dc.getMethod("getPhysicalDisplayIds").invoke(null) as LongArray
-                if (ids.isEmpty()) return false
-                val getToken = dc.getMethod("getPhysicalDisplayToken", Long::class.javaPrimitiveType)
-                val sc = Class.forName("android.view.SurfaceControl")
-                val setMode = sc.getMethod("setDisplayPowerMode", IBinder::class.java, Int::class.javaPrimitiveType)
-                var changed = false
-                for (id in ids) {
-                    val token = runCatching { getToken.invoke(null, id) as? IBinder }.getOrNull() ?: continue
-                    runCatching {
-                        setMode.invoke(null, token, mode)
-                        changed = true
-                    }
-                }
-                changed
-            }.onFailure {
-                Log.w(TAG, "Could not set physical display power mode=$mode", it)
-            }.getOrDefault(false)
 
         private fun launchVirtualNotifications(displayId: Int): Boolean {
             val loaderDesc =
@@ -491,11 +444,12 @@ internal class ShizukuVirtualDisplay private constructor(
                         displayId.toString(),
                         "-n",
                         "$pkg/$NOTIFICATIONS_ACTIVITY",
-                    ).redirectErrorStream(true).start()
-                val output = process.inputStream.bufferedReader().readText()
-                val ok = process.waitFor() == 0 && !output.contains("Error:")
-                if (!ok) Log.w(TAG, "am start notifications failed: $output")
-                ok
+                    ).redirectErrorStream(true).redirectOutput(File("/dev/null")).start()
+                try {
+                    process.waitFor(3, TimeUnit.SECONDS) && process.exitValue() == 0
+                } finally {
+                    if (process.isAlive) process.destroyForcibly()
+                }
             }.onFailure {
                 Log.w(TAG, "Could not launch VirtualNotificationsActivity on display $displayId", it)
             }.getOrDefault(false)
@@ -507,7 +461,7 @@ internal class ShizukuVirtualDisplay private constructor(
             height: Int,
         ): Bitmap {
             val plane = image.planes[0]
-            val buffer = plane.buffer
+            val buffer = plane.buffer.duplicate().apply { rewind() }
             val pixelStride = plane.pixelStride
             val rowStride = plane.rowStride
             val rowPadding = rowStride - pixelStride * width

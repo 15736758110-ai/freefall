@@ -7,9 +7,14 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.media.AudioManager
+import android.media.MediaRecorder
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.util.Log
 import android.widget.Toast
 import androidx.core.graphics.createBitmap
 import io.github.colonelpanic8.freefall.control.CaptureRejected
@@ -27,6 +32,7 @@ import io.github.colonelpanic8.freefall.skydive.overlay.SkydiveInkOverlay
 import io.github.colonelpanic8.freefall.skydive.overlay.overlayPermissionGranted
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -36,10 +42,14 @@ import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.webrtc.JavaI420Buffer
+import org.webrtc.PeerConnectionFactory
 import org.webrtc.VideoFrame
 import org.webrtc.YuvHelper
+import java.io.IOException
 import java.nio.ByteBuffer
 import kotlin.math.hypot
 
@@ -67,7 +77,8 @@ internal class ScreenRoute(
 internal class AndroidSkydiveSession(
     context: Context,
     private val factory: ScreenWebRtcFactory,
-    private val signaler: SkydiveSignaler,
+    private val signaler: SkydiveSignaling,
+    private val budget: StartupBudget,
     private val routes: List<ScreenRoute>,
     private val settings: FreefallSettings,
     private val backgroundSince: StateFlow<Long?> = MutableStateFlow(0L),
@@ -77,6 +88,8 @@ internal class AndroidSkydiveSession(
     private val onOpenApp: (openSettings: Boolean) -> Unit = {},
     private val onEndRequested: () -> Unit = {},
     private val onMuteChanged: (Boolean) -> Unit = {},
+    private val onBargeIn: () -> Unit = {},
+    private val onMicrophoneIssue: (String?) -> Unit = {},
     private val onSpeakingChanged: (Boolean) -> Unit = {},
     private val onPreviewFrame: (VirtualPreviewFrame?) -> Unit = {},
 ) : SkydiveSession {
@@ -92,22 +105,37 @@ internal class AndroidSkydiveSession(
     @Volatile private var detail: ScreenDetail? = null
     private lateinit var route: ScreenRoute
     private lateinit var display: SkydiveDisplay
-    private lateinit var peer: SkydivePeer
+
+    @Volatile private lateinit var peer: SkydivePeer
+
+    @Volatile private var connecting = true
     private var announceListening = false
     private var serviceLabel: String? = null
     private var lastActionLabel: String? = null
     private var activeTone = HudTone.LISTENING
-    private val level = { factory.screenLevel.level }
+    private val screenLevel = MicrophoneLevel()
+    private val level = { screenLevel.level }
+    private var listeningFactory: PeerConnectionFactory? = null
+    private val audio = checkNotNull(app.getSystemService(AudioManager::class.java))
+    private val main = Handler(Looper.getMainLooper())
+    private val inputs = Mutex()
+    private val bargeInDetector = BargeInDetector()
+    private val tts = FreefallTts(app, ::onTtsSpeakingChanged)
+
+    @Volatile private var stopped = false
 
     @Volatile private var userMuted = false
 
     @Volatile private var ttsSpeaking = false
-
-    @Volatile private var ttsBargeInActive = false
-
-    @Volatile private var ttsSpeakerBargeIn = false
-    private val bargeInDetector = BargeInDetector()
-    private val tts = FreefallTts(app, ::onTtsSpeakingChanged)
+    private var bargeThreshold: Double? = null
+    private val checkRoute =
+        object : Runnable {
+            override fun run() {
+                if (!ttsSpeaking || stopped) return
+                refreshBargeIn()
+                main.postDelayed(this, 150L)
+            }
+        }
 
     @Volatile override var streamProblem: String? = null
         private set
@@ -121,11 +149,9 @@ internal class AndroidSkydiveSession(
         get() =
             when {
                 userMuted -> "Microphone muted"
-                else -> silent ?: microphone() ?: "The microphone could not start.".takeIf { factory.screenMicrophoneFailed }
+                else -> silent ?: microphone() ?: "The microphone could not start.".takeIf { screenLevel.failed }
             }
     override val events get() = peer.events
-
-    val isMicrophoneMuted: Boolean get() = userMuted || microphoneProblem != null
 
     @Volatile private var cursor: ScreenPoint? = null
 
@@ -144,7 +170,7 @@ internal class AndroidSkydiveSession(
     @Volatile private var inputGeneration = 0L
 
     @Volatile private var sentGeneration = -1L
-    override val frameAfterInput get() = sentGeneration == inputGeneration
+    override val frameAfterInput get() = sentGeneration == inputGeneration && inputGeneration % 2L == 0L
 
     private val hudActions =
         object : HudActions {
@@ -177,73 +203,72 @@ internal class AndroidSkydiveSession(
         }
 
     fun toggleMute() {
-        if (silent != null) return
+        if (stopped || silent != null) return
         userMuted = !userMuted
-        val active = microphoneProblem == null && (isVirtual || backgroundSince.value != null)
-        if (!active) bargeInDetector.disarm()
-        if (::peer.isInitialized) peer.listen(active && (!ttsSpeaking || ttsBargeInActive))
-        onMuteChanged(!active)
+        refreshBargeIn()
+        onMuteChanged(microphoneProblem != null)
         if (!isVirtual && Build.VERSION.SDK_INT >= 26 && backgroundSince.value != null) {
-            updateHud(listening = active)
+            updateHud(listening = microphoneProblem == null)
         }
     }
 
-    fun interrupt() {
-        bargeInDetector.disarm()
-        ttsBargeInActive = false
-        ttsSpeakerBargeIn = false
+    override fun interrupt() {
+        connecting = true
         tts.stop()
-        if (silent == null && userMuted) {
-            userMuted = false
-        }
-        val active = microphoneProblem == null && (isVirtual || backgroundSince.value != null)
-        if (::peer.isInitialized) peer.listen(active)
-        onMuteChanged(!active)
-        if (!isVirtual && Build.VERSION.SDK_INT >= 26 && backgroundSince.value != null) {
-            updateHud(listening = active)
-        }
+        syncMicrophone()
+    }
+
+    fun deactivate() {
+        if (stopped) return
+        stopped = true
+        main.removeCallbacks(checkRoute)
+        bargeInDetector.disarm()
+        screenLevel.onRmsSample = null
+        tts.close()
+        syncMicrophone()
+    }
+
+    private fun syncMicrophone() {
+        if (!::peer.isInitialized || !peer.connected) return
+        val authorized = !connecting && !stopped && microphoneProblem == null && (isVirtual || backgroundSince.value != null)
+        peer.listen(authorized && (!ttsSpeaking || bargeThreshold != null))
     }
 
     private fun onTtsSpeakingChanged(speaking: Boolean) {
+        main.removeCallbacks(checkRoute)
         ttsSpeaking = speaking
+        bargeInDetector.disarm()
+        bargeThreshold = null
         onSpeakingChanged(speaking)
-        val canListen = microphoneProblem == null && (isVirtual || backgroundSince.value != null)
-        if (speaking && ttsBargeInActive && canListen) {
-            val threshold =
-                if (ttsSpeakerBargeIn) {
-                    BargeInDetector.SPEAKER_THRESHOLD_RMS
-                } else {
-                    BargeInDetector.HEADPHONES_THRESHOLD_RMS
-                }
-            bargeInDetector.arm(thresholdRms = threshold) {
-                tts.stop()
+        if (speaking && forceTts) checkRoute.run() else syncMicrophone()
+    }
+
+    private fun refreshBargeIn() {
+        val mode = settings.current.bargeInMode
+        val threshold =
+            when {
+                stopped || !forceTts || !ttsSpeaking || microphoneProblem != null || mode == BargeInMode.OFF -> null
+                audio.privateRoute(tts.attributes) -> BargeInDetector.HEADPHONES_THRESHOLD_RMS
+                mode == BargeInMode.ALWAYS -> BargeInDetector.SPEAKER_THRESHOLD_RMS
+                else -> null
             }
-            if (::peer.isInitialized) peer.listen(true)
-        } else {
+        if (threshold != bargeThreshold) {
+            bargeThreshold = threshold
             bargeInDetector.disarm()
-            if (!speaking) {
-                ttsBargeInActive = false
-                ttsSpeakerBargeIn = false
-            }
-            if (::peer.isInitialized) {
-                peer.listen(!ttsSpeaking && canListen)
+            if (threshold != null) {
+                val id = tts.activeId
+                bargeInDetector.arm(thresholdRms = threshold) {
+                    main.post {
+                        if (!stopped && !userMuted && tts.activeId == id && bargeThreshold == threshold) onBargeIn()
+                    }
+                }
             }
         }
+        syncMicrophone()
     }
 
     private fun speakIfEnabled(text: String) {
-        if (!shouldSpeakReply()) return
-        val privateOutput = hasPrivateAudioOutput(app)
-        val allowBargeIn =
-            when (settings.current.bargeInMode) {
-                BargeInMode.OFF -> false
-                BargeInMode.HEADPHONES -> privateOutput
-                BargeInMode.ALWAYS -> true
-            }
-        val speakerBargeIn = allowBargeIn && !privateOutput
-        ttsBargeInActive = allowBargeIn
-        ttsSpeakerBargeIn = speakerBargeIn
-        tts.speak(text, useVoiceCommunicationUsage = speakerBargeIn)
+        if (!connecting && !stopped && shouldSpeakReply()) tts.speak(text)
     }
 
     private fun shouldSpeakReply(): Boolean =
@@ -266,6 +291,7 @@ internal class AndroidSkydiveSession(
     }
 
     private fun checkScreen(allowLocked: Boolean = isVirtual) {
+        if (stopped) throw SkydiveFailure("Freefall has stopped.")
         unavailable()?.let { throw SkydiveFailure(it) }
         if (!allowLocked && (keyguard.isKeyguardLocked || !power.isInteractive)) {
             throw SkydiveFailure("Unlock the phone before using Freefall.")
@@ -276,49 +302,134 @@ internal class AndroidSkydiveSession(
         withContext(Dispatchers.Default) {
             val anyVirtual = routes.any { it.virtualDisplay }
             checkScreen(allowLocked = anyVirtual)
-            val problems = mutableListOf<String>()
-            if (!anyVirtual) backgroundSince.filterNotNull().first()
-            for (candidate in routes) {
-                val problem = candidate.problem()
-                if (problem != null) {
-                    problems += "${candidate.name}: $problem"
-                    continue
-                }
-                if (!candidate.virtualDisplay) {
-                    checkScreen(allowLocked = false)
-                    backgroundSince.filterNotNull().first()
-                }
-                var prepared = false
-                try {
-                    candidate.prepare()
-                    prepared = true
-                    candidate.capture().use { display = it.display }
-                    candidate.report(null)
-                    route = candidate
-                    break
-                } catch (error: CancellationException) {
-                    if (prepared) runCatching { candidate.release() }
-                    throw error
-                } catch (error: CaptureRejected) {
-                    if (prepared) runCatching { candidate.release() }
-                    if (error.secure) throw SkydiveFailure("The current app protects its screen from capture.")
-                    problems += "${candidate.name} refused screen capture."
-                } catch (error: Exception) {
-                    if (prepared) runCatching { candidate.release() }
-                    val detail = error.message?.takeIf { it.isNotBlank() } ?: "Screen capture failed."
-                    candidate.report(detail)
-                    problems += "${candidate.name}: $detail"
+            budget.run("Starting screen control", 10_000L) { prepareScreen(anyVirtual) }
+            checkScreen()
+            silent = microphone()
+            if (goal.isBlank() || forceTts) silent?.let { throw SkydiveFailure(it) }
+            if (silent == null) {
+                screenLevel.onRmsSample = bargeInDetector::observeRms
+                listeningFactory = factory.createListeningFactory(screenLevel)
+            }
+            negotiate(goal)
+        }
+
+    override suspend fun reconnect(): SkydiveDisplay {
+        hideOverlays()
+        onMicrophoneIssue(null)
+        frameFor = null
+        sentGeneration = -1L
+        cursor = null
+        streamProblem = null
+        microphoneIssue = null
+        lastActionLabel = null
+        activeTone = HudTone.LISTENING
+        return withContext(Dispatchers.Default) {
+            budget.run("Closing the previous connection", 4_000L) {
+                peer.close()
+            }
+            checkScreen()
+            screenLevel.reset()
+            negotiate("")
+        }
+    }
+
+    private suspend fun negotiate(goal: String): SkydiveDisplay {
+        val rtcFactory = listeningFactory ?: factory.screenFactory
+        try {
+            StartupNetwork(app).use { network ->
+                retryUnsentOffer {
+                    val ready = budget.run("Waiting for the network", 6_000L) { network.awaitReady() }
+                    checkScreen()
+                    val candidate = SkydivePeer(rtcFactory)
+                    peer = candidate
+                    try {
+                        val signaling =
+                            SkydiveSignaler { offer, text, size, pinch ->
+                                signaler.answerWhenReady(offer, text, size, pinch) {
+                                    checkScreen()
+                                    network.checkCurrent(ready)
+                                }
+                            }
+                        candidate.connect(signaling, goal, display, route.supportsPinch, budget)
+                    } catch (error: OfferNotSent) {
+                        candidate.close()
+                        throw error
+                    }
                 }
             }
-            if (!::route.isInitialized) throw SkydiveFailure("Freefall could not read the screen. ${problems.joinToString(" ")}")
-            silent = microphone()
-            if (goal.isBlank()) silent?.let { throw SkydiveFailure("$it Type a request to start Freefall.") }
-            peer = SkydivePeer(if (silent == null) factory.listeningScreenFactory else factory.screenFactory)
-            if (silent == null) factory.screenLevel.onRmsSample = bargeInDetector::observeRms
-            peer.connect(signaler, goal, display, route.supportsPinch)
-            announceListening = goal.isBlank()
-            display
+        } catch (_: IOException) {
+            throw SkydiveFailure("Could not reach Skydive. Check your network or VPN and try again.")
         }
+        checkScreen()
+        if (!peer.connected) throw SkydiveDisconnected()
+        connecting = false
+        if (silent == null && (goal.isBlank() || forceTts)) {
+            budget.run("Starting the microphone", 3_000L) { awaitMicrophone() }
+        }
+        announceListening = goal.isBlank()
+        return display
+    }
+
+    private suspend fun prepareScreen(virtual: Boolean) {
+        val problems = mutableListOf<String>()
+        if (!virtual) backgroundSince.filterNotNull().first()
+        for (candidate in routes) {
+            val problem = candidate.problem()
+            if (problem != null) {
+                problems += "${candidate.name}: $problem"
+                continue
+            }
+            if (!candidate.virtualDisplay) {
+                checkScreen(allowLocked = false)
+                backgroundSince.filterNotNull().first()
+            }
+            try {
+                candidate.prepare()
+                candidate.capture().use { display = it.display }
+                currentCoroutineContext().ensureActive()
+                candidate.report(null)
+                route = candidate
+                return
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: CaptureRejected) {
+                if (error.secure) throw SkydiveFailure("The current app protects its screen from capture.")
+                problems += "${candidate.name} refused screen capture."
+            } catch (error: Exception) {
+                val detail = error.message?.takeIf { it.isNotBlank() } ?: "Screen capture failed."
+                candidate.report(detail)
+                problems += "${candidate.name}: $detail"
+            } finally {
+                if (!::route.isInitialized) withContext(NonCancellable) { runCatching { candidate.release() } }
+            }
+        }
+        throw SkydiveFailure("Freefall could not read the screen. ${problems.joinToString(" ")}")
+    }
+
+    private suspend fun awaitMicrophone() {
+        val before = screenLevel.sampleCount
+        withContext(Dispatchers.Main.immediate) { syncMicrophone() }
+        while (!userMuted && screenLevel.sampleCount == before) {
+            microphoneProblem?.let { throw SkydiveFailure(it) }
+            delay(20)
+        }
+        if (!userMuted) {
+            recordingProblem()?.let { throw SkydiveFailure(it) }
+            budget.mark("First microphone buffer received")
+        }
+    }
+
+    private fun recordingProblem(): String? {
+        if (audio.isMicrophoneMute) return "Android has disabled microphone access."
+        if (Build.VERSION.SDK_INT >= 29) {
+            val captures =
+                audio.activeRecordingConfigurations.filter {
+                    it.clientAudioSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION
+                }
+            if (captures.isNotEmpty() && captures.all { it.isClientSilenced }) return "Android is silencing Freefall's microphone."
+        }
+        return null
+    }
 
     override suspend fun stream(): Unit =
         withContext(Dispatchers.Default) {
@@ -373,7 +484,14 @@ internal class AndroidSkydiveSession(
                         checkScreen()
                         if (it.display != display) throw SkydiveFailure("The display size changed. Start a new Freefall session.")
                         val currentToken = if (isVirtual) virtualSince else backgroundSince.value
-                        if (currentToken == background && inputGeneration == generation) {
+                        if (currentToken == background && inputGeneration == generation && generation % 2L == 0L) {
+                            val stamp = it.stamp
+                            if (stamp != null && !stamp.fresh) {
+                                if (System.nanoTime() - stamp.lastInputNanos > 4_000_000_000L) {
+                                    throw SkydiveFailure("The virtual display did not update after input. Restart the session.")
+                                }
+                                return@use
+                            }
                             detail = video.send(it.bitmap, cursor, peer)
                             sentGeneration = generation
                             if (isVirtual) {
@@ -416,21 +534,22 @@ internal class AndroidSkydiveSession(
         if (resuming || now >= sampleAt) {
             sampleAt = now + 2_000
             peer.sampleMedia()
-            microphoneIssue = microphoneProblem
+            microphoneIssue = microphoneProblem ?: if (!ttsSpeaking) recordingProblem() else null
         }
         val problem = microphoneIssue
         val changed = resuming || previousIssue != problem
         if (changed) warnAfter = now + 5_000
         val stats = peer.mediaStats?.takeIf { now >= warnAfter }
-        val warning = stats?.problem(problem == null, factory.screenLevel.hasSignal)
+        val warning = stats?.problem(problem == null, screenLevel.hasSignal)
         if (!changed && streamProblem == warning) return
         withContext(Dispatchers.Main.immediate) {
             val currentToken = if (isVirtual) virtualSince else backgroundSince.value
             if (currentToken != background) return@withContext
             frameFor = background
             streamProblem = warning
-            peer.listen(problem == null && (!ttsSpeaking || ttsBargeInActive))
-            onMuteChanged(problem != null)
+            syncMicrophone()
+            onMuteChanged(microphoneProblem != null)
+            onMicrophoneIssue(if (userMuted) null else problem ?: warning)
             val shown = if (isVirtual) false else updateHud(listening = problem == null)
             if (announceListening && (!shown || problem != null) && !isVirtual) {
                 val cue = problem ?: "Freefall is listening. Read replies in Freefall or its notification."
@@ -501,8 +620,8 @@ internal class AndroidSkydiveSession(
 
     override suspend fun showReply(text: String?) {
         val clean = text?.trim()?.takeIf { it.isNotEmpty() } ?: return
-        speakIfEnabled(clean)
         withContext(Dispatchers.Main.immediate) {
+            speakIfEnabled(clean)
             if (Build.VERSION.SDK_INT >= 26 && overlayProblem == null) {
                 ensureHudOverlay()?.showReplyPeek(clean)
             }
@@ -510,8 +629,8 @@ internal class AndroidSkydiveSession(
     }
 
     override suspend fun showStopReason(reason: String) {
-        speakIfEnabled(reason)
         withContext(Dispatchers.Main.immediate) {
+            speakIfEnabled(reason)
             if (backgroundSince.value == null) return@withContext
             if (Build.VERSION.SDK_INT >= 26 && overlayPermissionGranted(app)) {
                 inkOverlay?.close()
@@ -597,7 +716,10 @@ internal class AndroidSkydiveSession(
         cursor = ScreenPoint(x, y)
     }
 
-    override suspend fun perform(command: PortalCommand) {
+    override suspend fun perform(
+        command: PortalCommand,
+        current: () -> Boolean,
+    ): Boolean {
         checkScreen()
         if (!peer.connected) throw SkydiveDisconnected()
         if (command.method == "keyboard/input" || command.method == "keyboard/key") {
@@ -610,8 +732,18 @@ internal class AndroidSkydiveSession(
             }
         }
         try {
-            route.transport.command(command)
-            inputGeneration++
+            return inputs.withLock {
+                checkScreen()
+                if (!current() || connecting) return@withLock false
+                if (!peer.connected) throw SkydiveDisconnected()
+                inputGeneration++
+                try {
+                    route.transport.command(command)
+                    true
+                } finally {
+                    inputGeneration++
+                }
+            }
         } finally {
             withContext(Dispatchers.Main.immediate) {
                 activeTone = HudTone.LISTENING
@@ -624,15 +756,17 @@ internal class AndroidSkydiveSession(
 
     override suspend fun close() {
         onPreviewFrame(null)
-        bargeInDetector.disarm()
-        factory.screenLevel.onRmsSample = null
-        tts.close()
         withContext(Dispatchers.Main.immediate) {
+            deactivate()
             hideOverlays(keepBanner = keepBannerOnClose)
         }
-        withContext(Dispatchers.Default) {
-            if (::peer.isInitialized) peer.close()
-            if (::route.isInitialized) runCatching { route.release() }
+        if (::route.isInitialized) runCatching { route.release() }
+        withContext(Dispatchers.IO) {
+            try {
+                if (::peer.isInitialized) peer.close()
+            } finally {
+                listeningFactory?.dispose()
+            }
         }
     }
 

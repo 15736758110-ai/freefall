@@ -162,13 +162,16 @@ class ShizukuControlHostTest {
                 )
             bridge.onBind = { host.onHelperConnected(fake) }
 
-            assertEquals(7, host.openVirtualDisplay(720, 1600, 320))
+            val display = host.VirtualControl(42L)
+            display.open()
+            assertEquals(7, display.displayId)
             assertEquals(Triple(720, 1600, 320), fake.openedVirtualDisplay)
 
-            host.asVirtualTransport().command(ScreenPrimitives.tap(ScreenPoint(120, 240)))
+            display.command(ScreenPrimitives.tap(ScreenPoint(120, 240)))
             assertEquals(listOf("tap"), fake.virtualCommands)
 
-            host.closeVirtualDisplay()
+            display.close()
+            assertEquals(listOf(42L, 42L, 42L), fake.leases)
             assertEquals(1, fake.closeVirtualDisplayCalls)
         }
 
@@ -302,6 +305,7 @@ class ShizukuControlHostTest {
         var openedVirtualDisplay: Triple<Int, Int, Int>? = null
         var closeVirtualDisplayCalls = 0
         val virtualCommands = mutableListOf<String>()
+        val leases = mutableListOf<Long>()
 
         override fun asBinder(): IBinder? = null
 
@@ -319,30 +323,38 @@ class ShizukuControlHostTest {
         ): Bitmap? = null
 
         override fun openVirtualDisplay(
+            leaseId: Long,
             width: Int,
             height: Int,
             densityDpi: Int,
+            allowSharedWake: Boolean,
             timeoutMillis: Long,
         ): Int {
+            leases += leaseId
             openedVirtualDisplay = Triple(width, height, densityDpi)
             return 7
         }
 
-        override fun closeVirtualDisplay() {
+        override fun closeVirtualDisplay(leaseId: Long) {
+            leases += leaseId
             closeVirtualDisplayCalls++
         }
 
         override fun virtualCommand(
+            leaseId: Long,
             method: String?,
             params: String?,
             timeoutMillis: Long,
         ): String {
+            leases += leaseId
             if (method != null) virtualCommands += method
             return """{"ok":true}"""
         }
 
         override fun virtualVideoFrame(
+            leaseId: Long,
             screenSize: IntArray?,
+            metadata: LongArray?,
             timeoutMillis: Long,
         ): Bitmap? = null
     }

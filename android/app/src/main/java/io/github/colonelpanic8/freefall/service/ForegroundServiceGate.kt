@@ -1,55 +1,51 @@
 package io.github.colonelpanic8.freefall.service
 
-/**
- * Ensures every `startForegroundService()` call is answered by `startForeground()` before stopping,
- * preventing Android from killing the process when a session ends in milliseconds.
- */
-class ForegroundServiceGate {
-    private var pendingStarts = 0
-    private var foreground = false
-    private var stopWanted = false
+import kotlinx.coroutines.CompletableDeferred
 
-    @Synchronized
-    fun starting() {
-        pendingStarts++
-        stopWanted = false
+internal enum class ServiceCoverage { NONE, SHORT_SERVICE, LONG_RUNNING }
+
+internal data class ServiceBinding(
+    val coverage: ServiceCoverage,
+    val microphone: Boolean,
+)
+
+/** Main-thread owner. Even a retired start must enter the foreground when Android delivers it. */
+internal class ForegroundServiceGate {
+    class Request(
+        val id: Long,
+    ) {
+        val promoted = CompletableDeferred<ServiceBinding>()
+
+        @Volatile var binding: ServiceBinding? = null
     }
 
-    fun requestStart(start: () -> Unit): Boolean {
-        starting()
-        return try {
-            start()
-            true
-        } catch (_: SecurityException) {
-            startRejected()
-            false
-        } catch (_: IllegalStateException) {
-            startRejected()
-            false
-        }
+    private val pending = mutableSetOf<Long>()
+
+    @Volatile var current: Request? = null
+        private set
+
+    val canStop get() = current == null && pending.isEmpty()
+
+    fun starting(id: Long): Request {
+        check(pending.add(id))
+        current?.promoted?.cancel()
+        return Request(id).also { current = it }
     }
 
-    @Synchronized
-    fun startRejected() {
-        if (pendingStarts > 0) pendingStarts--
+    fun delivered(
+        id: Long,
+        binding: ServiceBinding,
+    ) {
+        if (!pending.remove(id)) return
+        val request = current?.takeIf { it.id == id } ?: return
+        request.binding = binding
+        request.promoted.complete(binding)
     }
 
-    @Synchronized
-    fun stopping(): Boolean {
-        stopWanted = true
-        return foreground && pendingStarts == 0
-    }
-
-    @Synchronized
-    fun foregrounded(): Boolean {
-        if (pendingStarts > 0) pendingStarts--
-        foreground = true
-        return stopWanted && pendingStarts == 0
-    }
-
-    @Synchronized
-    fun destroyed() {
-        foreground = false
-        if (pendingStarts == 0) stopWanted = false
+    fun stop(id: Long): Boolean {
+        if (current?.id != id) return false
+        current?.promoted?.cancel()
+        current = null
+        return canStop
     }
 }

@@ -124,6 +124,11 @@ internal fun SettingsSheet(
     onPreferredRouteChange: (String) -> Unit,
     onVirtualDisplayChange: (Boolean) -> Unit,
     onAssistantHandsFreeChange: (Boolean) -> Unit,
+    onAllowLockedChange: (Boolean) -> Unit,
+    onNotificationSummaryChange: (Boolean) -> Unit,
+    onRequestMicrophone: () -> Unit,
+    microphoneGranted: Boolean,
+    defaultAssistant: Boolean,
     onTtsModeChange: (TtsMode) -> Unit,
     onBargeInModeChange: (BargeInMode) -> Unit,
     onAssistantRetriggerInterruptChange: (Boolean) -> Unit,
@@ -156,6 +161,14 @@ internal fun SettingsSheet(
         if (page == SettingsPage.VOICE_ASSISTANT) {
             VoiceAssistantSettingsPage(
                 settings = settings,
+                signedIn = account != null,
+                screenControl = screenControl,
+                defaultAssistant = defaultAssistant,
+                microphoneGranted = microphoneGranted,
+                onRequestShizuku = onRequestShizuku,
+                onRequestMicrophone = onRequestMicrophone,
+                onAllowLockedChange = onAllowLockedChange,
+                onNotificationSummaryChange = onNotificationSummaryChange,
                 canReadNotifications = canReadNotifications,
                 ignoringBatteryOptimizations = ignoringBatteryOptimizations,
                 virtualDisplaySupported = virtualDisplaySupported,
@@ -209,7 +222,7 @@ internal fun SettingsSheet(
                     SettingSwitchRow(
                         title = "Virtual display (experimental)",
                         subtitle =
-                            "Run apps on an offscreen display that keeps working while the phone is locked. Uses Shizuku and your app data.",
+                            "Run your signed-in apps on an offscreen display using Shizuku. Locked use is controlled in Voice assistant.",
                         checked = settings.virtualDisplay,
                         onCheckedChange = onVirtualDisplayChange,
                     )
@@ -228,7 +241,8 @@ internal fun SettingsSheet(
                 buildList {
                     if (virtualDisplaySupported && settings.assistantHandsFree) add("Hands-free virtual display")
                     add(bargeInLabel)
-                    if (canReadNotifications) add("Notifications on")
+                    if (settings.allowLockedAssistant) add("Allowed while locked")
+                    if (canReadNotifications && settings.shareNotificationSummary) add("Notification summaries on")
                 }.joinToString(" · ")
             BorderedCard(
                 modifier = Modifier.clickable { page = SettingsPage.VOICE_ASSISTANT },
@@ -465,6 +479,14 @@ internal fun SettingsSheet(
 @Composable
 private fun VoiceAssistantSettingsPage(
     settings: SettingsSnapshot,
+    signedIn: Boolean,
+    screenControl: ScreenControlStatus,
+    defaultAssistant: Boolean,
+    microphoneGranted: Boolean,
+    onRequestShizuku: () -> Unit,
+    onRequestMicrophone: () -> Unit,
+    onAllowLockedChange: (Boolean) -> Unit,
+    onNotificationSummaryChange: (Boolean) -> Unit,
     canReadNotifications: Boolean,
     ignoringBatteryOptimizations: Boolean,
     virtualDisplaySupported: Boolean,
@@ -490,20 +512,49 @@ private fun VoiceAssistantSettingsPage(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                TextButton(onClick = onBack) { Text("‹ Settings") }
-                Text("Voice assistant", style = MaterialTheme.typography.titleLarge)
-            }
+            TextButton(onClick = onBack) { Text("‹ Settings") }
+            Text("Voice assistant", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
             TextButton(onClick = onDone) { Text("Done") }
         }
 
-        // 1. System integration
-        SectionLabel("SYSTEM INTEGRATION")
+        SectionLabel("SETUP")
         BorderedCard {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    if (signedIn) "Signed in to ChatGPT" else "Sign in to ChatGPT on the main screen.",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Microphone", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            if (microphoneGranted) "Permission granted" else "Required for voice requests",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                    if (!microphoneGranted) TextButton(onClick = onRequestMicrophone) { Text("Allow") }
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Shizuku", style = MaterialTheme.typography.titleMedium)
+                        Text(screenControl.shizukuAccess ?: "Checking availability…", style = MaterialTheme.typography.bodyMedium)
+                    }
+                    if (virtualDisplaySupported && !screenControl.shizukuReady) {
+                        TextButton(onClick = onRequestShizuku) { Text("Set up") }
+                    }
+                }
+                Text("Virtual display", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    when {
+                        !virtualDisplaySupported -> "Requires Android 13 or later and Shizuku."
+                        !screenControl.shizukuReady -> "Start Shizuku and allow Freefall to connect."
+                        else -> screenControl.virtualDisplayStatus ?: "Checked when you start a session."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -512,7 +563,7 @@ private fun VoiceAssistantSettingsPage(
                     Column(Modifier.weight(1f)) {
                         Text("Digital assistant", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "Set Freefall as Android's assistant to launch it from the power button or lock screen",
+                            if (defaultAssistant) "Freefall is your default assistant." else "Choose Freefall for the assistant gesture.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -529,7 +580,7 @@ private fun VoiceAssistantSettingsPage(
                         Text("Notification access", style = MaterialTheme.typography.titleMedium)
                         Text(
                             if (canReadNotifications) {
-                                "Granted — virtual display and Voice assistant can view and manage notifications"
+                                "Granted. Opening the virtual notification list shows its contents to Skydive."
                             } else {
                                 "Allow Freefall to read, open, and dismiss notifications on the virtual display"
                             },
@@ -553,9 +604,9 @@ private fun VoiceAssistantSettingsPage(
                         Text("Unrestricted battery", style = MaterialTheme.typography.titleMedium)
                         Text(
                             if (ignoringBatteryOptimizations) {
-                                "Granted — Voice assistant can connect reliably from sleep / Doze"
+                                "Exemption enabled. This may improve connections from sleep."
                             } else {
-                                "Recommended so Voice assistant can reach the network cleanly from sleep"
+                                "An exemption may help Freefall reconnect from sleep."
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -578,9 +629,28 @@ private fun VoiceAssistantSettingsPage(
                     SettingSwitchRow(
                         title = "Hands-free virtual display",
                         subtitle =
-                            "When launched as Android's assistant, always use the virtual display, live mic, and spoken replies—locked or unlocked—without changing normal sessions.",
+                            "The assistant gesture starts a virtual display with the mic and spoken replies on, " +
+                                "even if they’re off in normal sessions.",
                         checked = settings.assistantHandsFree,
                         onCheckedChange = onAssistantHandsFreeChange,
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    SettingSwitchRow(
+                        title = "Allow use while locked",
+                        subtitle =
+                            "Anyone who invokes Freefall can use your signed-in apps and hear replies without unlocking. " +
+                                "Android may light the lock screen. Applies to all virtual display sessions.",
+                        checked = settings.allowLockedAssistant,
+                        onCheckedChange = onAllowLockedChange,
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    SettingSwitchRow(
+                        title = "Share notification summaries",
+                        subtitle =
+                            "With notification access, send up to 10 recent notifications to Skydive at the start of each " +
+                                "virtual session, even if you never open the list.",
+                        checked = settings.shareNotificationSummary,
+                        onCheckedChange = onNotificationSummaryChange,
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 }
@@ -613,11 +683,11 @@ private fun VoiceAssistantSettingsPage(
                             }
 
                             BargeInMode.HEADPHONES -> {
-                                "Keep the mic open on Bluetooth, wired, or USB headphones so talking cuts off speech immediately. Phone speaker stays echo-gated."
+                                "Listen for interruptions on headphones. Pause the mic on speaker or when the route is unknown."
                             }
 
                             BargeInMode.ALWAYS -> {
-                                "Experimental: also keep the mic open on the phone speaker using hardware echo cancellation. May self-trigger at high volume."
+                                "Also listen while the speaker is playing. Loud replies or background noise can trigger an interruption."
                             }
                         },
                         style = MaterialTheme.typography.bodyMedium,
@@ -638,7 +708,8 @@ private fun VoiceAssistantSettingsPage(
                 SettingSwitchRow(
                     title = "Assistant gesture interrupts",
                     subtitle =
-                        "Re-triggering Android's assistant while active stops speech and queued actions so you can speak immediately.",
+                        "Use the gesture to stop speech and queued actions. Interrupting starts a new conversation on the " +
+                            "same display. Wait for Listening before speaking.",
                     checked = settings.assistantRetriggerInterrupt,
                     onCheckedChange = onAssistantRetriggerInterruptChange,
                 )

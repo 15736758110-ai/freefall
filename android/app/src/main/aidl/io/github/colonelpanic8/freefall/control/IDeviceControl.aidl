@@ -12,11 +12,11 @@ interface IDeviceControl {
     /** Scaled screen pixels plus the unscaled physical dimensions of that same capture. */
     Bitmap videoFrame(out int[] screenSize, long timeoutMillis) = 2;
     /** Open an offscreen virtual display (returns displayId > 0 or throws). */
-    int openVirtualDisplay(int width, int height, int densityDpi, long timeoutMillis) = 3;
-    /** Close the active virtual display and restore display power if needed. */
-    void closeVirtualDisplay() = 4;
+    int openVirtualDisplay(long leaseId, int width, int height, int densityDpi, boolean allowSharedWake, long timeoutMillis) = 3;
+    /** Retire this lease, including an open that has not completed yet. */
+    void closeVirtualDisplay(long leaseId) = 4;
     /** One Portal-shaped primitive command targeted at the active virtual display. */
-    String virtualCommand(String method, String params, long timeoutMillis) = 5;
-    /** Scaled virtual display pixels plus the unscaled virtual dimensions of that capture. */
-    Bitmap virtualVideoFrame(out int[] screenSize, long timeoutMillis) = 6;
+    String virtualCommand(long leaseId, String method, String params, long timeoutMillis) = 5;
+    /** Frame metadata contains the producer sequence and timestamp, then the last input barrier. */
+    Bitmap virtualVideoFrame(long leaseId, out int[] screenSize, out long[] metadata, long timeoutMillis) = 6;
 }

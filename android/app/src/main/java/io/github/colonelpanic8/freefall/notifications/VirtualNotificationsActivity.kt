@@ -1,5 +1,6 @@
 package io.github.colonelpanic8.freefall.notifications
 
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -37,8 +38,17 @@ import io.github.colonelpanic8.freefall.ui.FreefallTheme
  * via the live preview) can read, open, act on, and dismiss notifications even while locked.
  */
 class VirtualNotificationsActivity : ComponentActivity() {
+    private fun sessionDisplay(): Int? {
+        if (Build.VERSION.SDK_INT < 33) return null
+        return display?.displayId?.takeIf { (application as FreefallApplication).controller.allowsVirtualNotifications(it) }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (sessionDisplay() == null) {
+            finish()
+            return
+        }
         val settings = (application as FreefallApplication).settings
         setContent {
             val snapshot by settings.state.collectAsState()
@@ -48,20 +58,25 @@ class VirtualNotificationsActivity : ComponentActivity() {
             FreefallTheme(mode = snapshot.themeMode) {
                 VirtualNotificationsScreen(
                     permitted = permitted,
-                    items = items,
+                    items =
+                        if (FreefallNotificationListener.locked(this)) {
+                            items.map { item -> item.copy(actions = item.actions.filterNot { it.requiresAuthentication }) }
+                        } else {
+                            items
+                        },
                     onOpen = { item ->
-                        if (FreefallNotificationListener.openNotification(item, this)) {
+                        if (sessionDisplay() != null && FreefallNotificationListener.openNotification(item, this)) {
                             finish()
                         }
                     },
                     onAction = { item, index ->
-                        FreefallNotificationListener.triggerAction(item.key, index)
+                        sessionDisplay()?.let { FreefallNotificationListener.triggerAction(item, index, it) }
                     },
                     onDismiss = { item ->
-                        FreefallNotificationListener.dismiss(item.key)
+                        if (sessionDisplay() != null) FreefallNotificationListener.dismiss(item)
                     },
                     onClearAll = {
-                        FreefallNotificationListener.dismissAll()
+                        if (sessionDisplay() != null) FreefallNotificationListener.dismissAll()
                     },
                     onClose = { finish() },
                 )
@@ -71,6 +86,10 @@ class VirtualNotificationsActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (sessionDisplay() == null) {
+            finish()
+            return
+        }
         FreefallNotificationListener.refresh()
     }
 }
@@ -126,7 +145,7 @@ private fun VirtualNotificationsScreen(
                 Text("Notification access not enabled", style = MaterialTheme.typography.titleMedium)
                 Text(
                     text =
-                        "Open Freefall → Settings → Voice & Assistant → Notification access " +
+                        "Open Freefall → Settings → Voice assistant → Notification access " +
                             "to let the virtual display read notifications.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.onSurfaceVariant,

@@ -1,10 +1,11 @@
 package io.github.colonelpanic8.freefall.skydive
 
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -24,6 +25,7 @@ import org.webrtc.VideoFrame
 import java.io.Closeable
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -71,6 +73,9 @@ internal class SkydivePeer(
     private val opened = CompletableDeferred<Unit>()
     private val created = CompletableDeferred<Unit>()
     private val closed = AtomicBoolean()
+    private val candidates = AtomicInteger()
+    private val handler = Handler(Looper.getMainLooper())
+    private val disconnectTimeout = Runnable { if (!closed.get()) disconnected() }
     val events = Channel<String>(Channel.UNLIMITED)
 
     @Volatile var connected = false
@@ -85,9 +90,9 @@ internal class SkydivePeer(
         }
     }
 
-    private fun disconnected() {
+    private fun disconnected(error: SkydiveFailure = SkydiveDisconnected()) {
+        handler.removeCallbacks(disconnectTimeout)
         connected = false
-        val error = SkydiveDisconnected()
         gathered.completeExceptionally(error)
         opened.completeExceptionally(error)
         created.completeExceptionally(error)
@@ -100,8 +105,24 @@ internal class SkydivePeer(
 
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
                 Log.i(TAG, "ICE state=$state")
-                if (state == PeerConnection.IceConnectionState.FAILED || state == PeerConnection.IceConnectionState.CLOSED) {
-                    disconnected()
+                when (state) {
+                    PeerConnection.IceConnectionState.FAILED, PeerConnection.IceConnectionState.CLOSED -> {
+                        disconnected()
+                    }
+
+                    PeerConnection.IceConnectionState.DISCONNECTED -> {
+                        startDisconnectTimer()
+                    }
+
+                    PeerConnection.IceConnectionState.CONNECTED, PeerConnection.IceConnectionState.COMPLETED -> {
+                        handler.removeCallbacks(
+                            disconnectTimeout,
+                        )
+                    }
+
+                    else -> {
+                        Unit
+                    }
                 }
             }
 
@@ -111,7 +132,9 @@ internal class SkydivePeer(
                 if (state == PeerConnection.IceGatheringState.COMPLETE) gathered.complete(Unit)
             }
 
-            override fun onIceCandidate(candidate: IceCandidate) = Unit
+            override fun onIceCandidate(candidate: IceCandidate) {
+                candidates.incrementAndGet()
+            }
 
             override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>) = Unit
 
@@ -125,11 +148,21 @@ internal class SkydivePeer(
 
             override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
                 Log.i(TAG, "PeerConnection state=$newState")
-                if (newState == PeerConnection.PeerConnectionState.FAILED || newState == PeerConnection.PeerConnectionState.CLOSED) {
-                    disconnected()
+                when (newState) {
+                    PeerConnection.PeerConnectionState.FAILED, PeerConnection.PeerConnectionState.CLOSED -> disconnected()
+                    PeerConnection.PeerConnectionState.DISCONNECTED -> startDisconnectTimer()
+                    PeerConnection.PeerConnectionState.CONNECTED -> handler.removeCallbacks(disconnectTimeout)
+                    else -> Unit
                 }
             }
         }
+
+    private fun startDisconnectTimer() {
+        if (!closed.get()) {
+            handler.removeCallbacks(disconnectTimeout)
+            handler.postDelayed(disconnectTimeout, DISCONNECT_GRACE_MS)
+        }
+    }
 
     private val connection =
         factory.createPeerConnection(PeerConnection.RTCConfiguration(emptyList()), observer)
@@ -144,7 +177,8 @@ internal class SkydivePeer(
         signaler: SkydiveSignaler,
         goal: String,
         display: SkydiveDisplay,
-        supportsPinch: Boolean = false,
+        supportsPinch: Boolean,
+        budget: StartupBudget,
     ) {
         connection.setAudioPlayout(false)
         listen(false)
@@ -200,22 +234,29 @@ internal class SkydivePeer(
                     if (!created.isCompleted) {
                         val event = runCatching { Json.parseToJsonElement(message) as? JsonObject }.getOrNull()
                         when ((event?.get("type") as? JsonPrimitive)?.content) {
-                            "session.created", "error", "session.closed" -> created.complete(Unit)
+                            "session.created" -> created.complete(Unit)
+                            "error" -> disconnected(SkydiveFailure("Skydive rejected the session during startup."))
+                            "session.closed" -> disconnected(SkydiveFailure("Skydive closed the session during startup."))
                         }
                     }
                     events.trySend(message)
                 }
             },
         )
-        val offer = createDescription { connection.createOffer(it, MediaConstraints()) }
-        applyDescription { connection.setLocalDescription(it, offer) }
-        val gatheredComplete = withTimeoutOrNull(ICE_GATHER_TIMEOUT_MS) { gathered.await() } != null
-        Log.i(TAG, "ICE gather finished complete=$gatheredComplete")
+        budget.run("Preparing WebRTC", 5_000L) {
+            val offer = createDescription { connection.createOffer(it, MediaConstraints()) }
+            applyDescription { connection.setLocalDescription(it, offer) }
+            val complete = withTimeoutOrNull(ICE_GATHER_TIMEOUT_MS) { gathered.await() } != null
+            Log.i(TAG, "ICE gathering complete=$complete candidates=${candidates.get()}")
+        }
         val sdp = connection.localDescription?.description ?: throw SkydiveFailure("WebRTC did not produce a screen offer.")
-        val answer = signaler.answer(sdp, goal, display, supportsPinch)
-        Log.i(TAG, "Signaling answer received (${answer.length} bytes)")
-        applyDescription { connection.setRemoteDescription(it, SessionDescription(SessionDescription.Type.ANSWER, answer)) }
-        withTimeout(CONNECT_TIMEOUT_MS) {
+        if (candidates.get() == 0 && !sdp.contains("a=candidate:")) throw OfferNotSent()
+        val answer =
+            budget.run("Connecting to Skydive", 12_000L) {
+                signaler.answer(sdp, goal, display, supportsPinch)
+            }
+        budget.run("Opening the secure connection", 9_000L) {
+            applyDescription { connection.setRemoteDescription(it, SessionDescription(SessionDescription.Type.ANSWER, answer)) }
             opened.await()
             created.await()
         }
@@ -235,6 +276,8 @@ internal class SkydivePeer(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
+        handler.removeCallbacks(disconnectTimeout)
+        connected = false
         channel?.run {
             unregisterObserver()
             close()
@@ -253,7 +296,7 @@ internal class SkydivePeer(
     private companion object {
         const val TAG = "FreefallPeer"
         const val ICE_GATHER_TIMEOUT_MS = 3_000L
-        const val CONNECT_TIMEOUT_MS = 25_000L
+        const val DISCONNECT_GRACE_MS = 8_000L
     }
 }
 

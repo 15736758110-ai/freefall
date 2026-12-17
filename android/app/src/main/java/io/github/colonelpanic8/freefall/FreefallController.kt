@@ -1,10 +1,13 @@
 package io.github.colonelpanic8.freefall
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import android.widget.Toast
 import androidx.core.content.ContextCompat
@@ -25,6 +28,7 @@ import io.github.colonelpanic8.freefall.data.TtsMode
 import io.github.colonelpanic8.freefall.notifications.FreefallNotificationListener
 import io.github.colonelpanic8.freefall.service.FreefallService
 import io.github.colonelpanic8.freefall.service.NotificationSnapshot
+import io.github.colonelpanic8.freefall.service.ServiceCoverage
 import io.github.colonelpanic8.freefall.skydive.AndroidSkydiveSession
 import io.github.colonelpanic8.freefall.skydive.PhoneActionStep
 import io.github.colonelpanic8.freefall.skydive.ScreenRoute
@@ -33,14 +37,18 @@ import io.github.colonelpanic8.freefall.skydive.SessionOutcome
 import io.github.colonelpanic8.freefall.skydive.SessionPhase
 import io.github.colonelpanic8.freefall.skydive.SessionResult
 import io.github.colonelpanic8.freefall.skydive.SkydiveAgent
+import io.github.colonelpanic8.freefall.skydive.SkydiveFailure
 import io.github.colonelpanic8.freefall.skydive.SkydiveSignaling
+import io.github.colonelpanic8.freefall.skydive.StartupBudget
 import io.github.colonelpanic8.freefall.skydive.VirtualPreviewFrame
 import io.github.colonelpanic8.freefall.skydive.overlay.overlayPermissionGranted
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -72,8 +80,10 @@ sealed interface AssistantLaunchResult {
     ) : AssistantLaunchResult
 }
 
+enum class SessionLifecycle { IDLE, STARTING, RUNNING, STOPPING }
+
 data class SessionUiState(
-    val active: Boolean = false,
+    val lifecycle: SessionLifecycle = SessionLifecycle.IDLE,
     val virtualDisplay: Boolean = false,
     val assistantMode: Boolean = false,
     val phase: SessionPhase = SessionPhase.CONNECTING,
@@ -85,7 +95,27 @@ data class SessionUiState(
     val speaking: Boolean = false,
     val lastResult: SessionResult? = null,
     val errorBanner: String? = null,
-)
+    val micIssue: String? = null,
+) {
+    val active get() = lifecycle == SessionLifecycle.STARTING || lifecycle == SessionLifecycle.RUNNING
+    val canInterrupt get() =
+        lifecycle == SessionLifecycle.RUNNING &&
+            (speaking || phase == SessionPhase.ACTING || phase == SessionPhase.THINKING)
+}
+
+private class SessionAttempt(
+    val profile: SessionProfile,
+    host: ShizukuControlHost?,
+    allowSharedWake: Boolean,
+) {
+    val id = SystemClock.elapsedRealtimeNanos()
+    val display = if (profile.virtualDisplay) host?.VirtualControl(id, allowSharedWake) else null
+    var agent: SkydiveAgent? = null
+    var session: AndroidSkydiveSession? = null
+    var muted = false
+    val followUps = mutableListOf<String>()
+    lateinit var job: Job
+}
 
 class FreefallController(
     private val app: Context,
@@ -113,28 +143,33 @@ class FreefallController(
     val signInState: StateFlow<SignInState> = signInHelper.state
     val virtualDisplaySupported: Boolean get() = shizukuHost != null && Build.VERSION.SDK_INT >= 33
 
-    private var activeJob: Job? = null
-    private var activeAgent: SkydiveAgent? = null
-    private var activeSession: AndroidSkydiveSession? = null
-    private var activeProfile: SessionProfile? = null
+    @Volatile private var current: SessionAttempt? = null
+    private val activeProfile get() = current?.profile
+    private val keyguard = checkNotNull(app.getSystemService(KeyguardManager::class.java))
+    private val power = checkNotNull(app.getSystemService(PowerManager::class.java))
     private val routeErrors = mutableMapOf<String, String>()
+    private var virtualDisplayStatus: String? = null
+    private var refreshJob: Job? = null
 
     init {
         shizukuHost?.setOnAccessChanged(::refreshScreenControl)
     }
 
     fun refreshScreenControl() {
-        scope.launch {
-            val routes =
-                settings.current.backends.map { id ->
-                    if (id == "portal") {
-                        probePortalRoute()
-                    } else {
-                        probeShizukuRoute()
+        refreshJob?.cancel()
+        refreshJob =
+            scope.launch {
+                val access = shizukuHost?.accessStatus()
+                val routes =
+                    settings.current.backends.map { id ->
+                        if (id == "portal") {
+                            probePortalRoute()
+                        } else {
+                            probeShizukuRoute(access)
+                        }
                     }
-                }
-            mutableScreenControl.value = ScreenControlStatus(routes)
-        }
+                mutableScreenControl.value = ScreenControlStatus(routes, access, virtualDisplayStatus)
+            }
     }
 
     fun startSignIn() {
@@ -212,14 +247,7 @@ class FreefallController(
         returnToSharedApp: () -> Unit,
     ) {
         val clean = prompt?.trim().orEmpty()
-        val runningAgent = activeAgent
-        if (runningAgent != null && mutableSession.value.active) {
-            if (clean.isNotEmpty()) {
-                runningAgent.sendFollowUp(clean)
-            }
-            if (!mutableSession.value.virtualDisplay) returnToSharedApp()
-            return
-        }
+        if (followUp(clean, returnToSharedApp)) return
         val profile =
             SessionProfile(
                 mode = SessionMode.SCREEN_SHARE,
@@ -235,12 +263,9 @@ class FreefallController(
         returnToSharedApp: () -> Unit = {},
     ) {
         val clean = prompt?.trim().orEmpty()
-        val runningAgent = activeAgent
-        if (runningAgent != null && mutableSession.value.active) {
-            if (clean.isNotEmpty()) {
-                runningAgent.sendFollowUp(clean)
-            }
-            if (!mutableSession.value.virtualDisplay) returnToSharedApp()
+        if (followUp(clean, returnToSharedApp)) return
+        if (!virtualDisplaySupported) {
+            mutableSession.value = SessionUiState(errorBanner = "Voice assistant requires Android 13 or later with Shizuku.")
             return
         }
         val profile =
@@ -253,6 +278,21 @@ class FreefallController(
         startSession(clean, profile, returnToSharedApp)
     }
 
+    private fun followUp(
+        text: String,
+        returnToSharedApp: () -> Unit,
+    ): Boolean {
+        val attempt = current ?: return false
+        if (!mutableSession.value.active) return false
+        if (text.isNotBlank()) {
+            attempt.agent?.sendFollowUp(text) ?: attempt.followUps.add(text)
+        }
+        if (!attempt.profile.virtualDisplay) returnToSharedApp()
+        return true
+    }
+
+    private fun owns(attempt: SessionAttempt) = current === attempt && mutableSession.value.active
+
     private fun startSession(
         cleanPrompt: String,
         profile: SessionProfile,
@@ -264,122 +304,167 @@ class FreefallController(
         }
         val assistantMode = profile.mode == SessionMode.VOICE_ASSISTANT
         val micWanted = profile.forceLiveMic || settings.current.liveMic
-        activeProfile = profile
+        if (profile.virtualDisplay && !lockedOperationAllowed()) {
+            mutableSession.value = SessionUiState(errorBanner = LOCKED_SETUP)
+            return
+        }
+        val attempt = SessionAttempt(profile, shizukuHost, settings.current.allowLockedAssistant)
+        current = attempt
         mutableSession.value =
             SessionUiState(
-                active = true,
+                lifecycle = SessionLifecycle.STARTING,
                 virtualDisplay = profile.virtualDisplay,
                 assistantMode = assistantMode,
-                phase = SessionPhase.CONNECTING,
-                statusLine =
-                    when {
-                        assistantMode -> "Starting voice assistant…"
-                        profile.virtualDisplay -> "Starting virtual display…"
-                        else -> "Starting Freefall…"
-                    },
+                statusLine = "Starting Freefall…",
                 micMuted = !micWanted || !hasMicPermission(),
             )
-        activeJob =
-            scope.launch {
-                Log.i(TAG, "Starting session mode=${profile.mode} virtual=${profile.virtualDisplay}")
-                val promoted = FreefallService.ensureStarted(app)
-                if (!promoted) {
-                    Log.w(TAG, "FreefallService foreground promotion failed")
-                    activeProfile = null
-                    mutableSession.value =
-                        SessionUiState(
-                            active = false,
-                            errorBanner = "Android did not allow Freefall to run in the background.",
-                        )
-                    return@launch
-                }
-                val session = createSession(profile)
-                val agent = SkydiveAgent(session)
-                activeSession = session
-                activeAgent = agent
-                if (!profile.virtualDisplay) returnToSharedApp()
+        attempt.job =
+            scope.launch(start = CoroutineStart.LAZY) {
+                val budget =
+                    StartupBudget(SystemClock::elapsedRealtime, { stage, elapsed ->
+                        Log.i(TAG, "Session ${attempt.id} +${elapsed}ms $stage")
+                        scope.launch {
+                            if (owns(attempt) && mutableSession.value.lifecycle == SessionLifecycle.STARTING) {
+                                mutableSession.value = mutableSession.value.copy(statusLine = "$stage…")
+                            }
+                        }
+                    })
+
+                fun startupWatchdog() =
+                    scope.launch {
+                        delay(budget.remainingMillis)
+                        if (owns(attempt) && mutableSession.value.lifecycle == SessionLifecycle.STARTING) {
+                            stopAttempt(attempt, budget.failure().message)
+                        }
+                    }
+                var watchdog = startupWatchdog()
                 try {
+                    val binding = budget.run("Starting the background service", 5_000L) { FreefallService.ensureStarted(app, attempt.id) }
+                    if (binding.coverage == ServiceCoverage.NONE) {
+                        throw SkydiveFailure("Android did not allow Freefall to run in the background.")
+                    }
+                    if (!binding.microphone && (cleanPrompt.isBlank() || profile.forceLiveMic)) {
+                        throw SkydiveFailure("Android did not allow microphone access. Open Freefall and check the microphone permission.")
+                    }
+                    if (!owns(attempt)) return@launch
+                    val session = createSession(attempt, budget)
+                    val agent = SkydiveAgent(session)
+                    attempt.session = session
+                    attempt.agent = agent
+                    if (attempt.muted) session.toggleMute()
+                    attempt.followUps.forEach(agent::sendFollowUp)
+                    attempt.followUps.clear()
+                    if (!profile.virtualDisplay) returnToSharedApp()
                     val result =
                         agent.run(cleanPrompt) { progress ->
-                            mutableSession.value =
-                                mutableSession.value.copy(
-                                    active = true,
-                                    phase = progress.phase,
-                                    statusLine = progress.statusLine,
-                                    latestReply = progress.latestReply ?: mutableSession.value.latestReply,
-                                    steps = progress.steps,
-                                    effects = progress.effects,
-                                )
+                            if (owns(attempt)) {
+                                val starting = progress.phase == SessionPhase.CONNECTING
+                                if (starting && mutableSession.value.lifecycle == SessionLifecycle.RUNNING) {
+                                    budget.restart()
+                                    watchdog = startupWatchdog()
+                                } else if (!starting) {
+                                    watchdog.cancel()
+                                }
+                                mutableSession.value =
+                                    mutableSession.value.copy(
+                                        lifecycle = if (starting) SessionLifecycle.STARTING else SessionLifecycle.RUNNING,
+                                        phase = progress.phase,
+                                        statusLine = progress.statusLine,
+                                        latestReply = progress.latestReply,
+                                        steps = progress.steps,
+                                        effects = progress.effects,
+                                    )
+                            }
                         }
-                    Log.i(TAG, "Session finished outcome=${result.outcome} effects=${result.effects} summary=${result.summary}")
-                    mutableSession.value =
-                        SessionUiState(
-                            active = false,
-                            latestReply = result.latestReply ?: mutableSession.value.latestReply,
-                            steps = result.steps,
-                            effects = result.effects,
-                            lastResult = result,
-                            errorBanner =
-                                result.summary.takeIf {
-                                    result.outcome == SessionOutcome.FAILED ||
-                                        result.outcome == SessionOutcome.UNKNOWN
-                                },
-                        )
+                    Log.i(TAG, "Session ${attempt.id} finished outcome=${result.outcome} effects=${result.effects}")
+                    if (current === attempt && mutableSession.value.errorBanner == null) {
+                        mutableSession.value =
+                            SessionUiState(
+                                latestReply = result.latestReply ?: mutableSession.value.latestReply,
+                                steps = result.steps,
+                                effects = result.effects,
+                                lastResult = result,
+                                errorBanner =
+                                    result.summary.takeIf {
+                                        result.outcome == SessionOutcome.FAILED || result.outcome == SessionOutcome.UNKNOWN
+                                    },
+                            )
+                    }
                 } catch (error: CancellationException) {
                     throw error
-                } finally {
-                    if (activeAgent === agent) {
-                        activeAgent = null
-                        activeSession = null
-                        activeJob = null
-                        activeProfile = null
+                } catch (error: Exception) {
+                    Log.w(TAG, "Startup failed during ${budget.stage}: ${error.javaClass.simpleName}")
+                    if (owns(attempt)) {
+                        mutableSession.value =
+                            SessionUiState(errorBanner = (error as? SkydiveFailure)?.message ?: "Freefall could not start. Try again.")
                     }
-                    mutableVirtualPreview.value = null
-                    FreefallService.stop(app)
-                    refreshScreenControl()
+                } finally {
+                    watchdog.cancel()
+                    if (current === attempt) {
+                        current = null
+                        mutableSession.value = mutableSession.value.copy(lifecycle = SessionLifecycle.IDLE, speaking = false)
+                        mutableVirtualPreview.value = null
+                        FreefallService.stop(app, attempt.id)
+                        refreshScreenControl()
+                    }
                 }
             }
+        attempt.job.start()
+    }
+
+    private fun stopAttempt(
+        attempt: SessionAttempt,
+        reason: String? = null,
+    ) {
+        if (!owns(attempt)) return
+        mutableSession.value = mutableSession.value.copy(lifecycle = SessionLifecycle.STOPPING, errorBanner = reason, speaking = false)
+        mutableVirtualPreview.value = null
+        attempt.agent?.cancel() ?: attempt.job.cancel()
+        attempt.session?.deactivate()
+        FreefallService.stop(app, attempt.id)
     }
 
     fun endSession() {
-        activeAgent?.cancel()
-        if (activeAgent == null && mutableSession.value.active) {
-            activeJob?.cancel()
-            mutableSession.value = mutableSession.value.copy(active = false)
-            FreefallService.stop(app)
-        }
+        current?.let { stopAttempt(it) }
     }
 
     fun toggleMute() {
-        activeSession?.toggleMute()
+        val attempt = current ?: return
+        if (!owns(attempt)) return
+        val session = attempt.session
+        if (session == null) {
+            attempt.muted = !attempt.muted
+            mutableSession.value = mutableSession.value.copy(micMuted = attempt.muted)
+        } else {
+            session.toggleMute()
+        }
     }
 
-    /**
-     * Stops spoken TTS playback and aborts remaining queued inputs in the current batch without
-     * closing the session, immediately returning to listening.
-     */
     fun interruptCurrentOutput() {
-        if (!mutableSession.value.active) return
-        activeSession?.interrupt()
-        activeAgent?.interruptCurrentWork()
-        mutableSession.value =
-            mutableSession.value.copy(
-                speaking = false,
-                phase =
-                    if (mutableSession.value.phase == SessionPhase.CONNECTING) {
-                        SessionPhase.CONNECTING
-                    } else {
-                        SessionPhase.LISTENING
-                    },
-            )
+        val attempt = current ?: return
+        if (!owns(attempt) || mutableSession.value.lifecycle == SessionLifecycle.STARTING) return
+        attempt.agent?.interruptCurrentWork()
     }
 
-    fun startFromAssistant(locked: Boolean): AssistantLaunchResult {
+    private fun lockedOperationAllowed(): Boolean =
+        settings.current.allowLockedAssistant || (!keyguard.isKeyguardLocked && !keyguard.isDeviceLocked && power.isInteractive)
+
+    fun isSessionDisplay(displayId: Int): Boolean = current?.display?.displayId == displayId
+
+    fun allowsVirtualNotifications(displayId: Int): Boolean =
+        mutableSession.value.active && isSessionDisplay(displayId) && lockedOperationAllowed()
+
+    fun startFromAssistant(fromKeyguard: Boolean): AssistantLaunchResult {
+        val locked = fromKeyguard || keyguard.isKeyguardLocked || keyguard.isDeviceLocked || !power.isInteractive
+        if (locked && !settings.current.allowLockedAssistant) return AssistantLaunchResult.NeedsSetup(LOCKED_SETUP)
         if (mutableSession.value.active) return AssistantLaunchResult.AlreadyActive
         if (!accountStore.signedIn) {
             return AssistantLaunchResult.NeedsSetup("Open Freefall to sign in to ChatGPT.")
         }
         val handsFree = settings.current.assistantHandsFree
+        if (handsFree && !virtualDisplaySupported) {
+            return AssistantLaunchResult.NeedsSetup("Voice assistant requires Android 13 or later with Shizuku.")
+        }
         if (!handsFree && !settings.current.liveMic) {
             return AssistantLaunchResult.NeedsSetup("Turn on Live microphone in Freefall to use voice assistant.")
         }
@@ -417,13 +502,9 @@ class FreefallController(
         normY: Float,
     ) {
         val frame = mutableVirtualPreview.value ?: return
-        val host = shizukuHost ?: return
-        if (!mutableSession.value.active || !mutableSession.value.virtualDisplay) return
         val x = (normX.coerceIn(0f, 1f) * (frame.screenWidth - 1)).toInt()
         val y = (normY.coerceIn(0f, 1f) * (frame.screenHeight - 1)).toInt()
-        scope.launch {
-            runCatching { host.asVirtualTransport().command(ScreenPrimitives.tap(ScreenPoint(x, y))) }
-        }
+        sendPreviewInput(ScreenPrimitives.tap(ScreenPoint(x, y)))
     }
 
     fun sendVirtualSwipe(
@@ -433,8 +514,6 @@ class FreefallController(
         normEndY: Float,
     ) {
         val frame = mutableVirtualPreview.value ?: return
-        val host = shizukuHost ?: return
-        if (!mutableSession.value.active || !mutableSession.value.virtualDisplay) return
         val start =
             ScreenPoint(
                 (normStartX.coerceIn(0f, 1f) * (frame.screenWidth - 1)).toInt(),
@@ -445,22 +524,20 @@ class FreefallController(
                 (normEndX.coerceIn(0f, 1f) * (frame.screenWidth - 1)).toInt(),
                 (normEndY.coerceIn(0f, 1f) * (frame.screenHeight - 1)).toInt(),
             )
-        scope.launch {
-            runCatching { host.asVirtualTransport().command(ScreenPrimitives.swipe(start, end, 300)) }
-        }
+        sendPreviewInput(ScreenPrimitives.swipe(start, end, 300))
     }
 
-    fun sendVirtualGlobal(action: Int) {
-        val host = shizukuHost ?: return
-        if (!mutableSession.value.active || !mutableSession.value.virtualDisplay) return
-        scope.launch {
-            runCatching { host.asVirtualTransport().command(ScreenPrimitives.global(action)) }
-        }
+    fun sendVirtualGlobal(action: Int) = sendPreviewInput(ScreenPrimitives.global(action))
+
+    private fun sendPreviewInput(command: io.github.colonelpanic8.freefall.control.PortalCommand) {
+        val attempt = current ?: return
+        val session = attempt.session ?: return
+        if (!owns(attempt) || !attempt.profile.virtualDisplay || mutableVirtualPreview.value == null) return
+        scope.launch { runCatching { session.perform(command) } }
     }
 
     fun interruptSession(reason: String) {
-        activeAgent?.cancel()
-        mutableSession.value = mutableSession.value.copy(active = false, errorBanner = reason)
+        current?.let { stopAttempt(it, reason) }
     }
 
     fun isSessionActive(): Boolean = mutableSession.value.active
@@ -488,11 +565,21 @@ class FreefallController(
                 state.phase == SessionPhase.CONNECTING -> "Connecting · $suffix"
                 state.speaking -> "Speaking · $suffix"
                 state.phase == SessionPhase.ACTING -> "Acting · $suffix"
+                state.micIssue != null -> "Microphone unavailable · $suffix"
+                state.phase == SessionPhase.THINKING -> "Thinking · $suffix"
                 state.micMuted -> "Mic off · $suffix"
                 else -> "Listening · $suffix"
             }
         val details =
             when {
+                state.micIssue != null -> {
+                    state.micIssue
+                }
+
+                state.phase == SessionPhase.CONNECTING -> {
+                    state.statusLine
+                }
+
                 paused -> {
                     state.latestReply ?: "Sharing paused while Freefall is open."
                 }
@@ -511,9 +598,7 @@ class FreefallController(
                 }
             }
         val micWanted = activeProfile?.forceLiveMic == true || settings.current.liveMic
-        val canInterrupt =
-            !paused &&
-                (state.speaking || state.phase == SessionPhase.ACTING || state.phase == SessionPhase.THINKING)
+        val canInterrupt = !paused && state.canInterrupt
         return NotificationSnapshot(
             title = title,
             details = details,
@@ -527,45 +612,56 @@ class FreefallController(
     private fun hasMicPermission(): Boolean =
         ContextCompat.checkSelfPermission(app, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
-    private fun microphoneProblem(forceLiveMic: Boolean = false): String? =
+    private fun microphoneProblem(attempt: SessionAttempt): String? =
         when {
-            !forceLiveMic && !settings.current.liveMic -> "The microphone is off in Freefall."
+            !attempt.profile.forceLiveMic && !settings.current.liveMic -> "The microphone is off in Freefall."
             !hasMicPermission() -> "Allow Freefall to use the microphone."
-            FreefallService.microphoneRefused -> "Android did not allow background microphone access."
+            !FreefallService.coversMicrophone(attempt.id) -> "Android did not allow background microphone access."
             else -> null
         }
 
-    private fun createSession(profile: SessionProfile): AndroidSkydiveSession {
+    private fun createSession(
+        attempt: SessionAttempt,
+        budget: StartupBudget,
+    ): AndroidSkydiveSession {
+        val profile = attempt.profile
+
+        fun report(
+            name: String,
+            error: String?,
+        ) {
+            scope.launch {
+                if (owns(attempt)) {
+                    if (error == null) routeErrors.remove(name) else routeErrors[name] = error
+                    if (name == "shizuku-virtual") {
+                        virtualDisplayStatus = error ?: "Last connection succeeded."
+                        mutableScreenControl.value = mutableScreenControl.value.copy(virtualDisplayStatus = virtualDisplayStatus)
+                    }
+                }
+            }
+        }
         val current = settings.current
         val virtual = profile.virtualDisplay
         val routes =
             if (virtual) {
-                val host = shizukuHost
-                if (host != null) {
-                    val report: (String?) -> Unit = { err ->
-                        if (err == null) routeErrors.remove("shizuku-virtual") else routeErrors["shizuku-virtual"] = err
-                    }
-                    listOf(
-                        ScreenRoute(
-                            name = "shizuku-virtual",
-                            transport = host.asVirtualTransport(),
-                            problem = host::unavailableReason,
-                            report = report,
-                            capture = host::virtualVideoFrame,
-                            supportsPinch = true,
-                            virtualDisplay = true,
-                            prepare = { host.openVirtualDisplay() },
-                            release = host::closeVirtualDisplay,
-                        ),
-                    )
-                } else {
-                    emptyList()
-                }
+                val host = checkNotNull(shizukuHost)
+                val display = checkNotNull(attempt.display)
+                listOf(
+                    ScreenRoute(
+                        name = "shizuku-virtual",
+                        transport = display,
+                        problem = host::unavailableReason,
+                        report = { report("shizuku-virtual", it) },
+                        capture = display::frame,
+                        supportsPinch = true,
+                        virtualDisplay = true,
+                        prepare = display::open,
+                        release = display::close,
+                    ),
+                )
             } else {
                 current.backends.mapNotNull { name ->
-                    val report: (String?) -> Unit = { err ->
-                        if (err == null) routeErrors.remove(name) else routeErrors[name] = err
-                    }
+                    val report: (String?) -> Unit = { report(name, it) }
                     if (name == "portal") {
                         ScreenRoute(name, portalClient(), ::portalProblem, report)
                     } else {
@@ -573,13 +669,6 @@ class FreefallController(
                         ScreenRoute(name, host.asTransport(), host::unavailableReason, report, host::videoFrame, supportsPinch = true)
                     }
                 }
-            }
-        val notificationsSummary =
-            if (virtual && FreefallNotificationListener.isPermissionGranted(app)) {
-                FreefallNotificationListener.refresh()
-                FreefallNotificationListener.formatPromptSummary()
-            } else {
-                null
             }
         val signaling =
             SkydiveSignaling(
@@ -593,7 +682,15 @@ class FreefallController(
                     },
                 virtualDisplay = virtual,
                 ttsReplies = profile.forceTts || current.ttsMode != TtsMode.OFF,
-                notificationsSummary = notificationsSummary,
+                notificationsSummary = {
+                    if (virtual && owns(attempt) && lockedOperationAllowed() && settings.current.shareNotificationSummary &&
+                        FreefallNotificationListener.isPermissionGranted(app)
+                    ) {
+                        FreefallNotificationListener.formatPromptSummary()
+                    } else {
+                        null
+                    }
+                },
             )
         return AndroidSkydiveSession(
             context = app,
@@ -603,11 +700,18 @@ class FreefallController(
             settings = settings,
             backgroundSince = backgroundSince,
             forceTts = profile.forceTts,
-            microphone = { microphoneProblem(forceLiveMic = profile.forceLiveMic) },
+            budget = budget,
+            microphone = { microphoneProblem(attempt) },
             unavailable = {
-                if (!accountStore.signedIn) "Freefall stopped because you signed out of ChatGPT." else null
+                when {
+                    !owns(attempt) -> "This session has ended."
+                    virtual && !lockedOperationAllowed() -> LOCKED_SETUP
+                    !accountStore.signedIn -> "Freefall stopped because you signed out of ChatGPT."
+                    else -> null
+                }
             },
-            onOpenApp = { openSettings ->
+            onOpenApp = open@{ openSettings ->
+                if (!owns(attempt) || keyguard.isKeyguardLocked) return@open
                 val intent =
                     Intent(app, MainActivity::class.java).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -615,15 +719,21 @@ class FreefallController(
                     }
                 app.startActivity(intent)
             },
-            onEndRequested = ::endSession,
+            onEndRequested = { if (owns(attempt)) endSession() },
+            onBargeIn = { if (owns(attempt)) interruptCurrentOutput() },
             onMuteChanged = { muted ->
-                mutableSession.value = mutableSession.value.copy(micMuted = muted)
+                if (owns(attempt)) mutableSession.value = mutableSession.value.copy(micMuted = muted)
+            },
+            onMicrophoneIssue = { issue ->
+                if (owns(attempt)) mutableSession.value = mutableSession.value.copy(micIssue = issue)
             },
             onSpeakingChanged = { speaking ->
-                mutableSession.value = mutableSession.value.copy(speaking = speaking)
+                if (owns(attempt)) mutableSession.value = mutableSession.value.copy(speaking = speaking)
             },
             onPreviewFrame = { frame ->
-                mutableVirtualPreview.value = frame
+                scope.launch {
+                    if (owns(attempt)) mutableVirtualPreview.value = frame
+                }
             },
         )
     }
@@ -648,12 +758,10 @@ class FreefallController(
             PortalHealth.UNREACHABLE -> "Portal is not responding on 127.0.0.1:${settings.current.portalPort}."
         }
 
-    private suspend fun probeShizukuRoute(): ScreenRouteStatus {
-        val host = shizukuHost
-        if (host == null) {
+    private fun probeShizukuRoute(status: String?): ScreenRouteStatus {
+        if (status == null) {
             return ScreenRouteStatus("shizuku", "Shizuku", ScreenRouteStatus.Health.SETUP_NEEDED, "Requires Android 11 or later.")
         }
-        val status = host.accessStatus()
         val errorKey = if (settings.current.virtualDisplay && virtualDisplaySupported) "shizuku-virtual" else "shizuku"
         val lastErr = routeErrors[errorKey]
         return when {
@@ -695,5 +803,6 @@ class FreefallController(
 
     private companion object {
         const val TAG = "FreefallController"
+        const val LOCKED_SETUP = "Unlock your phone and enable Allow while locked in Freefall’s Voice assistant settings."
     }
 }

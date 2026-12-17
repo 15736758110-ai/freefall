@@ -1,10 +1,11 @@
 package io.github.colonelpanic8.freefall.skydive
 
-import android.content.Context
+import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
 import android.os.SystemClock
+import androidx.annotation.RequiresApi
 
 /**
  * Detects sustained microphone speech energy while TTS is speaking so the user can talk over
@@ -79,28 +80,19 @@ internal class BargeInDetector(
     }
 }
 
-/**
- * Returns true when audio output is routed to a private/external personal device (wired headset,
- * Bluetooth headset/headphones, USB headset, or hearing aid) with no speaker-to-mic acoustic loop.
- */
-internal fun hasPrivateAudioOutput(context: Context): Boolean {
-    val audio = context.getSystemService(AudioManager::class.java) ?: return false
-    val outputs = audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-    return outputs.any { device ->
-        when (device.type) {
-            AudioDeviceInfo.TYPE_WIRED_HEADSET,
-            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-            AudioDeviceInfo.TYPE_USB_HEADSET,
-            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-            AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
-            -> {
-                true
-            }
-
-            else -> {
-                (Build.VERSION.SDK_INT >= 29 && device.type == AudioDeviceInfo.TYPE_HEARING_AID) ||
-                    (Build.VERSION.SDK_INT >= 31 && device.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
-            }
-        }
-    }
+internal fun AudioManager.privateRoute(attributes: AudioAttributes): Boolean {
+    if (Build.VERSION.SDK_INT < 33) return false
+    return runCatching {
+        privateOutputs(getAudioDevicesForAttributes(attributes).map { it.type })
+    }.getOrDefault(false)
 }
+
+@RequiresApi(33)
+internal fun privateOutputs(types: List<Int>): Boolean =
+    types.isNotEmpty() &&
+        types.all {
+            it == AudioDeviceInfo.TYPE_WIRED_HEADSET || it == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                it == AudioDeviceInfo.TYPE_USB_HEADSET || it == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                it == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it == AudioDeviceInfo.TYPE_HEARING_AID ||
+                it == AudioDeviceInfo.TYPE_BLE_HEADSET
+        }

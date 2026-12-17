@@ -1,6 +1,7 @@
 package io.github.colonelpanic8.freefall.auth
 
 import android.content.Context
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -12,6 +13,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import java.io.IOException
 
 data class ChatGptAccount(
     val email: String?,
@@ -45,12 +47,14 @@ class ChatGptAccountStore(
 
     val signedIn: Boolean get() = mutableAccount.value != null
 
+    @Synchronized
     fun save(tokens: ChatGptTokens) {
         secrets.write(TOKENS, tokens.toJson().toString())
         mutableAccount.value = tokens.account()
         onChanged()
     }
 
+    @Synchronized
     fun clear() {
         secrets.clear(TOKENS)
         mutableAccount.value = null
@@ -62,9 +66,19 @@ class ChatGptAccountStore(
             val tokens = stored() ?: error("Sign in with ChatGPT to use Freefall.")
             if (tokens.expiresAt == 0L || tokens.expiresAt - now() > REFRESH_MARGIN_MILLIS) return@withLock tokens
             val refreshed =
-                runCatching { login.refresh(tokens) }
-                    .getOrElse { error("That ChatGPT sign-in has expired. Sign in again.") }
-            save(refreshed)
+                try {
+                    login.refresh(tokens)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: IOException) {
+                    throw error
+                } catch (_: Exception) {
+                    error("That ChatGPT sign-in has expired. Sign in again.")
+                }
+            synchronized(this) {
+                check(stored() == tokens) { "The ChatGPT account changed during sign-in." }
+                save(refreshed)
+            }
             refreshed
         }
 

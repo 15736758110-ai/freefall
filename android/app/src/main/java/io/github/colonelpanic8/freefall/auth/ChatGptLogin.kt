@@ -188,9 +188,9 @@ class ChatGptLogin(
         onFailure: (Int, String) -> JsonObject,
     ): JsonObject =
         withContext(ioDispatcher) {
-            client.newCall(request).execute().use { response ->
+            client.newCall(request).awaitResponse { response ->
                 val text = response.body.string()
-                if (!response.isSuccessful) return@use onFailure(response.code, text)
+                if (!response.isSuccessful) return@awaitResponse onFailure(response.code, text)
                 runCatching { json.parseToJsonElement(text).jsonObject }
                     .getOrElse { error("The account returned an unreadable sign-in response.") }
             }
@@ -204,6 +204,7 @@ class ChatGptLogin(
 private fun signInClient(): OkHttpClient =
     OkHttpClient
         .Builder()
+        .retryOnConnectionFailure(false)
         .callTimeout(20, TimeUnit.SECONDS)
         .build()
 

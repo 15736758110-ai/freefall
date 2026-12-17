@@ -2,6 +2,7 @@ package io.github.colonelpanic8.freefall.notifications
 
 import android.app.Activity
 import android.app.ActivityOptions
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.PendingIntent
 import android.content.Context
@@ -20,7 +21,7 @@ import java.util.concurrent.ConcurrentHashMap
 data class NotificationActionItem(
     val index: Int,
     val title: String,
-    val hasRemoteInput: Boolean,
+    val requiresAuthentication: Boolean,
 )
 
 data class NotificationItem(
@@ -48,8 +49,19 @@ class FreefallNotificationListener : NotificationListenerService() {
     }
 
     override fun onListenerDisconnected() {
-        if (activeListener === this) activeListener = null
+        clearListener()
         super.onListenerDisconnected()
+    }
+
+    override fun onDestroy() {
+        clearListener()
+        super.onDestroy()
+    }
+
+    private fun clearListener() {
+        if (activeListener !== this) return
+        activeListener = null
+        mutableNotifications.value = emptyList()
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
@@ -61,12 +73,15 @@ class FreefallNotificationListener : NotificationListenerService() {
     }
 
     private fun refreshFromSystem() {
-        val raw = runCatching { activeNotifications }.getOrNull() ?: return
+        if (activeListener !== this) return
+        val raw = runCatching { activeNotifications }.getOrNull()
+        if (raw == null || !isPermissionGranted(this)) {
+            mutableNotifications.value = emptyList()
+            return
+        }
         val ownPackage = applicationContext.packageName
         val pm = applicationContext.packageManager
         val items = mutableListOf<NotificationItem>()
-        val intents = HashMap<String, PendingIntent>()
-        val actionIntents = HashMap<String, List<PendingIntent>>()
 
         for (sbn in raw) {
             if (sbn.packageName == ownPackage) continue
@@ -78,24 +93,16 @@ class FreefallNotificationListener : NotificationListenerService() {
 
             val appLabel = resolveAppLabel(pm, sbn.packageName)
             val actions = mutableListOf<NotificationActionItem>()
-            val pendingActions = mutableListOf<PendingIntent>()
-            notification.actions?.forEach { action ->
+            notification.actions?.forEachIndexed { index, action ->
                 val label =
                     action.title
                         ?.toString()
                         ?.trim()
                         .orEmpty()
-                val intent = action.actionIntent
-                if (label.isNotEmpty() && intent != null) {
-                    val hasRemote = !action.remoteInputs.isNullOrEmpty()
-                    if (!hasRemote) {
-                        actions += NotificationActionItem(pendingActions.size, label, hasRemoteInput = false)
-                        pendingActions += intent
-                    }
+                if (label.isNotEmpty() && action.actionIntent != null && action.remoteInputs.isNullOrEmpty()) {
+                    actions += NotificationActionItem(index, label, action.requiresUnlock())
                 }
             }
-            notification.contentIntent?.let { intents[sbn.key] = it }
-            if (pendingActions.isNotEmpty()) actionIntents[sbn.key] = pendingActions
 
             items +=
                 NotificationItem(
@@ -116,12 +123,6 @@ class FreefallNotificationListener : NotificationListenerService() {
                 .sortedWith(compareBy<NotificationItem> { it.ongoing }.thenByDescending { it.postTime })
                 .take(MAX_SNAPSHOT_ITEMS)
 
-        synchronized(intentLock) {
-            contentIntents.clear()
-            contentIntents.putAll(intents)
-            actionPendingIntents.clear()
-            actionPendingIntents.putAll(actionIntents)
-        }
         mutableNotifications.value = sorted
     }
 
@@ -133,9 +134,6 @@ class FreefallNotificationListener : NotificationListenerService() {
         @Volatile
         private var activeListener: FreefallNotificationListener? = null
         private val labelCache = ConcurrentHashMap<String, String>()
-        private val intentLock = Any()
-        private val contentIntents = HashMap<String, PendingIntent>()
-        private val actionPendingIntents = HashMap<String, List<PendingIntent>>()
 
         private val mutableNotifications = MutableStateFlow<List<NotificationItem>>(emptyList())
         val notifications: StateFlow<List<NotificationItem>> = mutableNotifications.asStateFlow()
@@ -149,10 +147,30 @@ class FreefallNotificationListener : NotificationListenerService() {
             activeListener?.refreshFromSystem()
         }
 
-        fun dismiss(key: String): Boolean {
+        private fun currentNotification(item: NotificationItem): StatusBarNotification? {
+            val listener = activeListener ?: return null
+            if (!isPermissionGranted(listener) ||
+                notifications.value.none { it.key == item.key && it.postTime == item.postTime }
+            ) {
+                return null
+            }
+            return runCatching { listener.getActiveNotifications(arrayOf(item.key)).singleOrNull() }
+                .getOrNull()
+                ?.takeIf { it.key == item.key && it.postTime == item.postTime && it.packageName == item.packageName }
+        }
+
+        fun locked(context: Context): Boolean {
+            val guard = context.applicationContext.getSystemService(KeyguardManager::class.java) ?: return true
+            return guard.isKeyguardLocked || guard.isDeviceLocked
+        }
+
+        private fun Notification.Action.requiresUnlock(): Boolean = Build.VERSION.SDK_INT >= 31 && isAuthenticationRequired
+
+        fun dismiss(item: NotificationItem): Boolean {
             val listener = activeListener ?: return false
+            if (currentNotification(item)?.isClearable != true) return false
             return runCatching {
-                listener.cancelNotification(key)
+                listener.cancelNotification(item.key)
                 true
             }.onFailure { Log.w(TAG, "Failed to dismiss notification", it) }.getOrDefault(false)
         }
@@ -160,21 +178,25 @@ class FreefallNotificationListener : NotificationListenerService() {
         fun dismissAll(): Boolean {
             val listener = activeListener ?: return false
             return runCatching {
+                if (!isPermissionGranted(listener)) return false
                 listener.cancelAllNotifications()
                 true
             }.onFailure { Log.w(TAG, "Failed to clear notifications", it) }.getOrDefault(false)
         }
 
         fun triggerAction(
-            key: String,
+            item: NotificationItem,
             actionIndex: Int,
+            displayId: Int,
         ): Boolean {
-            val pending =
-                synchronized(intentLock) {
-                    actionPendingIntents[key]?.getOrNull(actionIndex)
-                } ?: return false
+            val listener = activeListener ?: return false
+            val selected = item.actions.singleOrNull { it.index == actionIndex } ?: return false
+            val action = currentNotification(item)?.notification?.actions?.getOrNull(actionIndex) ?: return false
+            if (!action.remoteInputs.isNullOrEmpty() || action.title?.toString()?.trim() != selected.title) return false
+            if ((action.requiresUnlock() || selected.requiresAuthentication) && locked(listener)) return false
+            val pending = action.actionIntent ?: return false
             return runCatching {
-                sendPendingIntent(pending, displayId = null)
+                sendPendingIntent(pending, displayId)
                 true
             }.onFailure { Log.w(TAG, "Failed to run notification action", it) }.getOrDefault(false)
         }
@@ -189,7 +211,8 @@ class FreefallNotificationListener : NotificationListenerService() {
                 } else {
                     null
                 }
-            val pending = synchronized(intentLock) { contentIntents[item.key] }
+            val live = currentNotification(item) ?: return false
+            val pending = live.notification.contentIntent
             if (pending != null) {
                 val sent =
                     runCatching {
@@ -230,7 +253,7 @@ class FreefallNotificationListener : NotificationListenerService() {
                                 append(cleanLine(item.text, MAX_PROMPT_TEXT_CHARS))
                             }
                         }
-                    "- ${item.appLabel} ($age): $headline"
+                    "- ${cleanLine(item.appLabel, 60)} ($age): $headline"
                 }
             return "Current active phone notifications (${relevant.size}):\n${lines.joinToString("\n")}"
         }

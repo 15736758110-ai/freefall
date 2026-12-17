@@ -15,7 +15,11 @@ data class ScreenRouteStatus(
 
 data class ScreenControlStatus(
     val routes: List<ScreenRouteStatus> = emptyList(),
+    val shizukuAccess: String? = null,
+    val virtualDisplayStatus: String? = null,
 ) {
+    val shizukuReady: Boolean get() = shizukuAccess == ShizukuControlHost.ALLOWED
+
     val activeRoute: ScreenRouteStatus?
         get() = routes.firstOrNull { it.health == ScreenRouteStatus.Health.READY }
 

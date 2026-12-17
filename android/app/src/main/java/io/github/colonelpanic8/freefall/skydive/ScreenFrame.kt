@@ -6,10 +6,21 @@ import androidx.core.graphics.scale
 import java.io.Closeable
 import kotlin.math.sqrt
 
+internal data class FrameStamp(
+    val sequence: Long,
+    val timestampNanos: Long,
+    val lastInputSequence: Long,
+    val lastInputNanos: Long,
+) {
+    val fresh: Boolean
+        get() = lastInputNanos == 0L || (sequence > lastInputSequence && timestampNanos > lastInputNanos)
+}
+
 internal class ScreenFrame(
     val bitmap: Bitmap,
     screenWidth: Int,
     screenHeight: Int,
+    val stamp: FrameStamp? = null,
 ) : Closeable {
     val display = SkydiveDisplay(bitmap.width, bitmap.height, screenWidth, screenHeight)
 

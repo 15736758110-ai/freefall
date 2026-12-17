@@ -2,8 +2,10 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="sharedpref" path="freefall.secrets.xml" />
+        <exclude domain="sharedpref" path="freefall.access.xml" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="sharedpref" path="freefall.secrets.xml" />
+        <exclude domain="sharedpref" path="freefall.access.xml" />
     </device-transfer>
 </data-extraction-rules>

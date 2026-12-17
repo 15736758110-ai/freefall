@@ -5,6 +5,11 @@ import kotlin.math.sqrt
 
 /** Retain only the smoothed level and whether the current recording saw nonzero samples. */
 internal class MicrophoneLevel {
+    @Volatile var failed = false
+
+    @Volatile var sampleCount = 0L
+        private set
+
     @Volatile var level = 0f
         private set
 
@@ -31,6 +36,7 @@ internal class MicrophoneLevel {
             index += 2
         }
         if (index > 0) {
+            sampleCount++
             if (power > 0) hasSignal = true
             val rms = sqrt(power / (index / 2))
             level = maxOf(level * 0.91f, sqrt(rms / 4000.0).toFloat().coerceAtMost(1f))

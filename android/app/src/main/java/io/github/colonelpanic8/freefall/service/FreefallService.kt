@@ -13,21 +13,11 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
-import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import io.github.colonelpanic8.freefall.MainActivity
 import io.github.colonelpanic8.freefall.R
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.withTimeoutOrNull
-
-enum class ServiceCoverage {
-    NONE,
-    SHORT_SERVICE,
-    LONG_RUNNING,
-}
 
 data class NotificationSnapshot(
     val title: String,
@@ -60,6 +50,9 @@ class FreefallService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private var coverage = ServiceCoverage.NONE
     private var boundMicrophone = false
+    private var requestedMicrophone = false
+    private var owner = 0L
+    private var latestStart = 0
     private var lastContent: NotificationSnapshot? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private val host get() = application as? FreefallServiceHost
@@ -80,41 +73,51 @@ class FreefallService : Service() {
         flags: Int,
         startId: Int,
     ): Int {
-        if (coverage == ServiceCoverage.NONE && !promote()) {
-            gate.startRejected()
-            promotion.value = ServiceCoverage.NONE
-            host?.onServiceStoppedUnexpectedly(START_DENIED)
-            stopSelf()
+        latestStart = startId
+        val id = intent?.getLongExtra(EXTRA_ATTEMPT, 0L) ?: 0L
+        if (intent?.action != null) {
+            if (id == owner && id == gate.current?.id) {
+                when (intent.action) {
+                    ACTION_END -> host?.onEndFromNotification()
+                    ACTION_TOGGLE_MIC -> host?.onToggleMuteFromNotification()
+                    ACTION_INTERRUPT -> host?.onInterruptFromNotification()
+                }
+            }
+            if (gate.canStop) stopCoverage()
             return START_NOT_STICKY
         }
-        if (intent?.action == ACTION_UPGRADE && coverage == ServiceCoverage.SHORT_SERVICE) {
-            tryPromote(ServiceCoverage.LONG_RUNNING)
+        val ownsStart = gate.current?.id == id
+        if (ownsStart) {
+            owner = id
+            instance = this
         }
-        promotion.value = coverage
-        when (intent?.action) {
-            ACTION_END -> host?.onEndFromNotification()
-            ACTION_TOGGLE_MIC -> host?.onToggleMuteFromNotification()
-            ACTION_INTERRUPT -> host?.onInterruptFromNotification()
+        if (ownsStart || coverage == ServiceCoverage.NONE) {
+            if (!promote()) {
+                gate.delivered(id, ServiceBinding(ServiceCoverage.NONE, false))
+                if (gate.canStop || ownsStart) stopCoverage()
+                return START_NOT_STICKY
+            }
         }
-        if (gate.foregrounded()) {
+        gate.delivered(id, ServiceBinding(coverage, boundMicrophone))
+        if (gate.canStop) {
             stopCoverage()
-            return START_NOT_STICKY
+        } else {
+            handler.removeCallbacks(ticker)
+            handler.post(ticker)
         }
-        handler.removeCallbacks(ticker)
-        if (coverage != ServiceCoverage.NONE) handler.post(ticker)
         return START_NOT_STICKY
     }
 
     private fun refresh() {
         val currentHost = host ?: return
-        if (!currentHost.isSessionActive()) {
-            stopCoverage()
+        if (owner != gate.current?.id || !currentHost.isSessionActive()) {
+            if (gate.canStop) stopCoverage()
             return
         }
         val content = currentHost.notificationSnapshot()
         val wantedMic = currentHost.wantsMicrophone()
         syncWakeLock(currentHost.wantsWakeLock())
-        if (wantedMic != boundMicrophone) {
+        if (wantedMic != requestedMicrophone) {
             runCatching {
                 bind(buildNotification(content), coverage, wantedMic)
                 lastContent = content
@@ -149,7 +152,6 @@ class FreefallService : Service() {
             return false
         }
         coverage = mode
-        promotion.value = mode
         syncWakeLock(host?.wantsWakeLock() == true)
         return true
     }
@@ -181,8 +183,9 @@ class FreefallService : Service() {
                 startForeground(NOTIFICATION_ID, notification, baseType)
             }
         }
-        microphoneRefused = refused
-        boundMicrophone = wantedMic
+        requestedMicrophone = wantedMic
+        boundMicrophone = wantedMic && !refused
+        gate.current?.takeIf { it.id == owner }?.binding = ServiceBinding(mode, boundMicrophone)
     }
 
     private fun buildNotification(snapshot: NotificationSnapshot): Notification {
@@ -195,11 +198,15 @@ class FreefallService : Service() {
                 },
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
-        val stopIntent =
+
+        fun actionIntent(actionName: String): PendingIntent =
             PendingIntent.getService(
                 this,
-                1,
-                Intent(this, FreefallService::class.java).apply { action = ACTION_END },
+                owner.hashCode(),
+                Intent(this, FreefallService::class.java).apply {
+                    action = actionName
+                    putExtra(EXTRA_ATTEMPT, owner)
+                },
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
         val builder =
@@ -214,28 +221,14 @@ class FreefallService : Service() {
                 .setShowWhen(false)
                 .setContentIntent(openIntent)
                 .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-                .addAction(0, "End Freefall", stopIntent)
+                .addAction(0, "End Freefall", actionIntent(ACTION_END))
                 .setPriority(NotificationCompat.PRIORITY_LOW)
 
         if (snapshot.canInterrupt) {
-            val interruptIntent =
-                PendingIntent.getService(
-                    this,
-                    3,
-                    Intent(this, FreefallService::class.java).apply { action = ACTION_INTERRUPT },
-                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-                )
-            builder.addAction(0, "Interrupt", interruptIntent)
+            builder.addAction(0, "Interrupt", actionIntent(ACTION_INTERRUPT))
         }
         if (!snapshot.pausedInApp && snapshot.canToggleMic) {
-            val muteIntent =
-                PendingIntent.getService(
-                    this,
-                    2,
-                    Intent(this, FreefallService::class.java).apply { action = ACTION_TOGGLE_MIC },
-                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-                )
-            builder.addAction(0, if (snapshot.micMuted) "Unmute" else "Mute", muteIntent)
+            builder.addAction(0, if (snapshot.micMuted) "Unmute" else "Mute", actionIntent(ACTION_TOGGLE_MIC))
         } else if (snapshot.pausedInApp) {
             builder.addAction(0, "Open", openIntent)
         }
@@ -265,32 +258,31 @@ class FreefallService : Service() {
     private fun stopCoverage() {
         releaseWakeLock()
         coverage = ServiceCoverage.NONE
-        promotion.value = ServiceCoverage.NONE
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        stopSelf(latestStart)
     }
 
     override fun onDestroy() {
         releaseWakeLock()
         handler.removeCallbacks(ticker)
-        val unexpected = coverage != ServiceCoverage.NONE && host?.isSessionActive() == true
+        val unexpected = coverage != ServiceCoverage.NONE && gate.current?.id == owner && host?.isSessionActive() == true
         coverage = ServiceCoverage.NONE
-        if (promotion.value != null) promotion.value = ServiceCoverage.NONE
-        gate.destroyed()
+        if (instance === this) instance = null
         if (unexpected) {
             host?.onServiceStoppedUnexpectedly("Android stopped Freefall's background session service.")
         }
         super.onDestroy()
     }
 
-    override fun onTimeout(startId: Int) = timedOut()
+    override fun onTimeout(startId: Int) = timedOut(startId)
 
     override fun onTimeout(
         startId: Int,
         fgsType: Int,
-    ) = timedOut()
+    ) = timedOut(startId)
 
-    private fun timedOut() {
+    private fun timedOut(startId: Int) {
+        if (startId != latestStart || gate.current?.id != owner) return
         if (host?.isSessionActive() == true) {
             if (tryPromote(ServiceCoverage.LONG_RUNNING)) return
             host?.onServiceStoppedUnexpectedly(START_DENIED)
@@ -301,21 +293,21 @@ class FreefallService : Service() {
     companion object {
         private const val CHANNEL_ID = "freefall.session"
         private const val NOTIFICATION_ID = 77
-        private const val ACTION_UPGRADE = "io.github.colonelpanic8.freefall.UPGRADE"
+        private const val EXTRA_ATTEMPT = "attempt_id"
         private const val ACTION_END = "io.github.colonelpanic8.freefall.END"
         private const val ACTION_TOGGLE_MIC = "io.github.colonelpanic8.freefall.TOGGLE_MIC"
         private const val ACTION_INTERRUPT = "io.github.colonelpanic8.freefall.INTERRUPT"
         private const val START_DENIED = "Android did not allow Freefall to keep running in the background."
         private const val WAKE_LOCK_TAG = "freefall:virtual_display"
         private const val WAKE_LOCK_MAX_MILLIS = 60L * 60L * 1000L
-        private const val START_TIMEOUT_MILLIS = 8_000L
-        private const val TAG = "FreefallService"
-
-        @Volatile var microphoneRefused = false
-            private set
-
         private val gate = ForegroundServiceGate()
-        private val promotion = MutableStateFlow<ServiceCoverage?>(ServiceCoverage.NONE)
+        private var instance: FreefallService? = null
+
+        internal fun coversMicrophone(id: Long): Boolean =
+            gate.current
+                ?.takeIf { it.id == id }
+                ?.binding
+                ?.microphone == true
 
         fun ensureChannel(context: Context) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -327,50 +319,34 @@ class FreefallService : Service() {
         }
 
         fun retryUpgrade(context: Context) {
-            if (promotion.value == ServiceCoverage.LONG_RUNNING || promotion.value == null) return
-            if ((context.applicationContext as? FreefallServiceHost)?.isSessionActive() != true) return
-            start(context, upgrade = true)
+            val service = instance ?: return
+            if (gate.current?.id != service.owner || service.coverage == ServiceCoverage.NONE) return
+            val host = context.applicationContext as? FreefallServiceHost ?: return
+            if (!host.isSessionActive()) return
+            if (service.coverage == ServiceCoverage.SHORT_SERVICE || (host.wantsMicrophone() && !service.boundMicrophone)) {
+                service.tryPromote(ServiceCoverage.LONG_RUNNING)
+            }
         }
 
-        fun start(
+        internal suspend fun ensureStarted(
             context: Context,
-            upgrade: Boolean = false,
+            id: Long,
+        ): ServiceBinding {
+            val request = gate.starting(id)
+            try {
+                val intent = Intent(context, FreefallService::class.java).putExtra(EXTRA_ATTEMPT, id)
+                checkNotNull(ContextCompat.startForegroundService(context, intent))
+            } catch (_: RuntimeException) {
+                gate.delivered(id, ServiceBinding(ServiceCoverage.NONE, false))
+            }
+            return request.promoted.await()
+        }
+
+        internal fun stop(
+            context: Context,
+            id: Long,
         ) {
-            val previous = promotion.value
-            promotion.value = null
-            val ok =
-                gate.requestStart {
-                    ContextCompat.startForegroundService(
-                        context,
-                        Intent(context, FreefallService::class.java).apply {
-                            if (upgrade) action = ACTION_UPGRADE
-                        },
-                    )
-                }
-            if (!ok) {
-                promotion.value = if (upgrade && previous == ServiceCoverage.SHORT_SERVICE) previous else ServiceCoverage.NONE
-            }
-        }
-
-        suspend fun ensureStarted(context: Context): Boolean {
-            val current = promotion.value
-            if (current != ServiceCoverage.LONG_RUNNING && current != ServiceCoverage.SHORT_SERVICE) start(context)
-            val mode = withTimeoutOrNull(START_TIMEOUT_MILLIS) { promotion.first { it != null } }
-            if (mode == null) {
-                Log.w(TAG, "Timed out waiting for FreefallService foreground promotion")
-                gate.startRejected()
-                promotion.value = ServiceCoverage.NONE
-                runCatching { context.stopService(Intent(context, FreefallService::class.java)) }
-                return false
-            }
-            return mode != ServiceCoverage.NONE
-        }
-
-        fun stop(context: Context) {
-            if (gate.stopping()) {
-                promotion.value = ServiceCoverage.NONE
-                context.stopService(Intent(context, FreefallService::class.java))
-            }
+            if (gate.stop(id)) context.stopService(Intent(context, FreefallService::class.java))
         }
     }
 }
