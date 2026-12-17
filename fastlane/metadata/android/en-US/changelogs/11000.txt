@@ -1,0 +1,2 @@
+* Added: Dedicated Android **Voice assistant mode** (triggered automatically as Android's Digital Assistant—locked or unlocked—or via the **Voice assistant** button in Freefall) that always runs on the offscreen virtual display with live microphone and TTS reply readback without changing your normal Screen Share settings.
+* ...see CHANGELOG.md for the rest.

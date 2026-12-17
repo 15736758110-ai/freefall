@@ -2,6 +2,12 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.11.0]
+
+### Added
+- Dedicated Android **Voice assistant mode** (triggered automatically as Android's Digital Assistant—locked or unlocked—or via the **Voice assistant** button in Freefall) that always runs on the offscreen virtual display with live microphone and TTS reply readback without changing your normal Screen Share settings.
+- Virtual-display notification access via Android `NotificationListenerService` (**Settings → Voice & Assistant → Notification access**): passes active notification summaries into virtual-display sessions and launches a live `Notifications` panel onto the virtual display via `@ff notifications` or the preview **Notifs** button (with Open, quick actions, and Dismiss).
+
 ## [0.10.0]
 
 ### Added
