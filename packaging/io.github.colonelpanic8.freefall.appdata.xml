@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.12.4" date="2026-12-17">
+      <description>
+        <p>The Android voice assistant plays a chime when it starts listening and another when the session ends.</p>
+      </description>
+    </release>
     <release version="0.12.3" date="2026-12-17">
       <description>
         <p>Improved Android voice assistant startup and interruption. Locked use and automatic notification sharing now require separate opt-ins. Freefall preserves microphone mute and leaves physical display power to Android.</p>

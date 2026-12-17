@@ -2,6 +2,11 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.12.4]
+
+### Added
+- The Android voice assistant plays a rising chime when it starts listening and a falling chime when the session ends.
+
 ## [0.12.3]
 
 ### Changed

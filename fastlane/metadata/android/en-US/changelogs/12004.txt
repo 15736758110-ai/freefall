@@ -1,0 +1,1 @@
+* Added: The Android voice assistant plays a rising chime when it starts listening and a falling chime when the session ends.
