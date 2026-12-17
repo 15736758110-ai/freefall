@@ -3,6 +3,7 @@
 package io.github.colonelpanic8.freefall.skydive
 
 import android.media.AudioDeviceInfo
+import android.media.MediaRecorder
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
@@ -69,4 +70,78 @@ class SpeechPlaybackTest {
         assertTrue(privateOutputs(listOf(AudioDeviceInfo.TYPE_BLE_HEADSET)))
         assertTrue(privateOutputs(listOf(AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_HEADSET)))
     }
+
+    @Test
+    fun `listening audio avoids VoIP communication mode unless speaker barge-in is enabled`() {
+        val standard = ListeningAudioConfig.forSession(speakerBargeIn = false)
+        assertEquals(MediaRecorder.AudioSource.VOICE_RECOGNITION, standard.audioSource)
+        assertFalse(standard.useHardwareAcousticEchoCanceler)
+        assertTrue(standard.useHardwareNoiseSuppressor)
+
+        val speakerBargeIn = ListeningAudioConfig.forSession(speakerBargeIn = true)
+        assertEquals(MediaRecorder.AudioSource.VOICE_COMMUNICATION, speakerBargeIn.audioSource)
+        assertTrue(speakerBargeIn.useHardwareAcousticEchoCanceler)
+        assertTrue(speakerBargeIn.useHardwareNoiseSuppressor)
+    }
+
+    @Test
+    fun `audio focus lease stays balanced across overlapping utterances and failures`() =
+        runTest {
+            var acquires = 0
+            var releases = 0
+            var grant = true
+            val lease =
+                AudioFocusLease {
+                    acquires++
+                    if (grant) {
+                        { releases++ }
+                    } else {
+                        null
+                    }
+                }
+            val playback =
+                SpeechPlayback(this, {}) { speaking ->
+                    if (speaking) lease.acquire() else lease.release()
+                }
+
+            // Failed focus grant does not block later retries.
+            grant = false
+            lease.acquire()
+            assertFalse(lease.held)
+            assertEquals(1, acquires)
+            assertEquals(0, releases)
+
+            // Overlapping speech keeps a single focus grant until playback completes.
+            grant = true
+            playback.start(10) { true }
+            val first = playback.activeId
+            assertTrue(lease.held)
+            assertEquals(2, acquires)
+            assertEquals(0, releases)
+
+            playback.start(10) { true }
+            val second = playback.activeId
+            assertTrue(lease.held)
+            assertEquals(2, acquires)
+            assertEquals(0, releases)
+
+            playback.finished(first)
+            advanceTimeBy(300)
+            assertTrue(lease.held)
+            assertEquals(0, releases)
+
+            playback.finished(second)
+            advanceUntilIdle()
+            assertFalse(lease.held)
+            assertEquals(1, releases)
+
+            // Extra release is a no-op; failed play immediately releases focus.
+            lease.release()
+            assertEquals(1, releases)
+
+            playback.start(5) { false }
+            assertFalse(lease.held)
+            assertEquals(3, acquires)
+            assertEquals(2, releases)
+        }
 }

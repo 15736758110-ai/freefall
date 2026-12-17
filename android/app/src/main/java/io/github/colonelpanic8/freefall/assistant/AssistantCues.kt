@@ -105,7 +105,7 @@ internal class AssistantCuePlayer {
 
     private companion object {
         const val TAG = "FreefallAssistantCue"
-        const val SAMPLE_RATE = 44_100
+        const val SAMPLE_RATE = 48_000
         const val NOTE_MS = 220
         const val NOTE_STRIDE_MS = 90
         const val LOW_HZ = 659.25

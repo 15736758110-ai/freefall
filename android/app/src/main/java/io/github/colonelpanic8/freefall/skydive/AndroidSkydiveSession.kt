@@ -8,7 +8,6 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.media.AudioManager
-import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -118,6 +117,7 @@ internal class AndroidSkydiveSession(
     private val screenLevel = MicrophoneLevel()
     private val level = { screenLevel.level }
     private var listeningFactory: PeerConnectionFactory? = null
+    private var listeningAudio = ListeningAudioConfig.forSession(speakerBargeIn = false)
     private val audio = checkNotNull(app.getSystemService(AudioManager::class.java))
     private val main = Handler(Looper.getMainLooper())
     private val inputs = Mutex()
@@ -311,8 +311,13 @@ internal class AndroidSkydiveSession(
             silent = microphone()
             if (goal.isBlank() || forceTts) silent?.let { throw SkydiveFailure(it) }
             if (silent == null) {
+                val audioConfig =
+                    ListeningAudioConfig.forSession(
+                        speakerBargeIn = forceTts && settings.current.bargeInMode == BargeInMode.ALWAYS,
+                    )
+                listeningAudio = audioConfig
                 screenLevel.onRmsSample = bargeInDetector::observeRms
-                listeningFactory = factory.createListeningFactory(screenLevel, headset?.preferredInput(audio))
+                listeningFactory = factory.createListeningFactory(screenLevel, headset?.preferredInput(audio), audioConfig)
             }
             negotiate(goal)
         }
@@ -428,7 +433,7 @@ internal class AndroidSkydiveSession(
         if (Build.VERSION.SDK_INT >= 29) {
             val captures =
                 audio.activeRecordingConfigurations.filter {
-                    it.clientAudioSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION
+                    it.clientAudioSource == listeningAudio.audioSource
                 }
             if (captures.isNotEmpty() && captures.all { it.isClientSilenced }) return "Android is silencing Freefall's microphone."
         }

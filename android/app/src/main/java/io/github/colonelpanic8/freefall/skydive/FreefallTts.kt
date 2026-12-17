@@ -2,28 +2,56 @@ package io.github.colonelpanic8.freefall.skydive
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.os.Build
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import androidx.annotation.MainThread
+import androidx.annotation.RequiresApi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 
+/** Holds at most one active audio-focus grant and releases it cleanly when speech ends. */
+internal class AudioFocusLease(
+    private val acquireFocus: () -> (() -> Unit)?,
+) {
+    private var releaseFocus: (() -> Unit)? = null
+    val held get() = releaseFocus != null
+
+    fun acquire() {
+        if (releaseFocus != null) return
+        releaseFocus = acquireFocus()
+    }
+
+    fun release() {
+        val action = releaseFocus ?: return
+        releaseFocus = null
+        action()
+    }
+}
+
 internal class FreefallTts(
     context: Context,
     onSpeakingChanged: (Boolean) -> Unit = {},
 ) {
     private val app = context.applicationContext
+    private val audio = app.getSystemService(AudioManager::class.java)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var engine: TextToSpeech? = null
     private var ready = false
     private var closed = false
     private var latest: String? = null
-    private val playback = SpeechPlayback(scope, { withEngine { stop() } }, onSpeakingChanged)
+    private val focus = AudioFocusLease(::requestAudioFocus)
+    private val playback =
+        SpeechPlayback(scope, { withEngine { stop() } }) { speaking ->
+            if (speaking) focus.acquire() else focus.release()
+            onSpeakingChanged(speaking)
+        }
     val activeId get() = playback.activeId
     val attributes: AudioAttributes =
         AudioAttributes
@@ -58,9 +86,58 @@ internal class FreefallTts(
         if (closed) return
         closed = true
         stop()
+        focus.release()
         scope.cancel()
         withEngine { shutdown() }
         engine = null
+    }
+
+    private fun requestAudioFocus(): (() -> Unit)? {
+        val manager = audio ?: return null
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= 26) {
+                requestAudioFocusO(manager)
+            } else {
+                @Suppress("DEPRECATION")
+                val granted =
+                    manager.requestAudioFocus(
+                        null,
+                        AudioManager.STREAM_MUSIC,
+                        AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
+                    ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+                if (granted) {
+                    {
+                        @Suppress("DEPRECATION")
+                        try {
+                            manager.abandonAudioFocus(null)
+                        } catch (error: RuntimeException) {
+                            Log.w(TAG, "Could not release audio focus", error)
+                        }
+                        Unit
+                    }
+                } else {
+                    null
+                }
+            }
+        }.onFailure { Log.w(TAG, "Audio focus request failed", it) }.getOrNull()
+    }
+
+    @RequiresApi(26)
+    private fun requestAudioFocusO(manager: AudioManager): (() -> Unit)? {
+        val request =
+            AudioFocusRequest
+                .Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                .setAudioAttributes(attributes)
+                .setOnAudioFocusChangeListener {}
+                .build()
+        if (manager.requestAudioFocus(request) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return null
+        return {
+            try {
+                manager.abandonAudioFocusRequest(request)
+            } catch (error: RuntimeException) {
+                Log.w(TAG, "Could not release audio focus", error)
+            }
+        }
     }
 
     private fun withEngine(action: TextToSpeech.() -> Unit) {
