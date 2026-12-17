@@ -1,0 +1,2 @@
+* Added: Dedicated Android **Voice assistant** settings sub-page organizing Digital assistant setup, Notification access, Unrestricted battery (Doze) status, hands-free virtual display mode, normal-session TTS, and interruption controls.
+* ...see CHANGELOG.md for the rest.

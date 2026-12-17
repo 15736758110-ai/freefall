@@ -2,6 +2,16 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.12.0]
+
+### Added
+- Dedicated Android **Voice assistant** settings sub-page organizing Digital assistant setup, Notification access, Unrestricted battery (Doze) status, hands-free virtual display mode, normal-session TTS, and interruption controls.
+- Soft **Interrupt** action (without closing the session) available via re-triggering Android's assistant gesture, the lock-screen assistant card, the in-app active bar, and the ongoing notification—immediately stopping TTS and aborting remaining queued inputs in the current batch.
+- Configurable **Voice barge-in** (`Off` / `Headphones` [default] / `Always (beta)`) so talking over Freefall on Bluetooth, wired, or USB headphones cuts off TTS immediately while keeping the phone speaker echo-gated by default.
+
+### Fixed
+- Hardened Android session startup, teardown, and sleep reliability: added timeouts to foreground service promotion and session shutdown so cancelled or stalled sessions cannot stay stuck active, switched Skydive signaling to non-blocking OkHttp `enqueue`, failed fast on WebRTC `ICE FAILED`, recovered from dead Shizuku binders, and powered off all physical panels on foldable devices when running headless.
+
 ## [0.11.1]
 
 ### Fixed
