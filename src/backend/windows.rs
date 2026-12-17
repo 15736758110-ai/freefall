@@ -62,6 +62,9 @@ pub struct Windows {
     cursor: Cursor,
     enigo: Option<Arc<Mutex<Enigo>>>,
     buttons: BTreeSet<String>,
+    held_keys: Vec<EnigoKey>,
+    #[cfg(test)]
+    key_events: Option<Vec<(EnigoKey, Direction)>>,
     pub modifiers: Vec<String>,
     pending_keys: Vec<EnigoKey>,
 }
@@ -73,6 +76,9 @@ impl Windows {
             monitor,
             enigo: None,
             buttons: BTreeSet::new(),
+            held_keys: vec![],
+            #[cfg(test)]
+            key_events: None,
             modifiers: vec![],
             pending_keys: vec![],
         }
@@ -82,6 +88,10 @@ impl Windows {
     where
         F: FnOnce(&mut Enigo) -> Result<()> + Send + 'static,
     {
+        #[cfg(test)]
+        if self.key_events.is_some() {
+            return Ok(());
+        }
         let enigo = if let Some(existing) = &self.enigo {
             existing.clone()
         } else {
@@ -176,7 +186,7 @@ impl Windows {
     }
 
     async fn start_pointer_modifiers(&mut self) -> Result<()> {
-        if self.modifiers.is_empty() {
+        if self.modifiers.is_empty() || !self.held_keys.is_empty() {
             return Ok(());
         }
         let mods: Vec<EnigoKey> = self
@@ -214,6 +224,7 @@ impl Windows {
             } else {
                 keys::enigo_key(key)?
             };
+        enigo_mods.retain(|m| !self.held_keys.contains(m));
         self.pending_keys = enigo_mods.clone();
         self.with_enigo(move |enigo| {
             for &m in &enigo_mods {
@@ -310,19 +321,73 @@ impl Windows {
         self.button(button, false).await
     }
 
-    async fn hold(&mut self, key: &str, down: bool) -> Result<()> {
-        if keys::enigo_button(key).is_ok() {
-            return self.button(key, down).await;
+    async fn key_edge(&mut self, key: EnigoKey, down: bool) -> Result<()> {
+        if self.held_keys.contains(&key) == down {
+            return Ok(());
         }
-        if !down && key.is_empty() {
-            self.release_buttons().await;
-            self.modifiers.clear();
+        let dir = if down {
+            // Record the press before awaiting I/O so cancellation can release it.
+            self.held_keys.push(key);
+            Direction::Press
         } else {
-            let target = keys::enigo_modifier(key)?;
+            Direction::Release
+        };
+        #[cfg(test)]
+        if let Some(events) = &mut self.key_events {
+            events.push((key, dir));
+        }
+        self.with_enigo(move |enigo| {
+            enigo
+                .key(key, dir)
+                .map_err(|e| anyhow!("Windows key event failed: {e}"))
+        })
+        .await?;
+        if !down {
+            self.held_keys.retain(|&held| held != key);
+        }
+        Ok(())
+    }
+
+    async fn hold(&mut self, key: &str, down: bool) -> Result<()> {
+        if key.is_empty() {
+            ensure!(!down, "Missing key, character or button in computer.hold");
+            self.release_buttons().await;
+            return self.release_held_keys().await;
+        }
+        if let Ok(target) = keys::enigo_modifier(key) {
             self.modifiers
                 .retain(|m| !keys::enigo_modifier(m).is_ok_and(|held| held == target));
             if down {
                 self.modifiers.push(key.to_owned());
+            }
+            if !self.held_keys.is_empty() {
+                self.key_edge(target, down).await?;
+            }
+            return Ok(());
+        }
+        let target = match keys::enigo_key(key)? {
+            // Enigo can fall back to typing Unicode, even on release.
+            EnigoKey::Unicode(c) if c.is_ascii_alphanumeric() => {
+                EnigoKey::Other(u32::from(c.to_ascii_uppercase()))
+            }
+            EnigoKey::Unicode(_) => bail!("Unsupported held key: {key}"),
+            key => key,
+        };
+        // Windows defers modifiers until an action needs them.
+        let mods = self
+            .modifiers
+            .iter()
+            .map(|m| keys::enigo_modifier(m))
+            .collect::<Result<Vec<_>>>()?;
+        if down {
+            for &m in &mods {
+                self.key_edge(m, true).await?;
+            }
+        }
+        self.key_edge(target, down).await?;
+        if !down && self.held_keys.iter().all(|k| mods.contains(k)) {
+            for m in mods.into_iter().rev() {
+                self.key_edge(m, false).await?;
             }
         }
         Ok(())
@@ -390,12 +455,16 @@ impl Windows {
                 release_result?;
             }
             "computer.hold" | "computer.release" => {
-                let key = cmd["key"]
-                    .as_str()
-                    .or_else(|| cmd["button"].as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                self.hold(&key, kind == "computer.hold").await?;
+                let down = kind == "computer.hold";
+                let field = |name: &str| cmd[name].as_str().filter(|s| !s.is_empty());
+                let key = field("key").or_else(|| field("character"));
+                if let Some(button) = field("button") {
+                    ensure!(key.is_none(), "Ambiguous keyboard and mouse target");
+                    self.button(&button.to_ascii_lowercase(), down).await?;
+                } else {
+                    self.hold(&key.unwrap_or("").to_ascii_lowercase(), down)
+                        .await?;
+                }
             }
             "computer.press" => {
                 let key = cmd["character"]
@@ -415,11 +484,20 @@ impl Windows {
         Ok(())
     }
 
+    async fn release_held_keys(&mut self) -> Result<()> {
+        self.modifiers.clear();
+        let mut result = self.release_pending_keys().await;
+        for key in self.held_keys.clone().into_iter().rev() {
+            result = result.and(self.key_edge(key, false).await);
+        }
+        result
+    }
+
     pub async fn execute(&mut self, kind: &str, cmd: &Value) -> Result<()> {
         let result = self.action(kind, cmd).await;
         if result.is_err() {
             self.release_buttons().await;
-            if let Err(e) = self.release_pending_keys().await {
+            if let Err(e) = self.release_held_keys().await {
                 eprintln!("[INPUT] Releasing keys: {e:#}");
             }
         }
@@ -436,10 +514,10 @@ impl Windows {
 
     pub async fn reset(&mut self) {
         self.release_buttons().await;
-        if let Err(e) = self.release_pending_keys().await {
+        if let Err(e) = self.release_held_keys().await {
             eprintln!("[INPUT] Releasing keys: {e:#}");
         }
-        self.modifiers.clear();
+        self.held_keys.clear();
         if let Some(enigo) = self.enigo.take() {
             let _ = tokio::task::spawn_blocking(move || drop(enigo)).await;
         }
@@ -545,6 +623,84 @@ mod tests {
         assert!(win.enigo.is_none());
 
         win.reset().await;
+        Ok(())
+    }
+
+    fn recording_input() -> Windows {
+        let mut win = Windows::new(Monitor::default_for(Compositor::Windows));
+        win.key_events = Some(vec![]);
+        win
+    }
+
+    #[tokio::test]
+    async fn holds_characters_once_and_releases_individual_keys() -> Result<()> {
+        use Direction::{Press, Release};
+        let mut win = recording_input();
+        let key = json!({"key": "", "character": "w"});
+        let alias = json!({"key": "W"});
+        let digit = json!({"character": "2"});
+        win.execute("computer.hold", &key).await?;
+        win.execute("computer.hold", &alias).await?;
+        win.execute("computer.hold", &digit).await?;
+        assert!(win.modifiers.is_empty());
+        win.execute("computer.release", &alias).await?;
+        win.execute("computer.release", &key).await?;
+        let w = EnigoKey::Other(u32::from(b'W'));
+        let two = EnigoKey::Other(u32::from(b'2'));
+        assert_eq!(win.held_keys, [two]);
+        win.execute("computer.release", &Value::Null).await?;
+        assert_eq!(
+            win.key_events.unwrap(),
+            [(w, Press), (two, Press), (w, Release), (two, Release)]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn holds_arrows_separately_from_mouse_buttons() -> Result<()> {
+        let mut win = recording_input();
+        let arrow = json!({"key": "left"});
+        let button = json!({"key": "", "button": "left"});
+        win.execute("computer.hold", &arrow).await?;
+        win.execute("computer.hold", &button).await?;
+        assert!(win.buttons.contains("left"));
+        win.execute("computer.release", &button).await?;
+        assert_eq!(win.held_keys, [EnigoKey::LeftArrow]);
+        win.reset().await;
+        assert!(win.held_keys.is_empty() && win.buttons.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn holds_modifiers_only_while_regular_keys_are_down() -> Result<()> {
+        let mut win = recording_input();
+        win.hold("ctrl", true).await?;
+        win.hold("up", true).await?;
+        assert_eq!(win.held_keys, [EnigoKey::Control, EnigoKey::UpArrow]);
+        win.start_pointer_modifiers().await?;
+        assert!(win.pending_keys.is_empty());
+        win.hold("control", false).await?;
+        assert_eq!(win.held_keys, [EnigoKey::UpArrow]);
+        win.hold("ctrl", true).await?;
+        win.hold("up", false).await?;
+        assert!(win.held_keys.is_empty());
+        assert_eq!(win.modifiers, ["ctrl"]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_holds_release_previous_keys() -> Result<()> {
+        let mut win = recording_input();
+        for invalid in [
+            json!({}),
+            json!({"key": "unknown"}),
+            json!({"character": "ab"}),
+            json!({"button": "left", "key": "a"}),
+        ] {
+            win.hold("space", true).await?;
+            assert!(win.execute("computer.hold", &invalid).await.is_err());
+            assert!(win.held_keys.is_empty());
+        }
         Ok(())
     }
 
