@@ -2,6 +2,11 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.9.1]
+
+### Fixed
+- Fixed Android launch crash (`StackOverflowError`) when Shizuku is already running: broke the circular lazy initialization between `shizukuHost` and `controller` in `FreefallApplication` and guarded `ShizukuControlHost` against synchronous sticky binder callbacks during construction.
+
 ## [0.9.0]
 
 ### Added

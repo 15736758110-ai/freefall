@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.9.1" date="2026-12-16">
+      <description>
+        <p>Fixed an Android crash on launch (StackOverflowError) caused by circular lazy initialization between shizukuHost and controller when Shizuku is already running.</p>
+      </description>
+    </release>
     <release version="0.9.0" date="2026-12-16">
       <description>
         <p>Added opt-in experimental virtual display mode on Android (API 33+ with Shizuku) to run apps on an offscreen display that stays active even while the phone is locked.</p>
