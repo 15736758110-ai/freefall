@@ -64,7 +64,6 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import io.github.colonelpanic8.freefall.auth.ChatGptAccount
 import io.github.colonelpanic8.freefall.control.ScreenControlStatus
 import io.github.colonelpanic8.freefall.control.ScreenRouteStatus
-import io.github.colonelpanic8.freefall.data.BargeInMode
 import io.github.colonelpanic8.freefall.data.FreefallSettings
 import io.github.colonelpanic8.freefall.data.OverlayRestMode
 import io.github.colonelpanic8.freefall.data.SettingsSnapshot
@@ -137,7 +136,6 @@ internal fun SettingsSheet(
     microphoneGranted: Boolean,
     defaultAssistant: Boolean,
     onTtsModeChange: (TtsMode) -> Unit,
-    onBargeInModeChange: (BargeInMode) -> Unit,
     onAssistantRetriggerInterruptChange: (Boolean) -> Unit,
     onRequestShizuku: () -> Unit,
     onOpenShizuku: () -> Unit,
@@ -183,7 +181,6 @@ internal fun SettingsSheet(
                 onDone = onDismiss,
                 onAssistantHandsFreeChange = onAssistantHandsFreeChange,
                 onTtsModeChange = onTtsModeChange,
-                onBargeInModeChange = onBargeInModeChange,
                 onAssistantRetriggerInterruptChange = onAssistantRetriggerInterruptChange,
             )
             return@ModalBottomSheet
@@ -238,18 +235,12 @@ internal fun SettingsSheet(
 
             // 2b. Voice Assistant (dedicated sub-page)
             SectionLabel("VOICE ASSISTANT")
-            val bargeInLabel =
-                when (settings.bargeInMode) {
-                    BargeInMode.OFF -> "Barge-in off"
-                    BargeInMode.HEADPHONES -> "Barge-in on headphones"
-                    BargeInMode.ALWAYS -> "Barge-in always (beta)"
-                }
             val assistantSummary =
                 buildList {
                     if (virtualDisplaySupported && settings.assistantHandsFree) add("Hands-free virtual display")
-                    add(bargeInLabel)
                     if (settings.allowLockedAssistant) add("Allowed while locked")
                     if (canReadNotifications && settings.shareNotificationSummary) add("Notification summaries on")
+                    if (isEmpty()) add("Gesture and speech settings")
                 }.joinToString(" · ")
             BorderedCard(
                 modifier = Modifier.clickable { page = SettingsPage.VOICE_ASSISTANT },
@@ -527,7 +518,6 @@ private fun VoiceAssistantSettingsPage(
     onDone: () -> Unit,
     onAssistantHandsFreeChange: (Boolean) -> Unit,
     onTtsModeChange: (TtsMode) -> Unit,
-    onBargeInModeChange: (BargeInMode) -> Unit,
     onAssistantRetriggerInterruptChange: (Boolean) -> Unit,
 ) {
     val context = LocalContext.current
@@ -707,50 +697,17 @@ private fun VoiceAssistantSettingsPage(
             }
         }
 
-        // 3. Interrupting & barge-in
+        // 3. Interrupting
         SectionLabel("INTERRUPTING")
         BorderedCard {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("Voice barge-in", style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        when (settings.bargeInMode) {
-                            BargeInMode.OFF -> {
-                                "Pause the mic while speaking to prevent echo. Use Interrupt or the assistant gesture to cut in."
-                            }
-
-                            BargeInMode.HEADPHONES -> {
-                                "Listen for interruptions on headphones. Pause the mic on speaker or when the route is unknown."
-                            }
-
-                            BargeInMode.ALWAYS -> {
-                                "Also listen while the speaker is playing. Loud replies or background noise can trigger an interruption."
-                            }
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                SegmentedRow(
-                    options =
-                        listOf(
-                            BargeInMode.OFF.name to "Off",
-                            BargeInMode.HEADPHONES.name to "Headphones",
-                            BargeInMode.ALWAYS.name to "Always (beta)",
-                        ),
-                    selected = settings.bargeInMode.name,
-                    onSelect = { onBargeInModeChange(BargeInMode.valueOf(it)) },
-                )
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                SettingSwitchRow(
-                    title = "Assistant gesture interrupts",
-                    subtitle =
-                        "Use the gesture to stop speech and queued actions. Interrupting starts a new conversation on the " +
-                            "same display. Wait for Listening before speaking.",
-                    checked = settings.assistantRetriggerInterrupt,
-                    onCheckedChange = onAssistantRetriggerInterruptChange,
-                )
-            }
+            SettingSwitchRow(
+                title = "Assistant gesture interrupts",
+                subtitle =
+                    "Use the gesture to stop speech and queued actions. Interrupting starts a new conversation on the " +
+                        "same display. Wait for Listening before speaking.",
+                checked = settings.assistantRetriggerInterrupt,
+                onCheckedChange = onAssistantRetriggerInterruptChange,
+            )
         }
         Spacer(Modifier.height(8.dp))
     }

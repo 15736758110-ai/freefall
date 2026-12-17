@@ -52,8 +52,8 @@ internal class FreefallTts(
             if (speaking) focus.acquire() else focus.release()
             onSpeakingChanged(speaking)
         }
-    val activeId get() = playback.activeId
-    val attributes: AudioAttributes =
+    private val activeId get() = playback.activeId
+    private val attributes: AudioAttributes =
         AudioAttributes
             .Builder()
             .setUsage(if (Build.VERSION.SDK_INT >= 26) AudioAttributes.USAGE_ASSISTANT else AudioAttributes.USAGE_MEDIA)

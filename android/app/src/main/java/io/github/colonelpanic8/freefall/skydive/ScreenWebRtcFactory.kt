@@ -9,31 +9,7 @@ import org.webrtc.ScreenEncoderFactory
 import org.webrtc.audio.JavaAudioDeviceModule
 import java.util.concurrent.locks.LockSupport
 
-internal data class ListeningAudioConfig(
-    val audioSource: Int,
-    val useHardwareAcousticEchoCanceler: Boolean,
-    val useHardwareNoiseSuppressor: Boolean,
-) {
-    companion object {
-        /**
-         * Use [MediaRecorder.AudioSource.VOICE_RECOGNITION] without hardware AEC by default so
-         * Android does not engage VoIP / speakerphone DSP or downgrade media playback while
-         * Freefall is listening. Only request [MediaRecorder.AudioSource.VOICE_COMMUNICATION] +
-         * hardware AEC when speakerphone barge-in explicitly needs echo cancellation.
-         */
-        fun forSession(speakerBargeIn: Boolean): ListeningAudioConfig =
-            ListeningAudioConfig(
-                audioSource =
-                    if (speakerBargeIn) {
-                        MediaRecorder.AudioSource.VOICE_COMMUNICATION
-                    } else {
-                        MediaRecorder.AudioSource.VOICE_RECOGNITION
-                    },
-                useHardwareAcousticEchoCanceler = speakerBargeIn,
-                useHardwareNoiseSuppressor = true,
-            )
-    }
-}
+internal const val LISTENING_AUDIO_SOURCE = MediaRecorder.AudioSource.VOICE_RECOGNITION
 
 /** Lazily owns native WebRTC PeerConnectionFactories for screen-only and listening sessions. */
 class ScreenWebRtcFactory(
@@ -56,7 +32,7 @@ class ScreenWebRtcFactory(
             JavaAudioDeviceModule
                 .builder(appContext)
                 .setSampleRate(48_000)
-                .setAudioSource(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                .setAudioSource(LISTENING_AUDIO_SOURCE)
                 .setUseHardwareAcousticEchoCanceler(false)
                 .setUseHardwareNoiseSuppressor(false)
                 .setEnableVolumeLogger(false)
@@ -83,20 +59,19 @@ class ScreenWebRtcFactory(
     internal fun createListeningFactory(
         screenLevel: MicrophoneLevel,
         preferredInput: AudioDeviceInfo?,
-        audioConfig: ListeningAudioConfig = ListeningAudioConfig.forSession(speakerBargeIn = false),
     ): PeerConnectionFactory {
         initialized
         val microphone =
             JavaAudioDeviceModule
                 .builder(appContext)
                 .setInputSampleRate(48_000)
-                .setAudioSource(audioConfig.audioSource)
+                .setAudioSource(LISTENING_AUDIO_SOURCE)
                 .setEnableVolumeLogger(false)
                 .setAudioBufferCallback { buffer, format, _, _, bytes, timestamp ->
                     if (format == AudioFormat.ENCODING_PCM_16BIT) screenLevel.observePcm16(buffer, bytes)
                     timestamp
-                }.setUseHardwareAcousticEchoCanceler(audioConfig.useHardwareAcousticEchoCanceler)
-                .setUseHardwareNoiseSuppressor(audioConfig.useHardwareNoiseSuppressor)
+                }.setUseHardwareAcousticEchoCanceler(false)
+                .setUseHardwareNoiseSuppressor(true)
                 .setAudioRecordErrorCallback(
                     object : JavaAudioDeviceModule.AudioRecordErrorCallback {
                         override fun onWebRtcAudioRecordInitError(message: String?) {

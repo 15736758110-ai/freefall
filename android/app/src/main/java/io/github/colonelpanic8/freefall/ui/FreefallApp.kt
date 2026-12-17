@@ -86,7 +86,6 @@ import io.github.colonelpanic8.freefall.auth.SignInState
 import io.github.colonelpanic8.freefall.control.ScreenControlStatus
 import io.github.colonelpanic8.freefall.control.ScreenPrimitives
 import io.github.colonelpanic8.freefall.control.ShizukuControlHost
-import io.github.colonelpanic8.freefall.data.BargeInMode
 import io.github.colonelpanic8.freefall.data.OverlayRestMode
 import io.github.colonelpanic8.freefall.data.SettingsSnapshot
 import io.github.colonelpanic8.freefall.data.ThemeMode
@@ -130,7 +129,6 @@ internal fun FreefallApp(
     microphoneGranted: Boolean,
     defaultAssistant: Boolean,
     onTtsModeChange: (TtsMode) -> Unit,
-    onBargeInModeChange: (BargeInMode) -> Unit,
     onAssistantRetriggerInterruptChange: (Boolean) -> Unit,
     onVirtualTap: (Float, Float) -> Unit,
     onVirtualSwipe: (Float, Float, Float, Float) -> Unit,
@@ -359,7 +357,6 @@ internal fun FreefallApp(
             microphoneGranted = microphoneGranted,
             defaultAssistant = defaultAssistant,
             onTtsModeChange = onTtsModeChange,
-            onBargeInModeChange = onBargeInModeChange,
             onAssistantRetriggerInterruptChange = onAssistantRetriggerInterruptChange,
             onRequestShizuku = onRequestShizuku,
             onOpenShizuku = onOpenShizuku,

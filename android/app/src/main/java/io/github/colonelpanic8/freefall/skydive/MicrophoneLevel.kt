@@ -16,8 +16,6 @@ internal class MicrophoneLevel {
     @Volatile var hasSignal = false
         private set
 
-    @Volatile var onRmsSample: ((Double) -> Unit)? = null
-
     fun reset() {
         level = 0f
         hasSignal = false
@@ -40,7 +38,6 @@ internal class MicrophoneLevel {
             if (power > 0) hasSignal = true
             val rms = sqrt(power / (index / 2))
             level = maxOf(level * 0.91f, sqrt(rms / 4000.0).toFloat().coerceAtMost(1f))
-            onRmsSample?.invoke(rms)
         }
     }
 }

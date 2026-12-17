@@ -112,9 +112,6 @@ Open **Settings → Voice assistant**. The choices below are independent.
   speech and queued work, keeps mute, and starts a fresh conversation on the
   same display. A command already sent to Android may finish. Wait for
   **Listening** before the next request.
-- **Voice barge-in** — **Off** pauses the mic during playback. **Headphones**
-  listens for interruptions on a recognized private route. **Always (beta)**
-  also listens on speaker and can trigger on echo or noise.
 
 For a locked test, end the unlocked session, lock the phone and let the display
 go dark. Use the configured gesture, wait for **Listening**, then say “Open

@@ -24,12 +24,6 @@ enum class TtsMode {
     ALWAYS,
 }
 
-enum class BargeInMode {
-    OFF,
-    HEADPHONES,
-    ALWAYS,
-}
-
 data class SettingsSnapshot(
     val liveMic: Boolean = true,
     val effort: String = "low",
@@ -39,7 +33,6 @@ data class SettingsSnapshot(
     val allowLockedAssistant: Boolean = false,
     val shareNotificationSummary: Boolean = false,
     val ttsMode: TtsMode = TtsMode.LOCKED,
-    val bargeInMode: BargeInMode = BargeInMode.OFF,
     val assistantRetriggerInterrupt: Boolean = true,
     val portalPort: Int = 8080,
     val hasPortalToken: Boolean = false,
@@ -102,11 +95,6 @@ class FreefallSettings(
     fun setTtsMode(mode: TtsMode) {
         prefs.edit { putString(KEY_TTS_MODE, mode.name) }
         mutable.value = mutable.value.copy(ttsMode = mode)
-    }
-
-    fun setBargeInMode(mode: BargeInMode) {
-        prefs.edit { putString(KEY_BARGE_IN_MODE, mode.name) }
-        mutable.value = mutable.value.copy(bargeInMode = mode)
     }
 
     fun setAssistantRetriggerInterrupt(enabled: Boolean) {
@@ -201,9 +189,6 @@ class FreefallSettings(
         val tts =
             runCatching { TtsMode.valueOf(prefs.getString(KEY_TTS_MODE, TtsMode.LOCKED.name).orEmpty()) }
                 .getOrDefault(TtsMode.LOCKED)
-        val bargeIn =
-            runCatching { BargeInMode.valueOf(prefs.getString(KEY_BARGE_IN_MODE, BargeInMode.OFF.name).orEmpty()) }
-                .getOrDefault(BargeInMode.OFF)
         return SettingsSnapshot(
             liveMic = prefs.getBoolean(KEY_LIVE_MIC, true),
             effort = effort,
@@ -213,7 +198,6 @@ class FreefallSettings(
             allowLockedAssistant = access.getBoolean(KEY_LOCKED_ASSISTANT, false),
             shareNotificationSummary = access.getBoolean(KEY_NOTIFICATION_SUMMARY, false),
             ttsMode = tts,
-            bargeInMode = bargeIn,
             assistantRetriggerInterrupt = prefs.getBoolean(KEY_ASSISTANT_RETRIGGER_INTERRUPT, true),
             portalPort = prefs.getInt(KEY_PORTAL_PORT, 8080).coerceIn(1, 65535),
             hasPortalToken = !portalToken().isNullOrBlank(),
@@ -237,7 +221,6 @@ class FreefallSettings(
         private const val KEY_LOCKED_ASSISTANT = "allow_locked_assistant"
         private const val KEY_NOTIFICATION_SUMMARY = "share_notification_summary"
         private const val KEY_TTS_MODE = "tts_mode"
-        private const val KEY_BARGE_IN_MODE = "barge_in_mode"
         private const val KEY_ASSISTANT_RETRIGGER_INTERRUPT = "assistant_retrigger_interrupt"
         private const val KEY_PORTAL_PORT = "portal_port"
         private const val KEY_FLOATING_PILL = "floating_pill"

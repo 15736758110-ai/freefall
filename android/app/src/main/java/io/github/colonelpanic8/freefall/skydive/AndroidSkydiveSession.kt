@@ -9,8 +9,6 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.media.AudioManager
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
@@ -21,7 +19,6 @@ import io.github.colonelpanic8.freefall.control.CaptureRejected
 import io.github.colonelpanic8.freefall.control.PortalCommand
 import io.github.colonelpanic8.freefall.control.ScreenPoint
 import io.github.colonelpanic8.freefall.control.ScreenTransport
-import io.github.colonelpanic8.freefall.data.BargeInMode
 import io.github.colonelpanic8.freefall.data.FreefallSettings
 import io.github.colonelpanic8.freefall.data.OverlayRestMode
 import io.github.colonelpanic8.freefall.data.TtsMode
@@ -89,7 +86,6 @@ internal class AndroidSkydiveSession(
     private val onOpenApp: (openSettings: Boolean) -> Unit = {},
     private val onEndRequested: () -> Unit = {},
     private val onMuteChanged: (Boolean) -> Unit = {},
-    private val onBargeIn: () -> Unit = {},
     private val onMicrophoneIssue: (String?) -> Unit = {},
     private val onSpeakingChanged: (Boolean) -> Unit = {},
     private val onPreviewFrame: (VirtualPreviewFrame?) -> Unit = {},
@@ -117,11 +113,8 @@ internal class AndroidSkydiveSession(
     private val screenLevel = MicrophoneLevel()
     private val level = { screenLevel.level }
     private var listeningFactory: PeerConnectionFactory? = null
-    private var listeningAudio = ListeningAudioConfig.forSession(speakerBargeIn = false)
     private val audio = checkNotNull(app.getSystemService(AudioManager::class.java))
-    private val main = Handler(Looper.getMainLooper())
     private val inputs = Mutex()
-    private val bargeInDetector = BargeInDetector()
     private val tts = FreefallTts(app, ::onTtsSpeakingChanged)
 
     @Volatile private var stopped = false
@@ -129,15 +122,6 @@ internal class AndroidSkydiveSession(
     @Volatile private var userMuted = false
 
     @Volatile private var ttsSpeaking = false
-    private var bargeThreshold: Double? = null
-    private val checkRoute =
-        object : Runnable {
-            override fun run() {
-                if (!ttsSpeaking || stopped) return
-                refreshBargeIn()
-                main.postDelayed(this, 150L)
-            }
-        }
 
     @Volatile override var streamProblem: String? = null
         private set
@@ -207,7 +191,7 @@ internal class AndroidSkydiveSession(
     fun toggleMute() {
         if (stopped || silent != null) return
         userMuted = !userMuted
-        refreshBargeIn()
+        syncMicrophone()
         onMuteChanged(microphoneProblem != null)
         if (!isVirtual && Build.VERSION.SDK_INT >= 26 && backgroundSince.value != null) {
             updateHud(listening = microphoneProblem == null)
@@ -223,9 +207,6 @@ internal class AndroidSkydiveSession(
     fun deactivate() {
         if (stopped) return
         stopped = true
-        main.removeCallbacks(checkRoute)
-        bargeInDetector.disarm()
-        screenLevel.onRmsSample = null
         tts.close()
         syncMicrophone()
     }
@@ -233,41 +214,12 @@ internal class AndroidSkydiveSession(
     private fun syncMicrophone() {
         if (!::peer.isInitialized || !peer.connected) return
         val authorized = !connecting && !stopped && microphoneProblem == null && (isVirtual || backgroundSince.value != null)
-        peer.listen(authorized && (!ttsSpeaking || bargeThreshold != null))
+        peer.listen(authorized && !ttsSpeaking)
     }
 
     private fun onTtsSpeakingChanged(speaking: Boolean) {
-        main.removeCallbacks(checkRoute)
         ttsSpeaking = speaking
-        bargeInDetector.disarm()
-        bargeThreshold = null
         onSpeakingChanged(speaking)
-        if (speaking && forceTts) checkRoute.run() else syncMicrophone()
-    }
-
-    private fun refreshBargeIn() {
-        val mode = settings.current.bargeInMode
-        val threshold =
-            when {
-                stopped || !forceTts || !ttsSpeaking || microphoneProblem != null || mode == BargeInMode.OFF -> null
-                audio.privateRoute(tts.attributes) -> BargeInDetector.HEADPHONES_THRESHOLD_RMS
-                mode == BargeInMode.ALWAYS -> BargeInDetector.SPEAKER_THRESHOLD_RMS
-                else -> null
-            }
-        if (threshold != bargeThreshold) {
-            bargeThreshold = threshold
-            bargeInDetector.disarm()
-            if (threshold != null) {
-                val id = tts.activeId
-                bargeInDetector.arm(thresholdRms = threshold) {
-                    main.post {
-                        if (stopped || userMuted || tts.activeId != id) return@post
-                        refreshBargeIn()
-                        if (bargeThreshold == threshold) onBargeIn()
-                    }
-                }
-            }
-        }
         syncMicrophone()
     }
 
@@ -311,13 +263,7 @@ internal class AndroidSkydiveSession(
             silent = microphone()
             if (goal.isBlank() || forceTts) silent?.let { throw SkydiveFailure(it) }
             if (silent == null) {
-                val audioConfig =
-                    ListeningAudioConfig.forSession(
-                        speakerBargeIn = forceTts && settings.current.bargeInMode == BargeInMode.ALWAYS,
-                    )
-                listeningAudio = audioConfig
-                screenLevel.onRmsSample = bargeInDetector::observeRms
-                listeningFactory = factory.createListeningFactory(screenLevel, headset?.preferredInput(audio), audioConfig)
+                listeningFactory = factory.createListeningFactory(screenLevel, headset?.preferredInput(audio))
             }
             negotiate(goal)
         }
@@ -433,7 +379,7 @@ internal class AndroidSkydiveSession(
         if (Build.VERSION.SDK_INT >= 29) {
             val captures =
                 audio.activeRecordingConfigurations.filter {
-                    it.clientAudioSource == listeningAudio.audioSource
+                    it.clientAudioSource == LISTENING_AUDIO_SOURCE
                 }
             if (captures.isNotEmpty() && captures.all { it.isClientSilenced }) return "Android is silencing Freefall's microphone."
         }

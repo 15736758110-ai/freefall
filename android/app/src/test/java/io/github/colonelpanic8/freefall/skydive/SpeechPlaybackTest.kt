@@ -2,7 +2,6 @@
 
 package io.github.colonelpanic8.freefall.skydive
 
-import android.media.AudioDeviceInfo
 import android.media.MediaRecorder
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -63,25 +62,8 @@ class SpeechPlaybackTest {
         }
 
     @Test
-    fun `headphones mode rejects unknown and simultaneous speaker routes`() {
-        assertFalse(privateOutputs(emptyList()))
-        assertFalse(privateOutputs(listOf(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP)))
-        assertFalse(privateOutputs(listOf(AudioDeviceInfo.TYPE_USB_DEVICE)))
-        assertTrue(privateOutputs(listOf(AudioDeviceInfo.TYPE_BLE_HEADSET)))
-        assertTrue(privateOutputs(listOf(AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_HEADSET)))
-    }
-
-    @Test
-    fun `listening audio avoids VoIP communication mode unless speaker barge-in is enabled`() {
-        val standard = ListeningAudioConfig.forSession(speakerBargeIn = false)
-        assertEquals(MediaRecorder.AudioSource.VOICE_RECOGNITION, standard.audioSource)
-        assertFalse(standard.useHardwareAcousticEchoCanceler)
-        assertTrue(standard.useHardwareNoiseSuppressor)
-
-        val speakerBargeIn = ListeningAudioConfig.forSession(speakerBargeIn = true)
-        assertEquals(MediaRecorder.AudioSource.VOICE_COMMUNICATION, speakerBargeIn.audioSource)
-        assertTrue(speakerBargeIn.useHardwareAcousticEchoCanceler)
-        assertTrue(speakerBargeIn.useHardwareNoiseSuppressor)
+    fun `listening audio always uses voice recognition source`() {
+        assertEquals(MediaRecorder.AudioSource.VOICE_RECOGNITION, LISTENING_AUDIO_SOURCE)
     }
 
     @Test

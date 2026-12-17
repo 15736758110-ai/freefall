@@ -149,7 +149,6 @@ class MainActivity : ComponentActivity() {
                                 ComponentName(this, FreefallVoiceInteractionService::class.java),
                             ),
                     onTtsModeChange = controller.settings::setTtsMode,
-                    onBargeInModeChange = controller.settings::setBargeInMode,
                     onAssistantRetriggerInterruptChange = controller.settings::setAssistantRetriggerInterrupt,
                     onVirtualTap = controller::sendVirtualTap,
                     onVirtualSwipe = controller::sendVirtualSwipe,

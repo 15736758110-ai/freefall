@@ -757,7 +757,6 @@ class FreefallController(
                 app.startActivity(intent)
             },
             onEndRequested = { if (owns(attempt)) endSession() },
-            onBargeIn = { if (owns(attempt)) interruptCurrentOutput() },
             onMuteChanged = { muted ->
                 if (owns(attempt)) mutableSession.value = mutableSession.value.copy(micMuted = muted)
             },
