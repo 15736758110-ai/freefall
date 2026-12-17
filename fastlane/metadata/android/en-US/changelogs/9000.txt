@@ -1,0 +1,1 @@
+* Added: Opt-in Android **Virtual display (experimental)** mode (**Settings → Screen Control**, API 33+ with Shizuku): runs Skydive on a private offscreen virtual display with access to your real apps and data, staying active even while the phone is locked with its physical screen off.

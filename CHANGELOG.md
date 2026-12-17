@@ -2,6 +2,11 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.9.0]
+
+### Added
+- Opt-in Android **Virtual display (experimental)** mode (**Settings → Screen Control**, API 33+ with Shizuku): runs Skydive on a private offscreen virtual display with access to your real apps and data, staying active even while the phone is locked with its physical screen off.
+
 ## [0.8.1]
 
 ### Fixed
