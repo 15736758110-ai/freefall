@@ -526,7 +526,7 @@ async function connect(s) {
 function start() {
   if (current) return;
   ++overlayRevision;
-  const id = crypto.randomUUID();
+  const id = /^#peer=[0-9a-f-]{36}$/i.test(location.hash) ? location.hash.slice(6) : crypto.randomUUID();
   const s = current = {
     id, ws:new WebSocket('ws://' + location.host + '/ws?id=' + id), abort:new AbortController(),
     tracks:[], timers:[], lastEvent:Date.now(), statsTick:0
