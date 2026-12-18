@@ -1983,7 +1983,6 @@ dependencies = [
  "openh264",
  "opus",
  "pipewire",
- "raw-window-handle",
  "reis",
  "reqwest",
  "rustfft",

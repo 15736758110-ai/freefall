@@ -6981,54 +6981,17 @@ fn start_bar_drag(handle: &egui::Response, _frame: &eframe::Frame) {
     if !handle.drag_started() {
         return;
     }
+    // egui-winit can discard StartDrag before focus arrives. Ask winit
+    // directly so it also tracks the move loop and restores button state
+    // on WM_EXITSIZEMOVE, including consecutive drags without a click.
     #[cfg(windows)]
-    if handle.drag_started_by(egui::PointerButton::Primary) && start_caption_drag(_frame) {
+    if handle.drag_started_by(egui::PointerButton::Primary)
+        && let Some(window) = _frame.winit_window()
+        && window.drag_window().is_ok()
+    {
         return;
     }
     handle.ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-}
-
-// WM_NCLBUTTONDOWN carries two signed 16-bit screen coordinates, not a POINT pointer.
-#[cfg(any(windows, test))]
-fn caption_position(x: i32, y: i32) -> Option<isize> {
-    let x = i16::try_from(x).ok()? as u16;
-    let y = i16::try_from(y).ok()? as u16;
-    Some((u32::from(x) | (u32::from(y) << 16)) as isize)
-}
-
-#[cfg(windows)]
-fn start_caption_drag(frame: &eframe::Frame) -> bool {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::UI::{
-        Input::KeyboardAndMouse::ReleaseCapture,
-        WindowsAndMessaging::{GetCursorPos, HTCAPTION, PostMessageW, WM_NCLBUTTONDOWN},
-    };
-    let Ok(handle) = frame.window_handle() else {
-        return false;
-    };
-    let RawWindowHandle::Win32(window) = handle.as_raw() else {
-        return false;
-    };
-    // egui-winit can discard StartDrag before the bar gains focus. Hand off
-    // to the native move loop in screen coordinates so Windows handles DPI.
-    let mut point = Default::default();
-    // SAFETY: the frame owns this HWND on the UI thread. Only integer values
-    // are posted; the message does not borrow the local point.
-    unsafe {
-        if GetCursorPos(&mut point) == 0 {
-            return false;
-        }
-        let Some(position) = caption_position(point.x, point.y) else {
-            return false;
-        };
-        ReleaseCapture();
-        PostMessageW(
-            window.hwnd.get() as *mut _,
-            WM_NCLBUTTONDOWN,
-            HTCAPTION as usize,
-            position,
-        ) != 0
-    }
 }
 
 fn configure_visuals(ctx: &egui::Context, p: &Palette) {
@@ -7434,17 +7397,6 @@ mod tests {
             );
         }
         Ok(())
-    }
-
-    #[test]
-    fn caption_position_preserves_signed_desktop_coordinates() {
-        for (x, y) in [(0, 0), (-1920, 240), (3840, -1080), (-32768, 32767)] {
-            let packed = caption_position(x, y).unwrap();
-            assert_eq!(packed as i16 as i32, x);
-            assert_eq!((packed >> 16) as i16 as i32, y);
-        }
-        assert_eq!(caption_position(32768, 0), None);
-        assert_eq!(caption_position(0, -32769), None);
     }
 
     #[test]
