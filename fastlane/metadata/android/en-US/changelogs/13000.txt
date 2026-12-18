@@ -1,0 +1,2 @@
+* Added: Built-in auto-update support (`--check-update`, `--update`, `--no-auto-update`, and `auto_update` in `config.toml`) with automatic background checks on startup and every 6 hours, an in-bar update banner, system tray menu entry, and **Settings → General → Updates** controls.
+* ...see CHANGELOG.md for the rest.

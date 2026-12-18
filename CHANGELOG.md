@@ -2,6 +2,16 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.13.0]
+
+### Added
+- Built-in auto-update support (`--check-update`, `--update`, `--no-auto-update`, and `auto_update` in `config.toml`) with automatic background checks on startup and every 6 hours, an in-bar update banner, system tray menu entry, and **Settings → General → Updates** controls.
+- Verified (`SHA256SUMS`) one-click in-place silent upgrades and automatic relaunch for Freefall's Windows Inno Setup installer (`Freefall-*-x86_64-setup.exe`) and Linux AppImage builds.
+- Enhanced the Windows Inno Setup installer with `/WAITPID` handoff, `/RESTARTFREEFALL=1` silent relaunch support, and an optional **Launch Freefall automatically when signing in to Windows** task.
+
+### Fixed
+- Enabled system clipboard paste and copy across all desktop control bar targets, including Windows.
+
 ## [0.12.9]
 
 ### Fixed

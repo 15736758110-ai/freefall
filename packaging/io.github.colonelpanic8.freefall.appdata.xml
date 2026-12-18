@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.13.0" date="2026-12-18">
+      <description>
+        <p>Added in-app and CLI auto-updating with SHA-256 verification against GitHub Releases (supporting silent in-place upgrades and automatic relaunch for the Windows Inno Setup installer and Linux AppImage), plus optional launch-at-sign-in in the Windows installer and clipboard paste support in the Windows control bar.</p>
+      </description>
+    </release>
     <release version="0.12.9" date="2026-12-18">
       <description>
         <p>Android Shizuku screen control now detects and auto-repairs pre-dispatch tap and capture failures, surfaces clear stop notices and one-tap recovery actions, and desktop builds add opt-in headless Chromium peer support plus Windows bar and ICE diagnostic fixes.</p>
