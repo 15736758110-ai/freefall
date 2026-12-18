@@ -10424,4 +10424,126 @@ mod tests {
                 .any(|entry| entry.text == "Disconnected after 180s of inactivity")
         );
     }
+
+    #[test]
+    fn eframe_manifest_enables_cross_platform_clipboard() {
+        let manifest: toml::Value =
+            toml::from_str(include_str!("../Cargo.toml")).expect("parse Cargo.toml");
+        let features = manifest["dependencies"]["eframe"]["features"]
+            .as_array()
+            .expect("dependencies.eframe.features array");
+        assert!(
+            features
+                .iter()
+                .any(|feature| feature.as_str() == Some("clipboard")),
+            "eframe must enable the `clipboard` feature across desktop targets so copy/paste uses the OS clipboard"
+        );
+    }
+
+    #[test]
+    fn prompt_input_pastes_unicode_multiline_without_submitting_and_copies_back() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--bar"]);
+        let ctx = egui::Context::default();
+        let logo = ctx.load_texture(
+            "wordmark",
+            load_wordmark(BarTheme::Dark)?,
+            Default::default(),
+        );
+        let (tx, mut actions) = mpsc::unbounded_channel();
+        let mut app = BarApp::new(
+            opts,
+            logo.clone(),
+            logo.clone(),
+            logo,
+            tx,
+            mpsc::unbounded_channel().1,
+            Arc::default(),
+            None,
+            None,
+            TrayHandle::disabled(),
+        );
+        configure_visuals(&ctx, &app.palette);
+        app.state.connection = ConnectionState::Connected;
+        while actions.try_recv().is_ok() {}
+
+        let run_prompt = |app: &mut BarApp, events: Vec<egui::Event>, request_focus: bool| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(420.0, 80.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                let resp = app.prompt_field(ui, "Ask Skydive…", false);
+                if request_focus {
+                    resp.request_focus();
+                }
+            });
+            output.textures_delta.clear();
+            output
+        };
+
+        // Focus the prompt input.
+        run_prompt(&mut app, vec![], true);
+
+        // Paste Unicode multiline text (as normalized by egui-winit from the OS clipboard).
+        run_prompt(
+            &mut app,
+            vec![egui::Event::Paste(
+                "你好 👋\nsecond line\nthird line".into(),
+            )],
+            false,
+        );
+        assert_eq!(app.state.prompt_draft, "你好 👋 second line third line");
+        assert!(
+            actions.try_recv().is_err(),
+            "pasting multiline text must not submit the prompt draft"
+        );
+
+        // Select all and copy back to the OS clipboard via egui's OutputCommand::CopyText.
+        let copy_output = run_prompt(
+            &mut app,
+            vec![
+                egui::Event::Key {
+                    key: Key::A,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                },
+                egui::Event::Copy,
+            ],
+            false,
+        );
+        assert!(
+            copy_output
+                .platform_output
+                .commands
+                .contains(&egui::OutputCommand::CopyText(
+                    "你好 👋 second line third line".into()
+                )),
+            "copying from the prompt must emit OutputCommand::CopyText"
+        );
+
+        // Pressing Enter submits the pasted draft as a single prompt and clears it.
+        run_prompt(
+            &mut app,
+            vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            false,
+        );
+        assert_eq!(
+            actions.try_recv().ok(),
+            Some(BarAction::SendText("你好 👋 second line third line".into()))
+        );
+        assert!(app.state.prompt_draft.is_empty());
+        Ok(())
+    }
 }
