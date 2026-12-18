@@ -20,6 +20,7 @@ use crate::{
     config::ReviewChange,
     demo,
     frame::{FrameEncoding, VideoFrame},
+    ice::{IceState, IceTracker},
     ink::{self, Tone},
     options::{Options, Transport},
     protocol::{self, Screen, Trace},
@@ -463,6 +464,8 @@ pub struct Session<'a> {
     speech: tokio::sync::Mutex<Option<Readback>>,
     confirm: ConfirmHub,
     confirm_timeout: Duration,
+    startup_timeout: Duration,
+    ice: Arc<Mutex<IceTracker>>,
     disconnected: AtomicBool,
     observer: Option<mpsc::UnboundedSender<SessionEvent>>,
     planner: Option<Box<Planner>>,
@@ -494,6 +497,8 @@ pub fn pair<'a>(
         speech: tokio::sync::Mutex::new(None),
         confirm: ConfirmHub::default(),
         confirm_timeout: DEFAULT_CONFIRM_TIMEOUT,
+        startup_timeout: Duration::from_secs(8),
+        ice: Arc::new(Mutex::new(IceTracker::default())),
         disconnected: AtomicBool::new(false),
         observer: None,
         planner: Planner::new(opts).map(Box::new),
@@ -582,9 +587,20 @@ impl Session<'_> {
         self
     }
 
+    pub(crate) fn with_ice_tracker(mut self, ice: Arc<Mutex<IceTracker>>) -> Self {
+        self.ice = ice;
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn with_confirm_timeout(mut self, timeout: Duration) -> Self {
         self.confirm_timeout = timeout;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_startup_timeout(mut self, timeout: Duration) -> Self {
+        self.startup_timeout = timeout;
         self
     }
 
@@ -715,6 +731,11 @@ impl Session<'_> {
         while let Some(StampedPacket { packet, ingress }) = input.recv().await {
             match packet["kind"].as_str().unwrap_or_default() {
                 "voice_activity" => self.touch(),
+                "ice_state" => {
+                    if let Some(state) = packet["state"].as_str().and_then(IceState::parse) {
+                        self.ice.lock().unwrap().record_state(state);
+                    }
+                }
                 "stats" => stats(self.trace, &packet),
                 "mic_level" => {
                     if let Some(level) = packet["level"].as_f64() {
@@ -1526,9 +1547,12 @@ impl Session<'_> {
 
     async fn startup(&self) -> Result<()> {
         let mut ready = self.ready.subscribe();
-        timeout(Duration::from_secs(8), ready.wait_for(|r| *r))
+        timeout(self.startup_timeout, ready.wait_for(|r| *r))
             .await
-            .context("No session.created message within 8 seconds")??;
+            .map_err(|_| {
+                let base = "No session.created message within 8 seconds";
+                anyhow!("{}", self.ice.lock().unwrap().format_startup_error(base))
+            })??;
         std::future::pending().await
     }
 
@@ -3706,6 +3730,118 @@ mod tests {
             tokio::try_join!(session.run(&mut backend, events), driver)
         })
         .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_timeout_surfaces_passive_tcp_diagnostic_for_native_peer() -> Result<()> {
+        let opts = Options::parse_from(["freefall"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let ice = Arc::new(Mutex::new(IceTracker::default()));
+        ice.lock().unwrap().record_remote_sdp(concat!(
+            "a=candidate:1 1 udp 2130706431 198.51.100.10 54321 typ host\r\n",
+            "a=candidate:2 1 TCP 1518280447 198.51.100.10 443 typ host tcptype passive\r\n",
+        ));
+
+        let (session, events, peer) = pair(&opts, &trace, &backend.capture);
+        let session = session
+            .with_ice_tracker(Arc::clone(&ice))
+            .with_startup_timeout(Duration::from_millis(40));
+
+        let driver = async {
+            peer.incoming
+                .send(json!({"kind": "ice_state", "state": "checking"}))
+                .await?;
+            // Keep incoming open until startup timeout expires.
+            std::future::pending::<Result<()>>().await
+        };
+
+        let result = tokio::select! {
+            res = session.run(&mut backend, events) => res,
+            res = driver => res,
+        };
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("No session.created message within 8 seconds"));
+        assert!(err.contains("last ICE state: checking"));
+        assert!(err.contains("UDP and passive TCP"));
+        assert!(err.contains("UDP only"));
+        assert!(err.contains("--ui"));
+        assert!(err.contains("Chromium"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_timeout_after_ice_connected_omits_tcp_hint_and_healthy_session_stays_silent()
+    -> Result<()> {
+        let udp_and_tcp = concat!(
+            "a=candidate:1 1 udp 2130706431 198.51.100.10 54321 typ host\r\n",
+            "a=candidate:2 1 tcp 1518280447 198.51.100.10 443 typ host tcptype passive\r\n",
+        );
+
+        // 1. Timeout when ICE already connected -> reports state without TCP workaround hint.
+        let opts = Options::parse_from(["freefall"]);
+        let trace = Trace::default();
+        let mut backend = Backend::open(&opts).await?;
+        let ice = Arc::new(Mutex::new(IceTracker::default()));
+        ice.lock().unwrap().record_remote_sdp(udp_and_tcp);
+        let (session, events, peer) = pair(&opts, &trace, &backend.capture);
+        let session = session
+            .with_ice_tracker(Arc::clone(&ice))
+            .with_startup_timeout(Duration::from_millis(40));
+
+        let result = tokio::select! {
+            res = session.run(&mut backend, events) => res,
+            res = async {
+                peer.incoming
+                    .send(json!({"kind": "ice_state", "state": "checking"}))
+                    .await?;
+                peer.incoming
+                    .send(json!({"kind": "ice_state", "state": "connected"}))
+                    .await?;
+                std::future::pending::<Result<()>>().await
+            } => res,
+        };
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("last ICE state: connected"));
+        assert!(!err.contains("UDP only"));
+        assert!(!err.contains("--ui"));
+
+        // 2. Healthy connection with passive TCP candidates emits zero ICE warnings.
+        let mut backend = Backend::open(&opts).await?;
+        let ice = Arc::new(Mutex::new(IceTracker::default()));
+        ice.lock().unwrap().record_remote_sdp(udp_and_tcp);
+        let (observer_tx, mut observer_rx) = mpsc::unbounded_channel();
+        let (session, events, peer) = pair(&opts, &trace, &backend.capture);
+        let session = session
+            .with_observer(observer_tx)
+            .with_ice_tracker(Arc::clone(&ice))
+            .with_startup_timeout(Duration::from_secs(2));
+
+        let driver = async {
+            peer.incoming
+                .send(json!({"kind": "ice_state", "state": "checking"}))
+                .await?;
+            peer.incoming
+                .send(json!({"kind": "ice_state", "state": "connected"}))
+                .await?;
+            receive(&peer, json!({"type": "session.created"})).await?;
+            peer.incoming.send(json!({"kind": "dc_closed"})).await?;
+            Ok::<(), anyhow::Error>(())
+        };
+        tokio::try_join!(session.run(&mut backend, events), driver)?;
+
+        let mut logs = Vec::new();
+        while let Ok(ev) = observer_rx.try_recv() {
+            if let SessionEvent::Log(msg) = ev {
+                logs.push(msg);
+            }
+        }
+        assert!(
+            logs.iter()
+                .all(|msg| !msg.contains("ICE") && !msg.contains("TCP") && !msg.contains("--ui")),
+            "healthy session must not emit ICE diagnostics: {logs:?}"
+        );
         Ok(())
     }
 }

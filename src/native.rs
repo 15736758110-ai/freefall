@@ -1,5 +1,8 @@
 //! The WebRTC child sees audio settings, SDP, frames and events only.
-use std::time::Duration;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -16,6 +19,7 @@ use crate::{
         FrameEncoding, MAX_MEDIA_PACKET_SIZE, RAW_FRAME_HEADER_LEN, REPEAT_FRAME_MAGIC, VideoFrame,
         encode_raw_header,
     },
+    ice::{IceState, IceTracker},
     options::{Mode, Options},
     process::Worker,
     protocol::{self, Trace},
@@ -101,12 +105,19 @@ async fn write<W: AsyncWrite + Unpin>(
 async fn read(
     reader: &mut tokio::io::Lines<impl tokio::io::AsyncBufRead + Unpin>,
     incoming: session::Incoming,
+    ice: &Arc<Mutex<IceTracker>>,
 ) -> Result<()> {
     while let Some(line) = reader.next_line().await? {
         let event: Value = serde_json::from_str(&line)?;
         // EOF can win the session's select before a queued fatal event is read.
         if event["kind"] == "fatal" {
             bail!("{}", event["message"].as_str().unwrap_or("Media error"));
+        }
+        if event["kind"] == "ice_state" {
+            if let Some(state) = event["state"].as_str().and_then(IceState::parse) {
+                ice.lock().unwrap().record_state(state);
+            }
+            continue;
         }
         incoming.send(event).await?;
     }
@@ -119,6 +130,7 @@ async fn handshake(
     worker: &mut Worker,
     trace: &Trace,
     planner: Option<protocol::PlannerClient>,
+    ice: &Arc<Mutex<IceTracker>>,
 ) -> Result<()> {
     let mut config = json!({"mic":opts.mic(),"play":opts.play_audio(),"input":opts.audio_input,"output":opts.audio_output});
     if opts.idle_timeout.is_some() {
@@ -146,6 +158,7 @@ async fn handshake(
         protocol::signal_with_planner(opts, backend.screen, &backend.capture, trace, sdp, planner)
             .await?;
     ensure!(status.is_success(), "Skydive offer failed (HTTP {status})");
+    ice.lock().unwrap().record_remote_sdp(&answer);
     send(
         worker.stdin()?,
         &serde_json::to_vec(&json!({"kind":"answer","sdp":answer}))?,
@@ -179,7 +192,9 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
         }
     }
     let mut worker = Worker::start("freefall-rtc", [])?;
+    let ice = Arc::new(Mutex::new(IceTracker::default()));
     let (session, events, peer) = session::pair(opts, &trace, &backend.capture);
+    let session = session.with_ice_tracker(Arc::clone(&ice));
     let ready = peer.ready;
     let mut writer = None;
     let mut interrupted = false;
@@ -191,6 +206,7 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
                 &mut worker,
                 &trace,
                 session.planner_client(),
+                &ice,
             )
             .await?;
             let stdin = worker.writer.take().context("Media input closed")?;
@@ -198,11 +214,14 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
             writer = Some(tokio::spawn(write(stdin, peer.outgoing)));
             tokio::select! {
                 result = session.run(&mut backend,events) => result?,
-                result = read(&mut worker.reader,peer.incoming) => result?,
+                result = read(&mut worker.reader, peer.incoming, &ice) => result?,
             }
             ensure!(
                 *ready.borrow(),
-                "Connection closed before the session started"
+                "{}",
+                ice.lock()
+                    .unwrap()
+                    .format_startup_error("Connection closed before the session started")
             );
             Ok(())
         };
@@ -214,7 +233,12 @@ pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<(
                     println!("[TIMEOUT] Reached {}s",limit.as_secs_f64());
                     Ok(())
                 } else {
-                    Err(anyhow::anyhow!("Timed out before the session started"))
+                    Err(anyhow::anyhow!(
+                        "{}",
+                        ice.lock()
+                            .unwrap()
+                            .format_startup_error("Timed out before the session started")
+                    ))
                 }
             }
         }
@@ -316,8 +340,11 @@ pub async fn run_controlled(
         }
     };
 
+    let ice = Arc::new(Mutex::new(IceTracker::default()));
     let (session, events, peer) = session::pair(opts, &trace, &backend.capture);
-    let session = session.with_observer(observer.clone());
+    let session = session
+        .with_observer(observer.clone())
+        .with_ice_tracker(Arc::clone(&ice));
     let ready = peer.ready;
     let mut writer = None;
     let mut cancelled = false;
@@ -337,13 +364,14 @@ pub async fn run_controlled(
                 &mut worker,
                 &trace,
                 session.planner_client(),
+                &ice,
             )
             .await?;
             let stdin = worker.writer.take().context("Media input closed")?;
             writer = Some(tokio::spawn(write(stdin, peer.outgoing)));
             tokio::select! {
                 result = session.run_with_control(&mut backend, events, Some(control)) => result?,
-                result = read(&mut worker.reader, peer.incoming) => result?,
+                result = read(&mut worker.reader, peer.incoming, &ice) => result?,
             }
             Ok::<(), anyhow::Error>(())
         };
@@ -363,7 +391,12 @@ pub async fn run_controlled(
                     }
                     Ok(())
                 } else {
-                    Err(anyhow::anyhow!("Timed out before the session started"))
+                    Err(anyhow::anyhow!(
+                        "{}",
+                        ice.lock()
+                            .unwrap()
+                            .format_startup_error("Timed out before the session started")
+                    ))
                 }
             }
         }
@@ -411,7 +444,8 @@ async fn worker_exit_preserves_the_fatal_diagnostic() {
         Default::default(),
     ));
     let (_, _rx, peer) = session::pair(&opts, &Trace::default(), &capture);
-    let error = read(&mut output.as_slice().lines(), peer.incoming)
+    let ice = Arc::new(Mutex::new(IceTracker::default()));
+    let error = read(&mut output.as_slice().lines(), peer.incoming, &ice)
         .await
         .unwrap_err();
     assert_eq!(error.to_string(), "Audio negotiation failed");
@@ -507,4 +541,36 @@ async fn writer_frames_raw_jpeg_json_repeats_identical_and_ignores_dropped_obsol
     );
     assert_eq!(classify_packet(packets[6])?, IncomingPacket::Repeat);
     Ok(())
+}
+
+#[tokio::test]
+async fn worker_ice_state_updates_tracker_silently_without_forwarding_logs() {
+    use clap::Parser;
+    use tokio::io::AsyncBufReadExt;
+
+    let output = concat!(
+        "{\"kind\":\"ice_state\",\"state\":\"checking\"}\n",
+        "{\"kind\":\"ice_state\",\"state\":\"connected\"}\n",
+    );
+    let opts = Options::parse_from(["freefall"]);
+    let capture = crate::backend::Capture::new(crate::backend::capture::Source::Unavailable(
+        Default::default(),
+    ));
+    let (_, mut rx, peer) = session::pair(&opts, &Trace::default(), &capture);
+    let ice = Arc::new(Mutex::new(IceTracker::default()));
+    ice.lock().unwrap().record_remote_sdp(concat!(
+        "a=candidate:1 1 udp 2130706431 198.51.100.10 54321 typ host\r\n",
+        "a=candidate:2 1 tcp 1518280447 198.51.100.10 443 typ host tcptype passive\r\n",
+    ));
+
+    let err = read(&mut output.as_bytes().lines(), peer.incoming, &ice)
+        .await
+        .unwrap_err();
+    assert_eq!(err.to_string(), "Media worker closed unexpectedly");
+    assert_eq!(ice.lock().unwrap().state(), IceState::Connected);
+    assert!(ice.lock().unwrap().ever_connected());
+    assert!(
+        rx.try_recv().is_err(),
+        "ice_state must not forward noise events to session"
+    );
 }
