@@ -2008,6 +2008,7 @@ dependencies = [
  "webrtc",
  "windows 0.62.2",
  "windows-sys 0.61.2",
+ "winit",
  "x11rb",
  "xcap",
  "xkbcommon",

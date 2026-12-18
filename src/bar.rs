@@ -7315,6 +7315,18 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         "freefall",
         native_options,
         Box::new(move |cc| {
+            #[cfg(windows)]
+            if let Some(window) = cc.winit_window() {
+                use winit::platform::windows::{CornerPreference, WindowExtWindows as _};
+                // egui-winit 0.38 enables undecorated_shadow for undecorated
+                // non-fullscreen viewports even when transparent, which triggers
+                // winit's 1px WM_NCCALCSIZE shift and rectangular DWM drop shadow.
+                // Clear that along with Windows 11 DWM corner rounding and border
+                // chrome while the window is still hidden.
+                window.set_undecorated_shadow(false);
+                window.set_corner_preference(CornerPreference::DoNotRound);
+                window.set_border_color(None);
+            }
             configure_visuals(&cc.egui_ctx, &palette);
             crate::fonts::install(&cc.egui_ctx);
             let wordmark_light = cc.egui_ctx.load_texture(

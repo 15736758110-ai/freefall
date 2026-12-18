@@ -88,6 +88,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+winit = { version = "0.30", default-features = false }
 
 [build-dependencies]
 embed-resource = "3"
