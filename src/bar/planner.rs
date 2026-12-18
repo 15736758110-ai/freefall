@@ -377,7 +377,7 @@ mod tests {
         };
         let mut frame = ctx.run_ui(input, |ui| {
             ui.spacing_mut().item_spacing = Vec2::splat(8.0);
-            app.expanded_ui(ui, ctx, Instant::now(), &eframe::Frame::_new_kittest());
+            app.expanded_ui(ui, ctx, Instant::now());
         });
         frame.textures_delta.clear();
         frame
