@@ -38,7 +38,7 @@ use crate::{
     brand,
     config::ConfigFile,
     ink::Tone,
-    options::{Mode, Options, chrome},
+    options::{Mode, Options, browser_candidates},
     process::{command, isolate_process_group, terminate_gracefully},
     protocol::{self, Screen, Trace},
     renderer::Renderer,
@@ -93,6 +93,8 @@ struct App {
     active: Mutex<Option<OfferSlot>>,
     stop: CancellationToken,
     finished: mpsc::Sender<Result<()>>,
+    pending_peer: Mutex<Option<Uuid>>,
+    attached: tokio::sync::Notify,
     port: u16,
 }
 
@@ -109,6 +111,8 @@ impl App {
             trace,
             port,
             finished,
+            pending_peer: Mutex::new(None),
+            attached: tokio::sync::Notify::new(),
             screen: backend.screen,
             capture: backend.capture.clone(),
             renderer: Mutex::new(backend.renderer.clone()),
@@ -317,6 +321,12 @@ async fn connection(
     socket: WebSocket,
     mut backend: tokio::sync::OwnedMutexGuard<Backend>,
 ) {
+    if !app.opts.ui {
+        if !claim_peer(&app.pending_peer, lease.1) {
+            return;
+        }
+        app.attached.notify_one();
+    }
     let (mut sink, stream) = socket.split();
     let mut opts = app.opts.clone();
     // The control page can save timing changes between connections.
@@ -409,6 +419,9 @@ async fn upgrade(
     ws: WebSocketUpgrade,
 ) -> Result<Response, StatusCode> {
     let id = Uuid::parse_str(&query.id).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if !app.opts.ui && *app.pending_peer.lock().unwrap() != Some(id) {
+        return Err(StatusCode::GONE);
+    }
     // The next upgrade can arrive before the previous socket's close frame.
     let mut backend = tokio::select! {
         biased;
@@ -451,34 +464,132 @@ fn routes(app: Shared) -> Router {
         .with_state(app)
 }
 
+// The socket and the startup timer compete for the same one-shot claim.
+// A delayed launcher cannot take over the next attempt or replay a session.
+fn claim_peer(pending: &Mutex<Option<Uuid>>, id: Uuid) -> bool {
+    let mut slot = pending.lock().unwrap();
+    if *slot != Some(id) {
+        return false;
+    }
+    *slot = None;
+    true
+}
+
 async fn headless(app: &App, url: &str, mut finished: mpsc::Receiver<Result<()>>) -> Result<()> {
-    let chrome = chrome().context("Chrome or Chromium required for --transport chrome")?;
-    let profile = tempfile::Builder::new()
-        .prefix("freefall-chrome-")
-        .tempdir()?;
-    let mut cmd = command(chrome);
-    cmd.arg("--headless=new")
-        .arg(format!("--user-data-dir={}", profile.path().display()))
-        .args([
-            "--no-first-run",
-            "--password-store=basic",
-            "--mute-audio",
-            "--disable-background-networking",
-            "--autoplay-policy=no-user-gesture-required",
-        ])
-        .arg(url)
-        .env_remove("CODEX_HOME");
-    isolate_process_group(&mut cmd);
-    let mut child = cmd.spawn()?;
-    let result = tokio::select! {
-        outcome = finished.recv()=>outcome.context("Browser stopped")?,
-        status = child.wait()=>Err(anyhow::anyhow!("Chrome exited with {}",status?)),
-        signal = crate::interrupt()=>signal,
-        _ = sleep(app.opts.limit().unwrap()+Duration::from_secs(3))=>Err(anyhow::anyhow!("Browser session timed out")),
-    };
-    app.stop.cancel();
-    terminate_gracefully(&mut child, Duration::from_secs(3)).await;
-    result
+    if app.stop.is_cancelled() {
+        return Ok(());
+    }
+    let browsers = browser_candidates();
+    ensure!(
+        !browsers.is_empty(),
+        "Chrome, Chromium or Edge required for --transport chrome"
+    );
+    let startup_end = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut failure = String::new();
+    for chrome in browsers {
+        if app.stop.is_cancelled() {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= startup_end {
+            break;
+        }
+        let name = chrome
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        println!("[Browser] Starting {name}");
+        let id = Uuid::new_v4();
+        *app.pending_peer.lock().unwrap() = Some(id);
+        let profile = tempfile::Builder::new()
+            .prefix("freefall-chrome-")
+            .tempdir()?;
+        let mut cmd = command(chrome);
+        cmd.env_remove("FREEFALL_ACCESS_TOKEN")
+            .arg("--headless=new")
+            .arg(format!("--user-data-dir={}", profile.path().display()))
+            .args([
+                "--no-first-run",
+                "--password-store=basic",
+                "--mute-audio",
+                "--disable-background-networking",
+                "--autoplay-policy=no-user-gesture-required",
+            ])
+            .arg(format!("{url}#peer={id}"))
+            .env_remove("CODEX_HOME");
+        isolate_process_group(&mut cmd);
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                claim_peer(&app.pending_peer, id);
+                failure = format!("{name} could not start: {err}");
+                eprintln!("[Browser] {failure}");
+                continue;
+            }
+        };
+        let end = startup_end.min(tokio::time::Instant::now() + Duration::from_secs(10));
+        let mut exited = false;
+        let startup = async {
+            tokio::select! {
+                _ = app.attached.notified() => None,
+                _ = tokio::time::sleep_until(end) => Some(format!("{name} did not attach")),
+                status = child.wait() => {
+                    exited = true;
+                    // A Windows launcher can hand off to a separate browser process.
+                    if matches!(&status, Ok(s) if s.success()) {
+                        let until = end.min(tokio::time::Instant::now() + Duration::from_secs(3));
+                        if tokio::time::timeout_at(until, app.attached.notified()).await.is_ok() {
+                            return None;
+                        }
+                    }
+                    Some(format!("{name} exited before attaching: {status:?}"))
+                }
+            }
+        };
+        let reason = tokio::select! {
+            biased;
+            _ = app.stop.cancelled() => {
+                terminate_gracefully(&mut child, Duration::from_secs(1)).await;
+                return Ok(());
+            },
+            signal = crate::interrupt() => {
+                terminate_gracefully(&mut child, Duration::from_secs(1)).await;
+                return signal;
+            },
+            reason = startup => reason,
+        };
+        if let Some(reason) = reason
+            && claim_peer(&app.pending_peer, id)
+        {
+            failure = reason;
+            eprintln!("[Browser] {failure}");
+            terminate_gracefully(&mut child, Duration::from_secs(1)).await;
+            continue;
+        }
+        // After attachment the session owns the control channel. Do not
+        // repeat a potentially billable offer on another browser.
+        let deadline = async {
+            if let Some(limit) = app.opts.limit() {
+                sleep(limit + Duration::from_secs(3)).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let result = tokio::select! {
+            _ = app.stop.cancelled() => Ok(()),
+            outcome = finished.recv() => outcome.unwrap_or_else(|| Err(anyhow::anyhow!("Browser stopped"))),
+            status = child.wait(), if !exited => match status {
+                Ok(status) => Err(anyhow::anyhow!("{name} exited with {status}")),
+                Err(error) => Err(error).context("Waiting for browser"),
+            },
+            signal = crate::interrupt() => signal,
+            _ = deadline => Err(anyhow::anyhow!("Browser session timed out")),
+        };
+        app.stop.cancel();
+        terminate_gracefully(&mut child, Duration::from_secs(3)).await;
+        return result;
+    }
+    anyhow::bail!("No browser attached: {failure}")
 }
 
 pub async fn run(opts: Options, backend: Backend, trace: Trace) -> Result<()> {
@@ -527,6 +638,18 @@ pub async fn run(opts: Options, backend: Backend, trace: Trace) -> Result<()> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn expired_browser_cannot_claim_a_retry_or_replay_a_session() {
+        let first = Uuid::new_v4();
+        let next = Uuid::new_v4();
+        let slot = Mutex::new(Some(first));
+        assert!(claim_peer(&slot, first));
+        *slot.lock().unwrap() = Some(next);
+        assert!(!claim_peer(&slot, first));
+        assert!(claim_peer(&slot, next));
+        assert!(!claim_peer(&slot, next));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

@@ -1056,38 +1056,47 @@ pub fn executable(name: &str) -> Option<PathBuf> {
     None
 }
 
-#[cfg(not(windows))]
 pub fn chrome() -> Option<PathBuf> {
-    ["google-chrome", "google-chrome-stable", "chromium"]
-        .into_iter()
-        .find_map(executable)
+    browser_candidates().into_iter().next()
 }
 
-#[cfg(windows)]
-pub fn chrome() -> Option<PathBuf> {
-    for name in ["chrome", "chromium", "msedge"] {
-        if let Some(found) = executable(name) {
-            return Some(found);
+pub(crate) fn browser_candidates() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut add = |path: PathBuf| {
+        if path.is_file()
+            && !paths.iter().any(|p: &PathBuf| {
+                p == &path
+                    || (cfg!(windows)
+                        && p.to_string_lossy()
+                            .eq_ignore_ascii_case(&path.to_string_lossy()))
+            })
+        {
+            paths.push(path);
         }
-    }
-    for (env_var, suffix) in [
-        ("PROGRAMFILES", r"Google\Chrome\Application\chrome.exe"),
-        ("PROGRAMFILES(X86)", r"Google\Chrome\Application\chrome.exe"),
-        ("LOCALAPPDATA", r"Google\Chrome\Application\chrome.exe"),
-        ("PROGRAMFILES", r"Microsoft\Edge\Application\msedge.exe"),
-        (
-            "PROGRAMFILES(X86)",
-            r"Microsoft\Edge\Application\msedge.exe",
-        ),
+    };
+    #[cfg(windows)]
+    for (name, suffix) in [
+        ("chrome.exe", r"Google\Chrome\Application\chrome.exe"),
+        ("chromium.exe", r"Chromium\Application\chromium.exe"),
+        ("msedge.exe", r"Microsoft\Edge\Application\msedge.exe"),
     ] {
-        if let Some(base) = env::var_os(env_var) {
-            let path = PathBuf::from(base).join(suffix);
-            if path.is_file() {
-                return Some(path);
+        // Resolve by family first: an Edge entry on PATH must not mask Chrome.
+        for var in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
+            if let Some(base) = env::var_os(var).filter(|v| !v.is_empty()) {
+                add(PathBuf::from(base).join(suffix));
             }
         }
+        if let Some(found) = executable(name) {
+            add(found);
+        }
     }
-    None
+    #[cfg(not(windows))]
+    for name in ["google-chrome", "google-chrome-stable", "chromium"] {
+        if let Some(found) = executable(name) {
+            add(found);
+        }
+    }
+    paths
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
