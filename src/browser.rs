@@ -43,7 +43,7 @@ use crate::{
     process::{ProcessTree, command},
     protocol::{self, Screen, Trace},
     renderer::Renderer,
-    session::{self, Packet},
+    session::{self, ConnectionState, ControlCommand, Packet, SessionEvent},
 };
 
 fn page(opts: &Options, screen: Screen) -> String {
@@ -89,6 +89,10 @@ struct PendingPeer {
     attached: oneshot::Sender<()>,
 }
 
+struct BarBridge {
+    control: mpsc::Receiver<ControlCommand>,
+    observer: mpsc::UnboundedSender<SessionEvent>,
+}
 struct App {
     opts: Options,
     trace: Trace,
@@ -100,6 +104,8 @@ struct App {
     stop: CancellationToken,
     finished: mpsc::Sender<Result<()>>,
     pending_peer: Mutex<Option<PendingPeer>>,
+    // A native bar owns one peer per Connect, unlike the reusable browser UI.
+    bar: Mutex<Option<BarBridge>>,
     port: u16,
 }
 
@@ -117,6 +123,7 @@ impl App {
             port,
             finished,
             pending_peer: Mutex::new(None),
+            bar: Mutex::new(None),
             screen: backend.screen,
             capture: backend.capture.clone(),
             renderer: Mutex::new(backend.renderer.clone()),
@@ -343,6 +350,11 @@ async fn connection(
         planner.review_on_report = saved.review_on_report;
     }
     let (session, events, peer) = session::pair(&opts, &app.trace, &backend.capture);
+    let (session, control) = match app.bar.lock().unwrap().take() {
+        Some(bar) => (session.with_observer(bar.observer), Some(bar.control)),
+        None if opts.bar => return,
+        None => (session, None),
+    };
     if let Some(planner) = session.planner_client()
         && let Some(slot) = app.active.lock().unwrap().as_mut()
     {
@@ -367,7 +379,7 @@ async fn connection(
                 println!("[TIMEOUT] {reason}");
                 Ok(())
             }
-            result = session.run(&mut backend,events)=>{
+            result = session.run_with_control(&mut backend,events,control)=>{
                 // A failed switch queues its command results just before ending the session.
                 if app.capture.current_epoch().is_none() || backend.check_input().is_err() {
                     match timeout(Duration::from_millis(500), writer).await {
@@ -733,11 +745,51 @@ async fn headless_with(
 }
 
 pub async fn run(opts: Options, backend: Backend, trace: Trace) -> Result<()> {
+    serve(opts, backend, trace, None, CancellationToken::new()).await
+}
+
+pub(crate) async fn run_controlled(
+    opts: &Options,
+    backend: Backend,
+    trace: Trace,
+    control: mpsc::Receiver<ControlCommand>,
+    observer: mpsc::UnboundedSender<SessionEvent>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let bar = BarBridge {
+        control,
+        observer: observer.clone(),
+    };
+    let result = serve(
+        opts.clone(),
+        backend,
+        trace,
+        Some(bar),
+        cancel.child_token(),
+    )
+    .await;
+    if let Err(error) = &result {
+        let _ = observer.send(SessionEvent::Log(format!("Session error: {error:#}")));
+    }
+    let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
+    result
+}
+
+async fn serve(
+    opts: Options,
+    backend: Backend,
+    trace: Trace,
+    bar: Option<BarBridge>,
+    stop: CancellationToken,
+) -> Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, opts.port)).await?;
     let port = listener.local_addr()?.port();
     let url = format!("http://127.0.0.1:{port}/");
     let (finished, outcome) = mpsc::channel(1);
-    let app = Arc::new(App::new(opts, backend, trace, port, finished));
+    let mut app = App::new(opts, backend, trace, port, finished);
+    app.stop = stop;
+    app.bar = Mutex::new(bar);
+    let app = Arc::new(app);
     let server = axum::serve(listener, routes(app.clone()))
         .with_graceful_shutdown(app.stop.clone().cancelled_owned());
     let mut server = tokio::spawn(async move { server.await });
@@ -1222,6 +1274,28 @@ mod tests {
         let html = page(&opts, crate::sandbox::SCREEN);
         assert!(html.contains("AUTO_CONNECT = true") && html.contains("USE_MIC = false"));
     }
+    #[tokio::test]
+    async fn cancelled_chromium_bar_reports_disconnect_without_opening_a_browser() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--bar", "--transport", "chrome"]);
+        let backend = Backend::open(&opts).await?;
+        let html = page(&opts, backend.screen);
+        assert!(html.contains("AUTO_CONNECT = true") && html.contains("USE_MIC = false"));
+        let (_tx, control) = mpsc::channel(1);
+        let (observer, mut events) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        timeout(
+            Duration::from_secs(3),
+            run_controlled(&opts, backend, Trace::default(), control, observer, cancel),
+        )
+        .await??;
+        assert!(matches!(
+            events.recv().await,
+            Some(SessionEvent::State(ConnectionState::Disconnected))
+        ));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn browser_clear_overlay_clears_capture_banner() -> Result<()> {
         use crate::backend::capture::ActionBanner;

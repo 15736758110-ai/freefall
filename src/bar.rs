@@ -38,7 +38,7 @@ use crate::{
     },
     demo,
     ink::Tone,
-    options::{BarTheme, Mode, Monitors, Options, PortalInputMode, WakeConfig},
+    options::{BarTheme, Mode, Monitors, Options, PortalInputMode, Transport, WakeConfig},
     protocol::{ProbeReport, ProbeSeverity, Screen, Trace},
     renderer::Renderer,
     session::{ConfirmRequest, ConnectionState, ControlCommand, PlannerStatus, SessionEvent},
@@ -1484,6 +1484,9 @@ impl BarState {
     }
 
     pub fn toggle_mic(&mut self) -> Option<BarAction> {
+        if self.base_opts.transport() == Transport::Chrome {
+            return None;
+        }
         if self.is_active()
             && let Some(on) = self.live_mic
         {
@@ -2183,6 +2186,9 @@ impl BarState {
                 ..TrayCommandEffect::none()
             },
             TrayCommand::ToggleWakeWord => {
+                if self.base_opts.transport() == Transport::Chrome {
+                    return TrayCommandEffect::none();
+                }
                 let next = !self.wake_word;
                 TrayCommandEffect {
                     action: Some(self.toggle_wake_word(next)),
@@ -2548,16 +2554,31 @@ fn start_session(
             &repaint_clone,
             BarEvent::LiveOverlay(has_desktop_overlay.then_some(true)),
         );
-        if let Err(e) = crate::native::run_controlled(
-            &session_opts,
-            backend,
-            trace_clone,
-            ctrl_rx,
-            inner_tx,
-            cancel_child,
-        )
-        .await
-        {
+        let result = match session_opts.transport() {
+            Transport::Rust => {
+                crate::native::run_controlled(
+                    &session_opts,
+                    backend,
+                    trace_clone,
+                    ctrl_rx,
+                    inner_tx,
+                    cancel_child,
+                )
+                .await
+            }
+            Transport::Chrome => {
+                crate::browser::run_controlled(
+                    &session_opts,
+                    backend,
+                    trace_clone,
+                    ctrl_rx,
+                    inner_tx,
+                    cancel_child,
+                )
+                .await
+            }
+        };
+        if let Err(e) = result {
             eprintln!("[BAR] Session ended with error: {e:#}");
         }
     });
@@ -3678,6 +3699,13 @@ impl BarApp {
             self.dispatch(action);
         }
 
+        if self.state.base_opts.transport() == Transport::Chrome {
+            return ui
+                .label("Chromium")
+                .on_hover_text("Text only · microphone, system audio and wake word off")
+                .rect
+                .left();
+        }
         let mic = mic_button(ui, &p, &self.state, self.mic_smoother.value());
         if mic.clicked()
             && let Some(action) = self.state.toggle_mic()
@@ -4293,7 +4321,8 @@ impl BarApp {
             ui.spacing_mut().item_spacing.x = 6.0;
 
             let mut prefs_changed = false;
-            if system_audio_supported(self.state.base_opts.mode) {
+            let native_audio = self.state.base_opts.transport() == Transport::Rust;
+            if native_audio && system_audio_supported(self.state.base_opts.mode) {
                 prefs_changed = toggle_chip(
                     ui,
                     &p,
@@ -4312,11 +4341,11 @@ impl BarApp {
                 &p,
                 &mut wake_selected,
                 "Wake",
-                true,
+                native_audio,
                 self.state.wake_word && !self.state.wake_ready,
             )
             .on_hover_text(&wake_hint);
-            if wake_btn.clicked() {
+            if native_audio && wake_btn.clicked() {
                 let action = self.state.toggle_wake_word(wake_selected);
                 self.dispatch(action);
             }
@@ -7539,6 +7568,22 @@ mod tests {
         assert!(!detector.armed_at(t0 + Duration::from_millis(1201)));
         // Immediate third press does not re-trigger without another pair.
         assert!(!detector.record(t0 + Duration::from_millis(1300)));
+    }
+
+    #[test]
+    fn chromium_bar_is_text_only_with_no_implicit_deadline() {
+        let mut opts = Options::parse_from(["freefall", "--bar", "--transport", "chrome"]);
+        opts.loaded_config.mic = Some(true);
+        opts.loaded_config.system_audio = Some(true);
+        opts.validate().unwrap();
+        let mut state = BarState::new(opts);
+        assert!(state.toggle_mic().is_none());
+        let session = state.session_options(Some("hello".into()));
+        assert_eq!(session.transport(), Transport::Chrome);
+        assert!(session.bar && !session.ui);
+        assert_eq!(session.limit(), None);
+        assert!(!session.mic() && !session.system_audio() && !session.wake_word_enabled());
+        assert!(!session.browser_mic());
     }
 
     #[test]
