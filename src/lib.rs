@@ -1,4 +1,8 @@
 //! Shared session and desktop support for freefall.
+
+#[macro_use]
+pub mod output;
+
 mod actions;
 pub mod audio_devices;
 pub mod audio_recovery;
