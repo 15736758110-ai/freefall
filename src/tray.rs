@@ -38,6 +38,7 @@ pub struct TrayState {
     pub connection: ConnectionState,
     pub wake_word: bool,
     pub wake_ready: bool,
+    pub wake_available: bool,
 }
 
 impl Default for TrayState {
@@ -47,6 +48,7 @@ impl Default for TrayState {
             connection: ConnectionState::Disconnected,
             wake_word: false,
             wake_ready: false,
+            wake_available: true,
         }
     }
 }
@@ -82,7 +84,7 @@ pub fn tooltip_text(state: TrayState) -> String {
         ConnectionState::Connecting => "Freefall — Connecting…",
         ConnectionState::Demo => "Freefall — Overlay preview",
         ConnectionState::Disconnected => {
-            if state.wake_word {
+            if state.wake_available && state.wake_word {
                 if state.wake_ready {
                     return "Freefall — Listening for wake word".to_owned();
                 }
@@ -91,7 +93,7 @@ pub fn tooltip_text(state: TrayState) -> String {
             return "Freefall".to_owned();
         }
     };
-    if state.wake_word {
+    if state.wake_available && state.wake_word {
         format!("{base} (Wake-word on)")
     } else {
         base.to_owned()
@@ -288,7 +290,7 @@ mod linux_impl {
 
         fn menu(&self) -> Vec<MenuItem<Self>> {
             let hide_on_click = self.state.bar_visible;
-            vec![
+            let mut items: Vec<MenuItem<Self>> = vec![
                 StandardItem {
                     label: visibility_label(self.state.bar_visible).to_owned(),
                     activate: Box::new(move |this: &mut Self| {
@@ -310,16 +312,22 @@ mod linux_impl {
                     ..Default::default()
                 }
                 .into(),
-                CheckmarkItem {
-                    label: wake_label(self.state.wake_word, self.state.wake_ready).to_owned(),
-                    checked: self.state.wake_word,
-                    activate: Box::new(|this: &mut Self| {
-                        (this.on_command)(TrayCommand::ToggleWakeWord);
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-                MenuItem::Separator,
+            ];
+            if self.state.wake_available {
+                items.push(
+                    CheckmarkItem {
+                        label: wake_label(self.state.wake_word, self.state.wake_ready).to_owned(),
+                        checked: self.state.wake_word,
+                        activate: Box::new(|this: &mut Self| {
+                            (this.on_command)(TrayCommand::ToggleWakeWord);
+                        }),
+                        ..Default::default()
+                    }
+                    .into(),
+                );
+            }
+            items.push(MenuItem::Separator);
+            items.push(
                 StandardItem {
                     label: "Quit Freefall".to_owned(),
                     activate: Box::new(|this: &mut Self| {
@@ -328,7 +336,8 @@ mod linux_impl {
                     ..Default::default()
                 }
                 .into(),
-            ]
+            );
+            items
         }
 
         fn watcher_online(&self) {
@@ -341,6 +350,20 @@ mod linux_impl {
             // Keep listening so the icon appears automatically if a panel/watcher starts later.
             true
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn menu_has_wake_item(state: TrayState) -> bool {
+        let item = LinuxTrayItem {
+            state,
+            icons: Vec::new(),
+            on_command: Arc::new(|_| {}),
+            online: Arc::new(AtomicBool::new(false)),
+            offline_seen: Arc::new(AtomicBool::new(false)),
+        };
+        item.menu()
+            .iter()
+            .any(|entry| matches!(entry, MenuItem::Checkmark(_)))
     }
 
     pub(super) struct LinuxTray {
@@ -704,7 +727,9 @@ mod windows_impl {
 
         let vis_label = to_wide(visibility_label(state.bar_visible));
         let sess_label = to_wide(session_label(state.connection));
-        let wake_lbl = to_wide(wake_label(state.wake_word, state.wake_ready));
+        let wake_lbl = state
+            .wake_available
+            .then(|| to_wide(wake_label(state.wake_word, state.wake_ready)));
         let quit_label = to_wide("Quit Freefall");
         let wake_flags = MF_STRING
             | if state.wake_word {
@@ -716,7 +741,9 @@ mod windows_impl {
         unsafe {
             let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_VISIBLE, vis_label.as_ptr());
             let _ = AppendMenuW(menu, MF_STRING, MENU_TOGGLE_SESSION, sess_label.as_ptr());
-            let _ = AppendMenuW(menu, wake_flags, MENU_TOGGLE_WAKE, wake_lbl.as_ptr());
+            if let Some(wake_lbl) = &wake_lbl {
+                let _ = AppendMenuW(menu, wake_flags, MENU_TOGGLE_WAKE, wake_lbl.as_ptr());
+            }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
             let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, quit_label.as_ptr());
 
@@ -742,7 +769,7 @@ mod windows_impl {
                     TrayCommand::ShowBar
                 }),
                 MENU_TOGGLE_SESSION => Some(TrayCommand::ToggleSession),
-                MENU_TOGGLE_WAKE => Some(TrayCommand::ToggleWakeWord),
+                MENU_TOGGLE_WAKE if state.wake_available => Some(TrayCommand::ToggleWakeWord),
                 MENU_QUIT => Some(TrayCommand::Quit),
                 _ => None,
             };
@@ -861,6 +888,24 @@ mod tests {
 
         st.wake_word = false;
         assert_eq!(tooltip_text(st), "Freefall — Connected");
+
+        st.wake_available = false;
+        st.wake_word = true;
+        st.connection = ConnectionState::Disconnected;
+        assert_eq!(tooltip_text(st), "Freefall");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_tray_menu_omits_wake_item_when_wake_is_unavailable() {
+        assert!(linux_impl::menu_has_wake_item(TrayState {
+            wake_available: true,
+            ..TrayState::default()
+        }));
+        assert!(!linux_impl::menu_has_wake_item(TrayState {
+            wake_available: false,
+            ..TrayState::default()
+        }));
     }
 
     #[test]

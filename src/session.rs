@@ -531,6 +531,19 @@ pub fn log(trace: &Trace, message: &str) {
     trace.record("ui", &json!({"message":message}));
 }
 
+pub(crate) fn suppressed_chrome_bar_log(message: &str) -> bool {
+    [
+        "[SKYDIVE TEXT]",
+        "[SKYDIVE]",
+        "[USER SEND]",
+        "[CONFIRM]",
+        "[PLANNER]",
+        "[STATS]",
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(*prefix))
+}
+
 fn marker_text(value: &str) -> String {
     value.replace(
         |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
@@ -749,24 +762,16 @@ impl Session<'_> {
                 }
                 "log" => {
                     let message = packet["message"].as_str().unwrap_or_default();
-                    // The page echoes raw data-channel events and text for its
-                    // debug console. Do not copy these into the native bar log.
+                    log(self.trace, message);
+                    // The page echoes raw data-channel events, text, and periodic
+                    // stats for its debug console. Do not copy these into the
+                    // native bar log while still preserving trace/stdout logging.
                     if self.opts.bar
                         && self.opts.transport() == Transport::Chrome
-                        && [
-                            "[SKYDIVE TEXT]",
-                            "[SKYDIVE]",
-                            "[USER SEND]",
-                            "[CONFIRM]",
-                            "[PLANNER]",
-                            "[STATS]",
-                        ]
-                        .iter()
-                        .any(|prefix| message.starts_with(*prefix))
+                        && suppressed_chrome_bar_log(message)
                     {
                         continue;
                     }
-                    log(self.trace, message);
                     self.notify(SessionEvent::Log(message.to_owned()));
                 }
                 "fatal" => bail!("{}", packet["message"].as_str().unwrap_or("Media error")),
@@ -793,11 +798,7 @@ impl Session<'_> {
                         }
                     }
                 }
-                "submit_text"
-                    if self.opts.transport() == Transport::Chrome
-                        && self.planner.is_some()
-                        && *self.ready.borrow() =>
-                {
+                "submit_text" if self.opts.ui && self.planner.is_some() && *self.ready.borrow() => {
                     if let Some(text) = packet["text"]
                         .as_str()
                         .map(str::trim)
@@ -852,15 +853,11 @@ impl Session<'_> {
                         self.touch();
                     }
                     let elapsed = self.start.elapsed().as_secs_f64();
-                    if self.opts.bar && self.opts.transport() == Transport::Chrome {
-                        println!("[{elapsed:5.2}s] [SKYDIVE -> CLIENT] {}", marker_text(kind));
-                    } else {
-                        println!(
-                            "[{elapsed:5.2}s] [SKYDIVE -> CLIENT] {}: {}",
-                            marker_text(kind),
-                            marker_text(&raw.chars().take(500).collect::<String>())
-                        );
-                    }
+                    println!(
+                        "[{elapsed:5.2}s] [SKYDIVE -> CLIENT] {}: {}",
+                        marker_text(kind),
+                        marker_text(&raw.chars().take(500).collect::<String>())
+                    );
                     let command = match kind {
                         "session.created" => {
                             self.ready.send_replace(true);
@@ -1279,7 +1276,7 @@ impl Session<'_> {
                                 self.notify(SessionEvent::Log(format!(
                                     "Command failed: {message}"
                                 )));
-                                if self.opts.transport() == Transport::Chrome {
+                                if self.opts.ui {
                                     self.send(json!({"kind":"failed","message":message}))
                                         .await?;
                                 }
@@ -1301,11 +1298,11 @@ impl Session<'_> {
                                     format!("Ran @ff {action}")
                                 };
                                 self.notify(SessionEvent::Log(summary.clone()));
-                                if self.opts.transport() == Transport::Chrome {
+                                if self.opts.ui {
                                     self.send(
-                                    json!({"kind":"log","message":format!("[ACTION] {summary}")}),
-                                )
-                                .await?;
+                                        json!({"kind":"log","message":format!("[ACTION] {summary}")}),
+                                    )
+                                    .await?;
                                 } else {
                                     println!("[ACTION] {summary}");
                                 }
@@ -2601,8 +2598,10 @@ mod tests {
     }
 
     async fn check_bar_controls(transport: &str) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let trace_path = dir.path().join("trace.jsonl");
         let opts = Options::parse_from(["freefall", "--bar", "--transport", transport]);
-        let trace = Trace::default();
+        let trace = Trace::open(Some(&trace_path))?;
         let mut backend = Backend::open(&opts).await?;
         let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
         let (ctrl_tx, ctrl_rx) = mpsc::channel(8);
@@ -2655,12 +2654,15 @@ mod tests {
                     {"op":"ready","command_id":"r1","command":{
                         "type":"computer.ink","tool":"text1","color":"cyan",
                         "points":["100,100"],"text":"Look on the left"
+                    }},
+                    {"op":"ready","command_id":"bad1","command":{
+                        "type":"computer.click","x":99999,"y":99999
                     }}
                 ]}),
             )
             .await?;
 
-            // Wait for command acknowledgment so we know the reply was processed.
+            // Wait for command acknowledgment and verify no UI-only "failed" echo is sent under --bar.
             loop {
                 match peer.outgoing.recv().await.context("No ack")? {
                     Packet::Frame(_, sent) => {
@@ -2669,7 +2671,16 @@ mod tests {
                     Packet::Json(msg) if msg["event"]["type"] == "computer.command.results" => {
                         break;
                     }
-                    Packet::Json(_) => {}
+                    Packet::Json(msg) => {
+                        assert_ne!(
+                            msg["kind"], "failed",
+                            "UI-only failed packet must not be sent under --bar: {msg}"
+                        );
+                        assert_ne!(
+                            msg["kind"], "log",
+                            "UI-only log packet must not be sent under --bar: {msg}"
+                        );
+                    }
                 }
             }
 
@@ -2717,6 +2728,11 @@ mod tests {
                     "{expected}"
                 );
             }
+            let trace_text = std::fs::read_to_string(&trace_path)?;
+            assert!(
+                trace_text.contains("[STATS] private-test"),
+                "suppressed bar [STATS] must still be logged to trace: {trace_text}"
+            );
         }
         Ok(())
     }

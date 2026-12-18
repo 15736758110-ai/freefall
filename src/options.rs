@@ -1499,7 +1499,6 @@ mod tests {
             &["--bar", "--interactive"],
             &["--bar", "--probe"],
             &["--bar", "--transport", "chrome", "--mic"],
-            &["--bar", "--transport", "chrome", "--system-audio"],
             &["--bar", "--transport", "chrome", "--wake-word"],
             &["--wake-word", "--demo"],
             &["--wake-word", "--ui"],
@@ -1517,6 +1516,18 @@ mod tests {
                 "expected error for {args:?}"
             );
         }
+        #[cfg(any(target_os = "linux", windows))]
+        assert!(
+            Options::parse_from([
+                "freefall",
+                "--bar",
+                "--transport",
+                "chrome",
+                "--system-audio",
+            ])
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]
