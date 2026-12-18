@@ -7206,6 +7206,8 @@ fn load_png(png: &[u8]) -> Result<egui::ColorImage> {
 }
 
 pub fn run(opts: Options, runtime: Handle) -> Result<()> {
+    #[cfg(all(windows, not(test)))]
+    crate::BAR_OUTPUT.store(true, std::sync::atomic::Ordering::Relaxed);
     #[cfg(target_os = "linux")]
     let opts = {
         let mut opts = opts;
