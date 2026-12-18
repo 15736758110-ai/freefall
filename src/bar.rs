@@ -3426,8 +3426,6 @@ struct BarApp {
     keep_on_top: Option<bool>,
     quitting: bool,
     requested_size: Vec2,
-    #[cfg(windows)]
-    clipped_size: Option<(i32, i32, i32)>,
     prompt_open: bool,
     mic_smoother: MicLevelSmoother,
     last_confirm_id: Option<String>,
@@ -3482,8 +3480,6 @@ impl BarApp {
             last_tray_state: Some(initial_tray),
             quitting: false,
             requested_size: Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL),
-            #[cfg(windows)]
-            clipped_size: None,
             prompt_open: false,
             mic_smoother: MicLevelSmoother::default(),
             last_confirm_id: None,
@@ -7007,56 +7003,6 @@ fn configure_visuals(ctx: &egui::Context, p: &Palette) {
     ctx.set_visuals(visuals);
 }
 
-#[cfg(any(windows, test))]
-fn corner_diameter(width: i32, height: i32, pixels_per_point: f32) -> i32 {
-    let diameter = (2.0 * f32::from(PANEL_RADIUS) * pixels_per_point).round() as i32;
-    diameter.min(width).min(height).max(0)
-}
-
-// A transparent OpenGL surface can still leave a square HWND behind the panel.
-#[cfg(windows)]
-fn clip_bar_corners(
-    frame: &eframe::Frame,
-    pixels_per_point: f32,
-    previous: &mut Option<(i32, i32, i32)>,
-) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::{
-        Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn},
-        UI::WindowsAndMessaging::{GetWindowRect, IsIconic},
-    };
-
-    let Ok(handle) = frame.window_handle() else {
-        return;
-    };
-    let RawWindowHandle::Win32(win) = handle.as_raw() else {
-        return;
-    };
-    let hwnd = win.hwnd.get() as *mut _;
-    let mut rect = Default::default();
-    // SAFETY: the frame owns this HWND on the UI thread. SetWindowRgn uses
-    // physical window coordinates and takes ownership only on success.
-    unsafe {
-        if IsIconic(hwnd) != 0 || GetWindowRect(hwnd, &mut rect) == 0 {
-            return;
-        }
-        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-        let d = corner_diameter(w, h, pixels_per_point);
-        if d == 0 || *previous == Some((w, h, d)) {
-            return;
-        }
-        let region = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
-        if region.is_null() {
-            return;
-        }
-        if SetWindowRgn(hwnd, region, 1) == 0 {
-            DeleteObject(region);
-        } else {
-            *previous = Some((w, h, d));
-        }
-    }
-}
-
 impl eframe::App for BarApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         [0.0; 4]
@@ -7182,8 +7128,6 @@ impl eframe::App for BarApp {
         }
 
         let expanded = self.state.expanded;
-        #[cfg(windows)]
-        clip_bar_corners(_frame, ctx.pixels_per_point(), &mut self.clipped_size);
         // The window is transparent; the rounded panel is the only visible surface.
         let panel_frame = Frame::new()
             .fill(p.panel)
@@ -7371,6 +7315,18 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         "freefall",
         native_options,
         Box::new(move |cc| {
+            #[cfg(windows)]
+            if let Some(window) = cc.winit_window() {
+                use winit::platform::windows::{CornerPreference, WindowExtWindows as _};
+                // egui-winit 0.38 enables undecorated_shadow for undecorated
+                // non-fullscreen viewports even when transparent, which triggers
+                // winit's 1px WM_NCCALCSIZE shift and rectangular DWM drop shadow.
+                // Clear that along with Windows 11 DWM corner rounding and border
+                // chrome while the window is still hidden.
+                window.set_undecorated_shadow(false);
+                window.set_corner_preference(CornerPreference::DoNotRound);
+                window.set_border_color(None);
+            }
             configure_visuals(&cc.egui_ctx, &palette);
             crate::fonts::install(&cc.egui_ctx);
             let wordmark_light = cc.egui_ctx.load_texture(
@@ -7416,16 +7372,6 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
 mod tests {
     use super::*;
     use clap::Parser;
-
-    #[test]
-    fn window_corners_scale_with_dpi_and_fit_the_window() {
-        let diameter = 2 * i32::from(PANEL_RADIUS);
-        assert_eq!(corner_diameter(600, 100, 1.0), diameter);
-        assert_eq!(corner_diameter(600, 100, 1.5), diameter * 3 / 2);
-        assert_eq!(corner_diameter(600, 100, 2.0), diameter * 2);
-        assert_eq!(corner_diameter(600, 20, 2.0), 20);
-        assert_eq!(corner_diameter(0, 100, 1.0), 0);
-    }
 
     #[test]
     fn wordmark_background_blends_into_both_panels() -> Result<()> {
