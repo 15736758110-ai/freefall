@@ -6,6 +6,8 @@ use freefall::{
     options::{Options, Transport},
     protocol::{self, Trace},
 };
+#[allow(unused_imports)]
+use freefall::{eprint, eprintln, print, println};
 use std::process::ExitCode;
 
 async fn run_async(opts: Options) -> Result<()> {
@@ -76,6 +78,9 @@ fn main() -> ExitCode {
     } else {
         Options::parse()
     };
+    if opts.bar {
+        freefall::output::enable_bar_mode();
+    }
     match run(opts) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

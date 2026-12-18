@@ -42,7 +42,7 @@ webrtc = "0.17.4"
 xcap = "0.10"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs", "net", "process"] }
+rustix = { version = "1", features = ["event", "fs", "net", "process", "stdio"] }
 
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]
 earshot = "2.0.0"
@@ -77,7 +77,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Pipes",

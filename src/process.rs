@@ -35,7 +35,9 @@ fn console_flags() -> u32 {
 
 pub fn command(program: impl AsRef<OsStr>) -> Command {
     let mut cmd = Command::new(program);
-    cmd.stdin(Stdio::null()).kill_on_drop(true);
+    cmd.stdin(Stdio::null())
+        .stderr(crate::output::child_stderr())
+        .kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(console_flags());
     cmd

@@ -1,33 +1,7 @@
 //! Shared session and desktop support for freefall.
-// A Windows bar can outlive the launcher reading its pipes. Rust's standard
-// print macros panic on a broken pipe (including ERROR_NO_DATA, 232). Keep
-// diagnostics best-effort for this GUI only; preserve CLI and test behavior.
-#[cfg(all(windows, not(test)))]
-static BAR_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[cfg(all(windows, not(test)))]
-macro_rules! println {
-    ($($arg:tt)*) => {{
-        if $crate::BAR_OUTPUT.load(std::sync::atomic::Ordering::Relaxed) {
-            use std::io::Write as _;
-            let _ = writeln!(std::io::stdout(), $($arg)*);
-        } else {
-            std::println!($($arg)*);
-        }
-    }};
-}
-
-#[cfg(all(windows, not(test)))]
-macro_rules! eprintln {
-    ($($arg:tt)*) => {{
-        if $crate::BAR_OUTPUT.load(std::sync::atomic::Ordering::Relaxed) {
-            use std::io::Write as _;
-            let _ = writeln!(std::io::stderr(), $($arg)*);
-        } else {
-            std::eprintln!($($arg)*);
-        }
-    }};
-}
+#[macro_use]
+pub mod output;
 
 mod actions;
 pub mod audio_devices;
