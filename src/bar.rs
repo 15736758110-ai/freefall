@@ -49,6 +49,8 @@ use crate::{
 
 mod accounts;
 mod planner;
+#[cfg(any(windows, test))]
+mod windows_drag;
 #[cfg(target_os = "linux")]
 mod x11;
 
@@ -3431,6 +3433,8 @@ struct BarApp {
     last_confirm_id: Option<String>,
     copied_until: Option<(&'static str, Instant)>,
     last_bar_input: Option<Instant>,
+    #[cfg(windows)]
+    windows_drag: windows_drag::WindowsDragController,
 }
 
 impl BarApp {
@@ -3485,6 +3489,8 @@ impl BarApp {
             last_confirm_id: None,
             copied_until: None,
             last_bar_input: None,
+            #[cfg(windows)]
+            windows_drag: windows_drag::WindowsDragController::default(),
         }
     }
 
@@ -3494,6 +3500,14 @@ impl BarApp {
         } else {
             &self.wordmark_light
         }
+    }
+
+    fn start_bar_drag(&mut self, handle: &egui::Response) {
+        #[cfg(windows)]
+        let start_native = || self.windows_drag.start_caption_drag();
+        #[cfg(not(windows))]
+        let start_native = || NativeDragOutcome::Fallback;
+        dispatch_bar_drag(handle, start_native);
     }
 
     fn apply_saved_config(&mut self, ctx: &egui::Context, cfg: &ConfigFile) {
@@ -3848,9 +3862,7 @@ impl BarApp {
                         .sense(Sense::drag()),
                 )
                 .on_hover_text("Drag to move");
-            if mark.drag_started() {
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-            }
+            self.start_bar_drag(&mark);
             if self.state.has_session_context() || self.state.session_context_dirty() {
                 let tint = if self.state.session_context_dirty() {
                     p.warning_tint()
@@ -4205,9 +4217,7 @@ impl BarApp {
                     .alt_text("Freefall")
                     .sense(Sense::drag()),
             );
-            if wordmark.drag_started() {
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-            }
+            self.start_bar_drag(&wordmark);
             let mode_resp = ui.label(RichText::new(self.mode_badge()).size(11.5).color(p.muted));
             let mut drag_left = mode_resp.rect.right();
             if self.state.has_session_context() || self.state.session_context_dirty() {
@@ -4245,9 +4255,7 @@ impl BarApp {
         if drag_rect.width() > 0.0 {
             let drag_handle =
                 ui.interact(drag_rect, ui.scope_id().with("drag_handle"), Sense::drag());
-            if drag_handle.drag_started() {
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-            }
+            self.start_bar_drag(&drag_handle);
         }
 
         if self.state.pending_confirm.is_some() {
@@ -6971,6 +6979,30 @@ fn session_button(ui: &mut egui::Ui, p: &Palette, state: ConnectionState) -> egu
     button(ui, label, tint, lead, true, ButtonSpec::ACTION).on_hover_text(hint)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NativeDragOutcome {
+    /// A native platform drag started cleanly; do not emit `ViewportCommand::StartDrag`.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    Started,
+    /// A native platform drag is already in progress; suppress duplicate triggers.
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    AlreadyActive,
+    /// Native drag could not start; fall back to `ViewportCommand::StartDrag`.
+    Fallback,
+}
+
+fn dispatch_bar_drag(handle: &egui::Response, start_native: impl FnOnce() -> NativeDragOutcome) {
+    if !handle.drag_started_by(egui::PointerButton::Primary) {
+        return;
+    }
+    match start_native() {
+        NativeDragOutcome::Started | NativeDragOutcome::AlreadyActive => {}
+        NativeDragOutcome::Fallback => {
+            handle.ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+    }
+}
+
 fn configure_visuals(ctx: &egui::Context, p: &Palette) {
     let mut visuals = if p.dark {
         egui::Visuals::dark()
@@ -7058,6 +7090,8 @@ impl eframe::App for BarApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        self.windows_drag.sync_window_handle(_frame);
         let ctx = ui.ctx().clone();
         let p = self.palette;
         self.drain_events(&ctx);
@@ -7181,6 +7215,8 @@ impl eframe::App for BarApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        #[cfg(windows)]
+        self.windows_drag.detach();
         if self.state.settings.dirty_since.is_some() {
             let _ = self.state.settings.save_now();
         }
@@ -7387,6 +7423,104 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn bar_drag_only_starts_for_primary_button_and_respects_native_outcomes() {
+        let run_drag_attempt = |button: Option<egui::PointerButton>, outcome: NativeDragOutcome| {
+            let ctx = egui::Context::default();
+            let handle_rect = egui::Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(64.0, 32.0));
+            let center = handle_rect.center();
+
+            // First pass lays out the drag handle.
+            let mut first = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(handle_rect),
+                    events: vec![egui::Event::PointerMoved(center)],
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = ui.interact(
+                        handle_rect,
+                        ui.scope_id().with("drag_target"),
+                        Sense::drag(),
+                    );
+                },
+            );
+            first.textures_delta.clear();
+
+            // Second pass presses the requested mouse button (if any) on the handle.
+            let mut events = vec![egui::Event::PointerMoved(center)];
+            if let Some(button) = button {
+                events.push(egui::Event::PointerButton {
+                    pos: center,
+                    button,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut native_calls = 0usize;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(handle_rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let resp = ui.interact(
+                        handle_rect,
+                        ui.scope_id().with("drag_target"),
+                        Sense::drag(),
+                    );
+                    dispatch_bar_drag(&resp, || {
+                        native_calls += 1;
+                        outcome
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            let sent_start_drag = output
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|vp| vp.commands.contains(&ViewportCommand::StartDrag));
+            (native_calls, sent_start_drag)
+        };
+
+        // Primary drag with Fallback emits ViewportCommand::StartDrag.
+        assert_eq!(
+            run_drag_attempt(
+                Some(egui::PointerButton::Primary),
+                NativeDragOutcome::Fallback
+            ),
+            (1, true)
+        );
+        // Primary drag handled natively suppresses ViewportCommand::StartDrag.
+        assert_eq!(
+            run_drag_attempt(
+                Some(egui::PointerButton::Primary),
+                NativeDragOutcome::Started
+            ),
+            (1, false)
+        );
+        // Primary drag while already active suppresses duplicate fallback StartDrag.
+        assert_eq!(
+            run_drag_attempt(
+                Some(egui::PointerButton::Primary),
+                NativeDragOutcome::AlreadyActive
+            ),
+            (1, false)
+        );
+        // Secondary, middle, and hover-only interactions never start a window drag.
+        for button in [
+            Some(egui::PointerButton::Secondary),
+            Some(egui::PointerButton::Middle),
+            None,
+        ] {
+            assert_eq!(
+                run_drag_attempt(button, NativeDragOutcome::Fallback),
+                (0, false)
+            );
+        }
     }
 
     #[test]
