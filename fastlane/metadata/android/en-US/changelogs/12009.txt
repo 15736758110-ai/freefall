@@ -1,0 +1,2 @@
+* Fixed: Android Shizuku screen control now automatically reconnects `UiAutomation` and restarts Freefall's helper on pre-dispatch tap or capture failures (without duplicating input), distinguishes stopped Shizuku from helper crashes/timeouts, shows HUD stop notices over target apps, and offers one-tap **Restart helper** / **Open Shizuku** recovery actions.
+* ...see CHANGELOG.md for the rest.

@@ -2,6 +2,15 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.12.9]
+
+### Fixed
+- Android Shizuku screen control now automatically reconnects `UiAutomation` and restarts Freefall's helper on pre-dispatch tap or capture failures (without duplicating input), distinguishes stopped Shizuku from helper crashes/timeouts, shows HUD stop notices over target apps, and offers one-tap **Restart helper** / **Open Shizuku** recovery actions.
+- Hardened Windows native bar dragging, transparent corner rendering, output pipe handling, headless browser startup retries, and failure-only ICE diagnostics.
+
+### Added
+- Opt-in headless Chromium peer support for the desktop native bar.
+
 ## [0.12.8]
 
 ### Changed
