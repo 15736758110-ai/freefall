@@ -377,6 +377,20 @@ jobs:
           & "$installDir\freefall.exe" --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+          # Verify silent in-place upgrade path used by the auto-updater (including /WAITPID)
+          $waitTarget = Start-Process -FilePath "pwsh" -ArgumentList "-NoProfile","-Command","Start-Sleep -Milliseconds 400" -PassThru
+          $upgradeProc = Start-Process -FilePath $installer `
+            -ArgumentList "/VERYSILENT","/CURRENTUSER","/SUPPRESSMSGBOXES","/NORESTART","/SP-","/CLOSEAPPLICATIONS","/DIR=`"$installDir`"","/WAITPID=$($waitTarget.Id)" `
+            -Wait -PassThru
+          if ($upgradeProc.ExitCode -ne 0) {
+            throw "Silent upgrade exited with code $($upgradeProc.ExitCode)"
+          }
+          if (-not $waitTarget.HasExited) {
+            throw "Installer did not wait for /WAITPID process to exit"
+          }
+          & "$installDir\freefall.exe" --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           $uninstProc = Start-Process -FilePath (Join-Path $installDir "unins000.exe") `
             -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" `
             -Wait -PassThru

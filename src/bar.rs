@@ -44,6 +44,10 @@ use crate::{
     session::{ConfirmRequest, ConnectionState, ControlCommand, PlannerStatus, SessionEvent},
     single_instance::{self, AcquireOutcome},
     tray::{TrayCommand, TrayHandle, TrayState},
+    update::{
+        self, AUTO_CHECK_INITIAL_DELAY, AUTO_CHECK_INTERVAL, ApplyOutcome, CURRENT_VERSION,
+        InstallKind, RELEASES_PAGE_URL, ReleaseInfo, UpdateCheckOutcome, UpdateProgress,
+    },
     wake::{Chime, WakeEvent, WakeHandle, WakeKind, WakePhase, play_chime},
 };
 
@@ -603,6 +607,13 @@ pub enum BarAction {
     SignOut,
     EditAccount(auth::AccountEdit),
     RefreshAuth,
+    CheckForUpdates {
+        manual: bool,
+    },
+    InstallUpdate {
+        release: Box<ReleaseInfo>,
+        install_kind: InstallKind,
+    },
     Shutdown,
 }
 
@@ -650,6 +661,98 @@ impl SignInUiState {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum UpdateUiState {
+    #[default]
+    Idle,
+    Checking {
+        manual: bool,
+    },
+    UpToDate {
+        version: String,
+    },
+    Available {
+        release: ReleaseInfo,
+        install_kind: InstallKind,
+        dismissed: bool,
+    },
+    Downloading {
+        release: ReleaseInfo,
+        install_kind: InstallKind,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Verifying {
+        release: ReleaseInfo,
+        install_kind: InstallKind,
+    },
+    Installing {
+        tag: String,
+    },
+    Error {
+        message: String,
+        release: Option<ReleaseInfo>,
+        install_kind: Option<InstallKind>,
+    },
+}
+
+impl UpdateUiState {
+    pub fn has_available_update(&self) -> bool {
+        matches!(
+            self,
+            Self::Available { .. }
+                | Self::Downloading { .. }
+                | Self::Verifying { .. }
+                | Self::Installing { .. }
+        )
+    }
+
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Checking { .. }
+                | Self::Downloading { .. }
+                | Self::Verifying { .. }
+                | Self::Installing { .. }
+        )
+    }
+
+    pub fn show_banner(&self) -> bool {
+        matches!(
+            self,
+            Self::Available {
+                dismissed: false,
+                ..
+            } | Self::Downloading { .. }
+                | Self::Verifying { .. }
+                | Self::Installing { .. }
+                | Self::Error {
+                    release: Some(_),
+                    ..
+                }
+        )
+    }
+
+    pub fn dismiss(&mut self) {
+        match self {
+            Self::Available { dismissed, .. } => *dismissed = true,
+            Self::Error {
+                release: Some(release),
+                install_kind: Some(install_kind),
+                ..
+            } => {
+                *self = Self::Available {
+                    release: release.clone(),
+                    install_kind: install_kind.clone(),
+                    dismissed: true,
+                };
+            }
+            Self::Error { .. } => *self = Self::Idle,
+            _ => {}
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SaveStatus {
     Clean,
@@ -668,6 +771,7 @@ pub struct SettingsEditor {
     pub tab: SettingsTab,
     pub bar_theme: BarTheme,
     pub close_to_tray: bool,
+    pub auto_update: bool,
     pub reasoning_effort: String,
     pub fps: f64,
     pub timeout_text: String,
@@ -725,6 +829,9 @@ impl SettingsEditor {
             base_config: cfg.clone(),
             bar_theme: cfg.bar_theme.unwrap_or_default(),
             close_to_tray: cfg.close_to_tray.unwrap_or(false),
+            auto_update: cfg
+                .auto_update
+                .unwrap_or(crate::config::DEFAULT_AUTO_UPDATE),
             reasoning_effort: cfg
                 .reasoning_effort
                 .clone()
@@ -833,6 +940,11 @@ impl SettingsEditor {
         let cfg = ConfigFile {
             bar_theme: merge_setting(base.bar_theme, self.bar_theme, BarTheme::default()),
             close_to_tray: merge_setting(base.close_to_tray, self.close_to_tray, false),
+            auto_update: merge_setting(
+                base.auto_update,
+                self.auto_update,
+                crate::config::DEFAULT_AUTO_UPDATE,
+            ),
             mic: merge_setting(base.mic, self.mic, crate::config::DEFAULT_MIC),
             mic_device,
             system_audio: merge_setting(base.system_audio, self.system_audio, false),
@@ -1203,6 +1315,22 @@ enum BarEvent {
     Activate,
     /// Action triggered from the desktop system tray icon or menu.
     Tray(TrayCommand),
+    UpdateCheckResult {
+        manual: bool,
+        result: Result<UpdateCheckOutcome, String>,
+    },
+    UpdateProgress(UpdateProgress),
+    UpdateReadyToExit {
+        tag: String,
+    },
+    UpdateInteractiveLaunched {
+        tag: String,
+    },
+    UpdateFailed {
+        message: String,
+        release: Option<Box<ReleaseInfo>>,
+        install_kind: Option<InstallKind>,
+    },
     #[cfg(target_os = "linux")]
     LayerShellSupport(bool),
 }
@@ -1252,6 +1380,7 @@ pub struct BarState {
     pub pending_confirm: Option<ConfirmRequest>,
     pub settings: SettingsEditor,
     pub diagnostics: DiagnosticsState,
+    pub update: UpdateUiState,
     pub audio_devices: AudioDeviceList,
     pub audio_devices_loading: bool,
     pub expanded: bool,
@@ -1317,6 +1446,7 @@ impl BarState {
             pending_confirm: None,
             settings,
             diagnostics: DiagnosticsState::default(),
+            update: UpdateUiState::Idle,
             audio_devices: AudioDeviceList::default(),
             audio_devices_loading: false,
             expanded: false,
@@ -2157,7 +2287,48 @@ impl BarState {
             wake_word: self.wake_word,
             wake_ready: self.wake_ready,
             wake_available: self.base_opts.transport() == Transport::Rust,
+            update_available: self.update.has_available_update(),
         }
+    }
+
+    pub fn request_update_check(&mut self, manual: bool) -> Option<BarAction> {
+        if self.update.is_busy() {
+            return None;
+        }
+        self.update = UpdateUiState::Checking { manual };
+        Some(BarAction::CheckForUpdates { manual })
+    }
+
+    pub fn start_update_install(&mut self) -> Option<BarAction> {
+        if self.is_active() || self.update.is_busy() {
+            return None;
+        }
+        let (release, install_kind) = match &self.update {
+            UpdateUiState::Available {
+                release,
+                install_kind,
+                ..
+            } => (release.clone(), install_kind.clone()),
+            UpdateUiState::Error {
+                release: Some(release),
+                install_kind: Some(install_kind),
+                ..
+            } => (release.clone(), install_kind.clone()),
+            _ => return None,
+        };
+        if !install_kind.can_self_update() || !release.has_verifiable_asset() {
+            return None;
+        }
+        self.update = UpdateUiState::Downloading {
+            release: release.clone(),
+            install_kind: install_kind.clone(),
+            downloaded: 0,
+            total: release.asset.as_ref().and_then(|a| a.size),
+        };
+        Some(BarAction::InstallUpdate {
+            release: Box::new(release),
+            install_kind,
+        })
     }
 
     pub fn handle_activate(&mut self) -> TrayCommandEffect {
@@ -2203,6 +2374,30 @@ impl BarState {
                 TrayCommandEffect {
                     action: Some(self.toggle_wake_word(next)),
                     ..TrayCommandEffect::none()
+                }
+            }
+            TrayCommand::CheckForUpdates => {
+                self.bar_visible = true;
+                self.expanded = true;
+                let action = match &mut self.update {
+                    UpdateUiState::Available { dismissed, .. } => {
+                        *dismissed = false;
+                        None
+                    }
+                    UpdateUiState::Downloading { .. }
+                    | UpdateUiState::Verifying { .. }
+                    | UpdateUiState::Installing { .. } => None,
+                    _ => {
+                        self.settings.tab = SettingsTab::General;
+                        self.pane = Some(BarPane::Settings);
+                        self.request_update_check(true)
+                    }
+                };
+                TrayCommandEffect {
+                    visibility: Some(true),
+                    focus: true,
+                    action,
+                    quit: false,
                 }
             }
             TrayCommand::Quit => TrayCommandEffect {
@@ -2365,6 +2560,130 @@ impl BarState {
             }
             BarEvent::Activate => return Some(self.handle_activate()),
             BarEvent::Tray(cmd) => return Some(self.handle_tray_command(cmd)),
+            BarEvent::UpdateCheckResult { manual, result } => match result {
+                Ok(UpdateCheckOutcome::UpToDate { current, .. }) => {
+                    self.update = UpdateUiState::UpToDate {
+                        version: current.to_string(),
+                    };
+                    if manual && !self.is_active() {
+                        self.status_line = format!("Freefall v{current} is up to date");
+                        self.status_tone = Tone::Info;
+                    }
+                }
+                Ok(UpdateCheckOutcome::Available {
+                    release,
+                    install_kind,
+                    ..
+                }) => {
+                    let prev_dismissed = matches!(
+                        &self.update,
+                        UpdateUiState::Available {
+                            release: prev,
+                            dismissed: true,
+                            ..
+                        } if prev.tag == release.tag
+                    );
+                    let dismissed = !manual && prev_dismissed;
+                    let msg = format!("Update available: Freefall {}", release.tag);
+                    self.push_log(LogKind::Status, msg);
+                    self.update = UpdateUiState::Available {
+                        release,
+                        install_kind,
+                        dismissed,
+                    };
+                }
+                Err(err) => {
+                    if manual {
+                        let msg = format!("Update check failed: {err}");
+                        self.push_log(LogKind::Error, msg.clone());
+                        if !self.is_active() {
+                            self.status_line = msg;
+                            self.status_tone = Tone::Warning;
+                        }
+                        self.update = UpdateUiState::Error {
+                            message: err,
+                            release: None,
+                            install_kind: None,
+                        };
+                    } else if matches!(self.update, UpdateUiState::Checking { .. }) {
+                        self.update = UpdateUiState::Idle;
+                    }
+                }
+            },
+            BarEvent::UpdateProgress(progress) => match progress {
+                UpdateProgress::FetchingChecksums => {}
+                UpdateProgress::Downloading { downloaded, total } => {
+                    if let UpdateUiState::Downloading {
+                        downloaded: cur,
+                        total: cur_total,
+                        ..
+                    } = &mut self.update
+                    {
+                        *cur = downloaded;
+                        *cur_total = total;
+                    }
+                }
+                UpdateProgress::Verifying => {
+                    if let UpdateUiState::Downloading {
+                        release,
+                        install_kind,
+                        ..
+                    } = &self.update
+                    {
+                        self.update = UpdateUiState::Verifying {
+                            release: release.clone(),
+                            install_kind: install_kind.clone(),
+                        };
+                    }
+                }
+                UpdateProgress::Launching => {
+                    let tag = match &self.update {
+                        UpdateUiState::Downloading { release, .. }
+                        | UpdateUiState::Verifying { release, .. }
+                        | UpdateUiState::Available { release, .. } => release.tag.clone(),
+                        _ => String::new(),
+                    };
+                    self.update = UpdateUiState::Installing { tag };
+                }
+            },
+            BarEvent::UpdateReadyToExit { tag } => {
+                self.push_log(
+                    LogKind::Status,
+                    format!("Launching Freefall {tag} updater and restarting…"),
+                );
+                self.update = UpdateUiState::Installing { tag };
+                return Some(TrayCommandEffect {
+                    action: Some(BarAction::Shutdown),
+                    quit: true,
+                    ..TrayCommandEffect::none()
+                });
+            }
+            BarEvent::UpdateInteractiveLaunched { tag } => {
+                let msg = format!("Launched Freefall {tag} Windows installer");
+                self.push_log(LogKind::Status, msg.clone());
+                if !self.is_active() {
+                    self.status_line = msg;
+                    self.status_tone = Tone::Info;
+                }
+                self.update = UpdateUiState::Idle;
+            }
+            BarEvent::UpdateFailed {
+                message,
+                release,
+                install_kind,
+            } => {
+                let msg = format!("Update failed: {message}");
+                self.push_log(LogKind::Error, msg.clone());
+                if !self.is_active() {
+                    self.status_line = msg;
+                    self.status_tone = Tone::Error;
+                }
+                self.update = UpdateUiState::Error {
+                    message,
+                    release: release.map(|r| *r),
+                    install_kind,
+                };
+            }
             #[cfg(target_os = "linux")]
             BarEvent::LayerShellSupport(available) => {
                 self.layer_shell_available = available;
@@ -2660,6 +2979,7 @@ fn spawn_driver(
     mut actions: mpsc::UnboundedReceiver<BarAction>,
     events: mpsc::UnboundedSender<BarEvent>,
     repaint: Arc<Mutex<Option<egui::Context>>>,
+    relaunch_after_exit: Arc<Mutex<Option<PathBuf>>>,
 ) -> tokio::task::JoinHandle<()> {
     runtime.spawn(async move {
         let mut active: Option<ActiveSession> = None;
@@ -2672,6 +2992,10 @@ fn spawn_driver(
         let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<WakeEvent>();
         let (state_tx, mut state_rx) = mpsc::unbounded_channel::<ConnectionState>();
         let mut prefs = DriverPrefs::from_options(&base_opts);
+        let mut auto_update_enabled = !cfg!(test) && base_opts.auto_update();
+        let update_timer = tokio::time::sleep(AUTO_CHECK_INITIAL_DELAY);
+        tokio::pin!(update_timer);
+        let mut update_task: Option<tokio::task::JoinHandle<()>> = None;
 
         if base_opts.wake_word_enabled() {
             wake = Some(WakeHandle::start(
@@ -2711,6 +3035,31 @@ fn spawn_driver(
             }
 
             tokio::select! {
+                () = &mut update_timer, if auto_update_enabled => {
+                    update_timer
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + AUTO_CHECK_INTERVAL);
+                    if update_task
+                        .as_ref()
+                        .is_none_or(tokio::task::JoinHandle::is_finished)
+                    {
+                        let events_bg = events.clone();
+                        let repaint_bg = repaint.clone();
+                        update_task = Some(tokio::spawn(async move {
+                            let result = update::check_for_update()
+                                .await
+                                .map_err(|e| format!("{e:#}"));
+                            emit(
+                                &events_bg,
+                                &repaint_bg,
+                                BarEvent::UpdateCheckResult {
+                                    manual: false,
+                                    result,
+                                },
+                            );
+                        }));
+                    }
+                }
                 state = state_rx.recv() => {
                     if let Some(state) = state {
                         match state {
@@ -3066,6 +3415,13 @@ fn spawn_driver(
                                 }
                             }
                             base_opts.apply_config(&cfg);
+                            let next_auto_update = !cfg!(test) && base_opts.auto_update();
+                            if next_auto_update && !auto_update_enabled {
+                                update_timer
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + AUTO_CHECK_INITIAL_DELAY);
+                            }
+                            auto_update_enabled = next_auto_update;
                             #[cfg(target_os = "linux")]
                             if old_typewriter != base_opts.typewriter_enabled()
                                 && detected_compositor(base_opts.mode).uses_wayland_layer_shell()
@@ -3398,7 +3754,132 @@ fn spawn_driver(
                                 emit(&events, &repaint, BarEvent::AccountsChanged(Err(err)));
                             }
                         }
+                        BarAction::CheckForUpdates { manual } => {
+                            if update_task
+                                .as_ref()
+                                .is_none_or(tokio::task::JoinHandle::is_finished)
+                            {
+                                let events_bg = events.clone();
+                                let repaint_bg = repaint.clone();
+                                update_task = Some(tokio::spawn(async move {
+                                    let result = update::check_for_update()
+                                        .await
+                                        .map_err(|e| format!("{e:#}"));
+                                    emit(
+                                        &events_bg,
+                                        &repaint_bg,
+                                        BarEvent::UpdateCheckResult { manual, result },
+                                    );
+                                }));
+                            }
+                        }
+                        BarAction::InstallUpdate {
+                            release,
+                            install_kind,
+                        } => {
+                            if active.is_some() {
+                                emit(
+                                    &events,
+                                    &repaint,
+                                    BarEvent::UpdateFailed {
+                                        message: "Stop the active session before installing an update."
+                                            .into(),
+                                        release: Some(release),
+                                        install_kind: Some(install_kind),
+                                    },
+                                );
+                            } else if update_task
+                                .as_ref()
+                                .is_none_or(tokio::task::JoinHandle::is_finished)
+                            {
+                                let events_bg = events.clone();
+                                let repaint_bg = repaint.clone();
+                                let relaunch_slot = relaunch_after_exit.clone();
+                                update_task = Some(tokio::spawn(async move {
+                                    let progress_events = events_bg.clone();
+                                    let progress_repaint = repaint_bg.clone();
+                                    let staged = match update::download_and_verify_update(
+                                        &release,
+                                        move |progress| {
+                                            emit(
+                                                &progress_events,
+                                                &progress_repaint,
+                                                BarEvent::UpdateProgress(progress),
+                                            );
+                                        },
+                                    )
+                                    .await
+                                    {
+                                        Ok(path) => path,
+                                        Err(e) => {
+                                            emit(
+                                                &events_bg,
+                                                &repaint_bg,
+                                                BarEvent::UpdateFailed {
+                                                    message: format!("{e:#}"),
+                                                    release: Some(release),
+                                                    install_kind: Some(install_kind),
+                                                },
+                                            );
+                                            return;
+                                        }
+                                    };
+                                    emit(
+                                        &events_bg,
+                                        &repaint_bg,
+                                        BarEvent::UpdateProgress(UpdateProgress::Launching),
+                                    );
+                                    let apply_res = match &install_kind {
+                                        InstallKind::LinuxAppImage { path } => {
+                                            update::replace_appimage_file(&staged, path).map(|()| {
+                                                *relaunch_slot.lock().unwrap() = Some(path.clone());
+                                                ApplyOutcome::ExitForInstaller
+                                            })
+                                        }
+                                        _ => update::apply_staged_update(
+                                            &staged,
+                                            &install_kind,
+                                            true,
+                                        ),
+                                    };
+                                    match apply_res {
+                                        Ok(ApplyOutcome::ExitForInstaller) => {
+                                            emit(
+                                                &events_bg,
+                                                &repaint_bg,
+                                                BarEvent::UpdateReadyToExit {
+                                                    tag: release.tag.clone(),
+                                                },
+                                            );
+                                        }
+                                        Ok(ApplyOutcome::LaunchedInteractiveInstaller) => {
+                                            emit(
+                                                &events_bg,
+                                                &repaint_bg,
+                                                BarEvent::UpdateInteractiveLaunched {
+                                                    tag: release.tag.clone(),
+                                                },
+                                            );
+                                        }
+                                        Err(e) => {
+                                            emit(
+                                                &events_bg,
+                                                &repaint_bg,
+                                                BarEvent::UpdateFailed {
+                                                    message: format!("{e:#}"),
+                                                    release: Some(release),
+                                                    install_kind: Some(install_kind),
+                                                },
+                                            );
+                                        }
+                                    }
+                                }));
+                            }
+                        }
                         BarAction::Shutdown => {
+                            if let Some(task) = update_task.take() {
+                                task.abort();
+                            }
                             if let Some(probe) = auth_probe.take() {
                                 probe.abort();
                             }
@@ -3413,6 +3894,9 @@ fn spawn_driver(
                     }
                 }
             }
+        }
+        if let Some(task) = update_task.take() {
+            task.abort();
         }
         if let Some(probe) = auth_probe.take() {
             probe.abort();
@@ -3953,6 +4437,215 @@ impl BarApp {
         if self.state.sign_in.is_visible() {
             self.sign_in_panel_ui(ui, ctx, now);
         }
+        if self.state.update.show_banner() {
+            self.update_banner_ui(ui);
+        }
+    }
+
+    fn update_banner_ui(&mut self, ui: &mut egui::Ui) {
+        let p = self.palette;
+        let update_state = self.state.update.clone();
+        let session_active = self.state.is_active();
+        Frame::new()
+            .fill(p.log_bg)
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                match update_state {
+                    UpdateUiState::Available {
+                        release,
+                        install_kind,
+                        ..
+                    } => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!("Freefall {} available", release.tag))
+                                    .size(12.0)
+                                    .strong()
+                                    .color(p.text),
+                            );
+                            if install_kind.can_self_update() && release.has_verifiable_asset() {
+                                let enabled = !session_active;
+                                let tint = if enabled {
+                                    p.primary_tint()
+                                } else {
+                                    p.disabled(p.primary_tint())
+                                };
+                                let hint = if enabled {
+                                    if install_kind.is_silent_auto_install() {
+                                        "Download, verify SHA-256, install silently, and restart Freefall"
+                                    } else {
+                                        "Download, verify SHA-256, and launch the Windows installer"
+                                    }
+                                } else {
+                                    "Stop the active session before updating"
+                                };
+                                if action_button(
+                                    ui,
+                                    &p,
+                                    install_kind.action_label(),
+                                    tint,
+                                    enabled,
+                                    ButtonSpec::CHIP,
+                                )
+                                .on_hover_text(hint)
+                                .clicked()
+                                    && let Some(action) = self.state.start_update_install()
+                                {
+                                    self.dispatch(action);
+                                }
+                            }
+                            if action_button(
+                                ui,
+                                &p,
+                                "Notes",
+                                p.secondary_tint(),
+                                true,
+                                ButtonSpec::CHIP,
+                            )
+                            .on_hover_text("Open GitHub Release notes in your browser")
+                            .clicked()
+                                && let Err(e) = auth::open_browser_url(&release.html_url)
+                            {
+                                self.state.status_line = format!("Could not open browser: {e:#}");
+                                self.state.status_tone = Tone::Warning;
+                            }
+                            if button(
+                                ui,
+                                "Dismiss",
+                                p.ghost_tint(),
+                                Lead::None,
+                                true,
+                                ButtonSpec::CHIP,
+                            )
+                            .clicked()
+                            {
+                                self.state.update.dismiss();
+                            }
+                        });
+                        if let Some(hint) = install_kind.management_hint() {
+                            ui.label(RichText::new(hint).size(11.5).color(p.muted));
+                        }
+                    }
+                    UpdateUiState::Downloading {
+                        release,
+                        downloaded,
+                        total,
+                        ..
+                    } => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            let detail = if let Some(total) = total.filter(|t| *t > 0) {
+                                let pct = downloaded.saturating_mul(100) / total;
+                                format!("Downloading Freefall {}… {pct}%", release.tag)
+                            } else if downloaded > 0 {
+                                let mb = downloaded as f64 / (1024.0 * 1024.0);
+                                format!("Downloading Freefall {}… {mb:.1} MB", release.tag)
+                            } else {
+                                format!("Downloading Freefall {}…", release.tag)
+                            };
+                            ui.label(RichText::new(detail).size(12.0).color(p.text));
+                        });
+                    }
+                    UpdateUiState::Verifying { release, .. } => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(format!(
+                                    "Verifying SHA-256 for Freefall {}…",
+                                    release.tag
+                                ))
+                                .size(12.0)
+                                .color(p.text),
+                            );
+                        });
+                    }
+                    UpdateUiState::Installing { tag } => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(format!(
+                                    "Launching Freefall {tag} updater and restarting…"
+                                ))
+                                .size(12.0)
+                                .color(p.text),
+                            );
+                        });
+                    }
+                    UpdateUiState::Error {
+                        message,
+                        release,
+                        install_kind,
+                    } => {
+                        ui.label(
+                            RichText::new(format!("Update failed: {message}"))
+                                .size(12.0)
+                                .color(p.red_text),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            if let (Some(rel), Some(kind)) = (&release, &install_kind)
+                                && kind.can_self_update()
+                                && rel.has_verifiable_asset()
+                            {
+                                let enabled = !session_active;
+                                let tint = if enabled {
+                                    p.primary_tint()
+                                } else {
+                                    p.disabled(p.primary_tint())
+                                };
+                                if action_button(
+                                    ui,
+                                    &p,
+                                    "Retry",
+                                    tint,
+                                    enabled,
+                                    ButtonSpec::CHIP,
+                                )
+                                .clicked()
+                                    && let Some(action) = self.state.start_update_install()
+                                {
+                                    self.dispatch(action);
+                                }
+                            }
+                            let url = release
+                                .as_ref()
+                                .map(|r| r.html_url.as_str())
+                                .unwrap_or(RELEASES_PAGE_URL);
+                            if action_button(
+                                ui,
+                                &p,
+                                "Release notes",
+                                p.secondary_tint(),
+                                true,
+                                ButtonSpec::CHIP,
+                            )
+                            .clicked()
+                                && let Err(e) = auth::open_browser_url(url)
+                            {
+                                self.state.status_line = format!("Could not open browser: {e:#}");
+                                self.state.status_tone = Tone::Warning;
+                            }
+                            if button(
+                                ui,
+                                "Dismiss",
+                                p.ghost_tint(),
+                                Lead::None,
+                                true,
+                                ButtonSpec::CHIP,
+                            )
+                            .clicked()
+                            {
+                                self.state.update.dismiss();
+                            }
+                        });
+                    }
+                    UpdateUiState::Idle
+                    | UpdateUiState::Checking { .. }
+                    | UpdateUiState::UpToDate { .. } => {}
+                }
+            });
     }
 
     fn auth_badge_ui(&mut self, ui: &mut egui::Ui) -> Option<f32> {
@@ -4487,6 +5180,9 @@ impl BarApp {
 
         if self.state.sign_in.is_visible() {
             self.sign_in_panel_ui(ui, ctx, now);
+        }
+        if self.state.update.show_banner() {
+            self.update_banner_ui(ui);
         }
 
         ui.horizontal(|ui| {
@@ -5233,6 +5929,19 @@ impl BarApp {
             {
                 *save_immediate = true;
             }
+            if toggle_chip(
+                ui,
+                p,
+                &mut s.auto_update,
+                "Auto-check updates",
+                true,
+                false,
+            )
+            .on_hover_text("Automatically check GitHub Releases for newer Freefall versions")
+            .clicked()
+            {
+                *save_immediate = true;
+            }
             if cfg!(target_os = "linux")
                 && toggle_chip(
                     ui,
@@ -5473,6 +6182,120 @@ impl BarApp {
         if ctx_resp.lost_focus() && s.dirty_since.is_some() {
             *save_immediate = true;
         }
+
+        // Updates row
+        let update_state = self.state.update.clone();
+        let session_active = self.state.is_active();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(format!("Updates (v{CURRENT_VERSION})"))
+                    .size(12.0)
+                    .color(p.muted),
+            );
+            let checking = matches!(update_state, UpdateUiState::Checking { .. });
+            let busy = update_state.is_busy();
+            let check_tint = if busy {
+                p.disabled(p.off_tint())
+            } else {
+                p.off_tint()
+            };
+            if button(
+                ui,
+                if checking {
+                    "Checking…"
+                } else {
+                    "Check for updates"
+                },
+                check_tint,
+                Lead::None,
+                !busy,
+                ButtonSpec::CHIP,
+            )
+            .on_hover_text("Check GitHub Releases for a newer Freefall version")
+            .clicked()
+                && let Some(action) = self.state.request_update_check(true)
+            {
+                self.dispatch(action);
+            }
+            match &update_state {
+                UpdateUiState::UpToDate { version } => {
+                    ui.label(
+                        RichText::new(format!("Up to date (v{version})"))
+                            .size(11.5)
+                            .color(p.accent),
+                    );
+                }
+                UpdateUiState::Available {
+                    release,
+                    install_kind,
+                    ..
+                } => {
+                    if install_kind.can_self_update() && release.has_verifiable_asset() {
+                        let enabled = !session_active;
+                        let tint = if enabled {
+                            p.primary_tint()
+                        } else {
+                            p.disabled(p.primary_tint())
+                        };
+                        if action_button(
+                            ui,
+                            p,
+                            install_kind.action_label(),
+                            tint,
+                            enabled,
+                            ButtonSpec::CHIP,
+                        )
+                        .on_hover_text(if enabled {
+                            "Download, verify SHA-256, and install this update"
+                        } else {
+                            "Stop the active session before updating"
+                        })
+                        .clicked()
+                            && let Some(action) = self.state.start_update_install()
+                        {
+                            self.dispatch(action);
+                        }
+                    }
+                    ui.label(
+                        RichText::new(format!("{} available", release.tag))
+                            .size(11.5)
+                            .color(p.accent),
+                    );
+                }
+                UpdateUiState::Downloading {
+                    release,
+                    downloaded,
+                    total,
+                    ..
+                } => {
+                    let msg = if let Some(total) = total.filter(|t| *t > 0) {
+                        let pct = downloaded.saturating_mul(100) / total;
+                        format!("Downloading {} ({pct}%)…", release.tag)
+                    } else {
+                        format!("Downloading {}…", release.tag)
+                    };
+                    ui.label(RichText::new(msg).size(11.5).color(p.muted));
+                }
+                UpdateUiState::Verifying { release, .. } => {
+                    ui.label(
+                        RichText::new(format!("Verifying {}…", release.tag))
+                            .size(11.5)
+                            .color(p.muted),
+                    );
+                }
+                UpdateUiState::Installing { tag } => {
+                    ui.label(
+                        RichText::new(format!("Installing {tag}…"))
+                            .size(11.5)
+                            .color(p.muted),
+                    );
+                }
+                UpdateUiState::Error { message, .. } => {
+                    ui.label(RichText::new(message).size(11.5).color(p.red_text));
+                }
+                UpdateUiState::Idle | UpdateUiState::Checking { .. } => {}
+            }
+        });
     }
 
     fn settings_account_tab(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -7364,6 +8187,7 @@ fn load_png(png: &[u8]) -> Result<egui::ColorImage> {
 
 pub fn run(opts: Options, runtime: Handle) -> Result<()> {
     crate::output::enable_bar_mode();
+    update::cleanup_staged_updates();
     #[cfg(target_os = "linux")]
     let opts = {
         let mut opts = opts;
@@ -7414,6 +8238,7 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         wake_word: opts.wake_word_enabled(),
         wake_ready: false,
         wake_available: opts.transport() == Transport::Rust,
+        update_available: false,
     };
     let tray_tx = event_tx.clone();
     let tray_repaint = repaint.clone();
@@ -7425,6 +8250,7 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         }),
     );
 
+    let relaunch_after_exit: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
     let driver = spawn_driver(
         &runtime,
         opts.clone(),
@@ -7432,6 +8258,7 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         action_rx,
         event_tx,
         repaint.clone(),
+        relaunch_after_exit.clone(),
     );
 
     let initial_size = [BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL];
@@ -7523,6 +8350,19 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         let _ = tokio::time::timeout(Duration::from_secs(5), driver).await;
     });
     drop(instance_guard);
+
+    if let Some(relaunch_path) = relaunch_after_exit.lock().unwrap().take() {
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        if let Err(err) = std::process::Command::new(&relaunch_path)
+            .args(&args)
+            .spawn()
+        {
+            eprintln!(
+                "freefall: warning: failed to relaunch updated AppImage {}: {err:#}",
+                relaunch_path.display()
+            );
+        }
+    }
 
     ui_result.map_err(|e| anyhow::anyhow!("Native control bar failed: {e}"))
 }
@@ -8528,6 +9368,7 @@ mod tests {
             action_rx,
             event_tx,
             repaint,
+            Arc::new(Mutex::new(None)),
         );
 
         // Unrelated autosave (toggling Dark) must preserve wake_word = true on disk
@@ -9317,6 +10158,7 @@ mod tests {
             action_rx,
             event_tx,
             repaint,
+            Arc::new(Mutex::new(None)),
         );
         action_tx
             .send(BarAction::UpdateSessionContext(Some("Wake note".into())))
@@ -10544,6 +11386,132 @@ mod tests {
             Some(BarAction::SendText("你好 👋 second line third line".into()))
         );
         assert!(app.state.prompt_draft.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn update_state_machine_handles_availability_dismiss_session_guard_and_tray() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(&config_path, "")?;
+        let mut opts = Options::parse_from([
+            "freefall",
+            "--bar",
+            "--config",
+            config_path.to_str().unwrap(),
+        ]);
+        opts.load_session_config()?;
+        let mut state = BarState::new(opts);
+
+        assert!(state.settings.auto_update);
+        assert!(!state.tray_state().update_available);
+        assert!(!state.update.show_banner());
+
+        // Disabling auto_update persists cleanly to config.toml.
+        state.settings.auto_update = false;
+        let saved = state.settings.save_now().expect("save auto_update");
+        assert_eq!(saved.auto_update, Some(false));
+        let _ = state.apply_saved_config(&saved);
+        assert!(!state.base_opts.auto_update());
+
+        // Tray CheckForUpdates focuses the bar and requests a manual update check.
+        let tray_check = state.handle_tray_command(TrayCommand::CheckForUpdates);
+        assert_eq!(tray_check.visibility, Some(true));
+        assert!(tray_check.focus);
+        assert_eq!(
+            tray_check.action,
+            Some(BarAction::CheckForUpdates { manual: true })
+        );
+        assert_eq!(state.update, UpdateUiState::Checking { manual: true });
+
+        let release = ReleaseInfo {
+            tag: "v0.13.0".into(),
+            version: update::Version::parse("0.13.0")?,
+            html_url: "https://github.com/colonelpanic8/freefall/releases/tag/v0.13.0".into(),
+            notes: "Windows auto-update".into(),
+            checksums_url: Some(
+                "https://github.com/colonelpanic8/freefall/releases/download/v0.13.0/SHA256SUMS"
+                    .into(),
+            ),
+            asset: Some(update::UpdateAsset {
+                name: "Freefall-0.13.0-x86_64-setup.exe".into(),
+                download_url: "https://github.com/colonelpanic8/freefall/releases/download/v0.13.0/Freefall-0.13.0-x86_64-setup.exe".into(),
+                size: Some(1024),
+            }),
+        };
+        let kind = InstallKind::WindowsInstaller {
+            install_dir: PathBuf::from(r"C:\Users\test\AppData\Local\Programs\Freefall"),
+            per_machine: false,
+        };
+
+        assert!(
+            state
+                .apply_bar_event(BarEvent::UpdateCheckResult {
+                    manual: false,
+                    result: Ok(UpdateCheckOutcome::Available {
+                        current: update::Version::parse("0.12.9")?,
+                        release: release.clone(),
+                        install_kind: kind.clone(),
+                    }),
+                })
+                .is_none()
+        );
+        assert!(state.update.show_banner());
+        assert!(state.tray_state().update_available);
+
+        // Dismiss hides the banner, and a later background check for the same tag stays dismissed.
+        state.update.dismiss();
+        assert!(!state.update.show_banner());
+        assert!(state.tray_state().update_available);
+        assert!(
+            state
+                .apply_bar_event(BarEvent::UpdateCheckResult {
+                    manual: false,
+                    result: Ok(UpdateCheckOutcome::Available {
+                        current: update::Version::parse("0.12.9")?,
+                        release: release.clone(),
+                        install_kind: kind.clone(),
+                    }),
+                })
+                .is_none()
+        );
+        assert!(!state.update.show_banner());
+
+        // Clicking Update available… in the tray re-shows the banner without re-fetching.
+        let tray_show = state.handle_tray_command(TrayCommand::CheckForUpdates);
+        assert_eq!(tray_show.action, None);
+        assert!(state.update.show_banner());
+
+        // Active session blocks starting an update install.
+        state.connection = ConnectionState::Connected;
+        assert_eq!(state.start_update_install(), None);
+
+        // Once disconnected, install transitions to Downloading and dispatches InstallUpdate.
+        state.connection = ConnectionState::Disconnected;
+        assert_eq!(
+            state.start_update_install(),
+            Some(BarAction::InstallUpdate {
+                release: Box::new(release),
+                install_kind: kind,
+            })
+        );
+        assert!(matches!(state.update, UpdateUiState::Downloading { .. }));
+
+        // Progress and ready-to-exit trigger clean bar shutdown.
+        state.apply_bar_event(BarEvent::UpdateProgress(UpdateProgress::Downloading {
+            downloaded: 512,
+            total: Some(1024),
+        }));
+        state.apply_bar_event(BarEvent::UpdateProgress(UpdateProgress::Verifying));
+        assert!(matches!(state.update, UpdateUiState::Verifying { .. }));
+
+        let exit = state
+            .apply_bar_event(BarEvent::UpdateReadyToExit {
+                tag: "v0.13.0".into(),
+            })
+            .expect("ready-to-exit should request shutdown");
+        assert!(exit.quit);
+        assert_eq!(exit.action, Some(BarAction::Shutdown));
         Ok(())
     }
 }

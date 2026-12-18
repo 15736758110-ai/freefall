@@ -14,6 +14,12 @@ async fn run_async(opts: Options) -> Result<()> {
     if opts.login {
         return auth::login_for(&opts.accounts).await;
     }
+    if opts.check_update {
+        return freefall::update::run_cli_check_update().await;
+    }
+    if opts.update {
+        return freefall::update::run_cli_update().await;
+    }
     if opts.install_gnome_extension {
         return freefall::gnome_overlay::install_extension().await;
     }
@@ -45,7 +51,12 @@ fn run(mut opts: Options) -> Result<()> {
     }
     opts.load_session_config()?;
     opts.validate()?;
-    if !(opts.demo || opts.print_context || opts.install_gnome_extension) {
+    if !(opts.demo
+        || opts.print_context
+        || opts.install_gnome_extension
+        || opts.check_update
+        || opts.update)
+    {
         opts.accounts = auth::Accounts::load(opts.account.as_deref(), opts.login)?;
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()

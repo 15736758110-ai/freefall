@@ -290,7 +290,8 @@ Grab the latest prebuilt release for your platform from [**GitHub Releases**](ht
 
 Windows releases statically link the MSVC runtime (`+crt-static`), so no separate Visual C++ Redistributable (`VCRUNTIME140.dll`) is required.
 
-- **Windows installer (recommended, `Freefall-*-x86_64-setup.exe`):** Double-click for per-user (no admin prompt) or all-users install; bundles `freefall.exe` and `freefall-rtc.exe`, creates a Start Menu shortcut, and optionally adds `freefall` to `PATH`.
+- **Windows installer (recommended, `Freefall-*-x86_64-setup.exe`):** Double-click for per-user (no admin prompt) or all-users install; bundles `freefall.exe` and `freefall-rtc.exe`, creates a Start Menu shortcut, optionally adds `freefall` to `PATH` or starts Freefall at Windows sign-in, and supports in-app silent auto-updates.
+- **Auto-updates (Windows installer & Linux AppImage):** The floating control bar checks GitHub Releases automatically on startup and every 6 hours, verifies downloads against `SHA256SUMS`, and upgrades and restarts in place via the update banner, system tray menu, or **Settings → General → Updates**. You can also run `freefall --check-update` or `freefall --update` from a terminal, or disable automatic checks with `auto_update = false` in `config.toml`, `--no-auto-update`, or `FREEFALL_NO_AUTO_UPDATE=1`.
 - **Scoop:**
   ```powershell
   scoop install https://github.com/colonelpanic8/freefall/releases/latest/download/freefall.json

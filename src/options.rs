@@ -236,6 +236,15 @@ pub struct Options {
     /// Snapshot the selection before starting any session or wake listener.
     #[arg(skip)]
     pub accounts: crate::auth::Accounts,
+    /// Check GitHub Releases for a newer Freefall version without installing it.
+    #[arg(long, conflicts_with_all = ["probe", "login", "demo", "bar", "ui", "interactive", "print_context", "install_gnome_extension", "update"])]
+    pub check_update: bool,
+    /// Download, verify (SHA-256), and install the latest Freefall release.
+    #[arg(long, conflicts_with_all = ["probe", "login", "demo", "bar", "ui", "interactive", "print_context", "install_gnome_extension", "check_update"])]
+    pub update: bool,
+    /// Disable automatic background update checks in --bar (overrides config.toml).
+    #[arg(long)]
+    pub no_auto_update: bool,
     /// Install the optional GNOME Shell click-through overlay extension.
     #[arg(long, conflicts_with_all = ["probe", "login", "demo", "bar", "ui", "interactive", "print_context"])]
     pub install_gnome_extension: bool,
@@ -646,6 +655,8 @@ impl Options {
             || self.probe
             || self.login
             || self.install_gnome_extension
+            || self.check_update
+            || self.update
         {
             false
         } else {
@@ -690,6 +701,16 @@ impl Options {
 
     pub fn close_to_tray(&self) -> bool {
         self.loaded_config.close_to_tray.unwrap_or(false)
+    }
+
+    pub fn auto_update(&self) -> bool {
+        if self.no_auto_update || crate::update::env_disables_auto_update() {
+            false
+        } else {
+            self.loaded_config
+                .auto_update
+                .unwrap_or(crate::config::DEFAULT_AUTO_UPDATE)
+        }
     }
 
     pub fn reasoning_effort(&self) -> &str {
@@ -816,7 +837,12 @@ impl Options {
     }
 
     fn load_session_config_from(&mut self, config_dir: Option<&Path>) -> Result<()> {
-        if self.login || self.probe || self.install_gnome_extension {
+        if self.login
+            || self.probe
+            || self.install_gnome_extension
+            || self.check_update
+            || self.update
+        {
             return Ok(());
         }
         let Some(path) = resolve_load_path_in(config_dir, self.session_config.as_deref()) else {
@@ -881,8 +907,13 @@ impl Options {
         self.wake_config().validate()?;
         if self.wake_word {
             ensure!(
-                !self.probe && !self.login && !self.demo && !self.install_gnome_extension,
-                "--wake-word cannot be combined with --probe, --login, --demo, or --install-gnome-extension"
+                !self.probe
+                    && !self.login
+                    && !self.demo
+                    && !self.install_gnome_extension
+                    && !self.check_update
+                    && !self.update,
+                "--wake-word cannot be combined with --probe, --login, --demo, --install-gnome-extension, --check-update, or --update"
             );
             ensure!(
                 !self.ui && !self.interactive,
@@ -1858,6 +1889,7 @@ argv = ["uname", "-sm"]
         let mut updated = ConfigFile {
             bar_theme: Some(BarTheme::Dark),
             close_to_tray: Some(true),
+            auto_update: Some(false),
             mic: Some(false),
             mic_device: Some("config-mic".into()),
             system_audio: Some(false),
@@ -2026,6 +2058,31 @@ argv = ["uname", "-sm"]
         let multi = Options::parse_from(["freefall", "--bar", "--allow-multiple"]);
         assert!(multi.allow_multiple);
         assert!(multi.bar);
+
+        let check = Options::parse_from(["freefall", "--check-update"]);
+        assert!(check.check_update);
+        assert!(!check.update);
+        assert!(check.validate().is_ok());
+
+        let update = Options::parse_from(["freefall", "--update"]);
+        assert!(update.update);
+        assert!(!update.check_update);
+        assert!(update.validate().is_ok());
+
+        let mut no_auto = Options::parse_from(["freefall", "--bar", "--no-auto-update"]);
+        assert!(!no_auto.auto_update());
+        no_auto.apply_config(&ConfigFile {
+            auto_update: Some(true),
+            ..Default::default()
+        });
+        assert!(!no_auto.auto_update());
+
+        let mut cfg_auto = Options::parse_from(["freefall", "--bar"]);
+        cfg_auto.apply_config(&ConfigFile {
+            auto_update: Some(false),
+            ..Default::default()
+        });
+        assert!(!cfg_auto.auto_update());
 
         let mut with_cfg = Options::parse_from(["freefall", "--bar"]);
         with_cfg.apply_config(&ConfigFile {

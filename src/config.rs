@@ -22,6 +22,7 @@ pub const REASONING_EFFORTS: &[&str] = &["none", "xlow", "low", "medium", "high"
 pub const DEFAULT_REASONING_EFFORT: &str = "low";
 pub const DEFAULT_FPS: f64 = 10.0;
 pub const DEFAULT_MIC: bool = true;
+pub const DEFAULT_AUTO_UPDATE: bool = true;
 pub const PLANNER_INTERVAL: std::ops::RangeInclusive<u64> = 5..=3600;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -177,6 +178,8 @@ pub struct ConfigFile {
     pub bar_theme: Option<BarTheme>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub close_to_tray: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_update: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mic: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -551,6 +554,7 @@ mod tests {
         let mut cfg = ConfigFile {
             bar_theme: Some(BarTheme::Dark),
             close_to_tray: Some(true),
+            auto_update: Some(false),
             mic: Some(true),
             mic_device: Some("alsa_input.usb-Blue_Yeti-00.mono-fallback".into()),
             system_audio: Some(true),
@@ -743,6 +747,25 @@ mod tests {
         std::fs::write(&json_path, r#"{"close_to_tray":false}"#)?;
         let parsed = ConfigFile::load_from_path(&json_path)?;
         assert_eq!(parsed.close_to_tray, Some(false));
+        Ok(())
+    }
+
+    #[test]
+    fn auto_update_round_trips_in_toml_and_json() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let toml_path = dir.path().join("config.toml");
+        let cfg = ConfigFile {
+            auto_update: Some(false),
+            ..ConfigFile::default()
+        };
+        cfg.save_to_path(&toml_path)?;
+        let reloaded = ConfigFile::load_from_path(&toml_path)?;
+        assert_eq!(reloaded.auto_update, Some(false));
+
+        let json_path = dir.path().join("session.json");
+        std::fs::write(&json_path, r#"{"auto_update":true}"#)?;
+        let parsed = ConfigFile::load_from_path(&json_path)?;
+        assert_eq!(parsed.auto_update, Some(true));
         Ok(())
     }
 }

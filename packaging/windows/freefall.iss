@@ -52,6 +52,7 @@ SolidCompression=yes
 WizardStyle=modern
 ChangesEnvironment=yes
 CloseApplications=yes
+CloseApplicationsFilter=freefall.exe,freefall-rtc.exe
 RestartApplications=no
 OutputDir={#OutputDir}
 OutputBaseFilename=Freefall-{#AppVersion}-x86_64-setup
@@ -61,6 +62,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "addtopath"; Description: "Add Freefall to &PATH (for PowerShell and terminal commands)"; GroupDescription: "Additional options:"
+Name: "autostart"; Description: "Launch Freefall automatically when signing in to &Windows"; GroupDescription: "Additional options:"; Flags: unchecked
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
@@ -78,11 +80,54 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\freefall.exe"; WorkingDir: "{
 [Registry]
 Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\freefall.exe"; ValueType: string; ValueName: ""; ValueData: "{app}\freefall.exe"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\freefall.exe"; ValueType: string; ValueName: "Path"; ValueData: "{app}"
+Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Freefall"; ValueData: """{app}\freefall.exe"""; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
 Filename: "{app}\freefall.exe"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\freefall.exe"; Flags: nowait skipifnotsilent; Check: ShouldRelaunchAfterSilentUpdate
 
 [Code]
+const
+  SYNCHRONIZE_ACCESS = $00100000;
+  WAIT_PID_TIMEOUT_MS = 15000;
+
+function OpenProcess(dwDesiredAccess: DWORD; bInheritHandle: BOOL; dwProcessId: DWORD): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function WaitForSingleObject(hHandle: THandle; dwMilliseconds: DWORD): DWORD;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(hObject: THandle): BOOL;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function ShouldRelaunchAfterSilentUpdate: Boolean;
+begin
+  Result := CompareText(Trim(ExpandConstant('{param:RESTARTFREEFALL|}')), '1') = 0;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  PidText: string;
+  Pid: Integer;
+  ProcHandle: THandle;
+begin
+  Result := '';
+  PidText := Trim(ExpandConstant('{param:WAITPID|}'));
+  if PidText <> '' then
+  begin
+    Pid := StrToIntDef(PidText, 0);
+    if Pid > 0 then
+    begin
+      ProcHandle := OpenProcess(SYNCHRONIZE_ACCESS, False, Pid);
+      if ProcHandle <> 0 then
+      begin
+        try
+          WaitForSingleObject(ProcHandle, WAIT_PID_TIMEOUT_MS);
+        finally
+          CloseHandle(ProcHandle);
+        end;
+      end;
+    end;
+  end;
+end;
 procedure GetEnvKey(var RootKey: Integer; var SubKey: string);
 begin
   if IsAdminInstallMode then

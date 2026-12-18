@@ -27,6 +27,8 @@ pub enum TrayCommand {
     ToggleSession,
     /// Toggle local always-listening wake-word mode.
     ToggleWakeWord,
+    /// Open update controls or check GitHub Releases for a newer version.
+    CheckForUpdates,
     /// Quit Freefall completely (bypassing close-to-tray).
     Quit,
 }
@@ -39,6 +41,7 @@ pub struct TrayState {
     pub wake_word: bool,
     pub wake_ready: bool,
     pub wake_available: bool,
+    pub update_available: bool,
 }
 
 impl Default for TrayState {
@@ -49,7 +52,16 @@ impl Default for TrayState {
             wake_word: false,
             wake_ready: false,
             wake_available: true,
+            update_available: false,
         }
+    }
+}
+
+pub fn update_label(update_available: bool) -> &'static str {
+    if update_available {
+        "Update available…"
+    } else {
+        "Check for updates"
     }
 }
 
@@ -243,7 +255,7 @@ mod linux_impl {
     use tokio::runtime::Handle;
 
     use super::{
-        TrayCommand, TrayState, decode_brand_argb_icons, session_label, tooltip_text,
+        TrayCommand, TrayState, decode_brand_argb_icons, session_label, tooltip_text, update_label,
         visibility_label, wake_label,
     };
 
@@ -326,6 +338,17 @@ mod linux_impl {
                     .into(),
                 );
             }
+            items.push(MenuItem::Separator);
+            items.push(
+                StandardItem {
+                    label: update_label(self.state.update_available).to_owned(),
+                    activate: Box::new(|this: &mut Self| {
+                        (this.on_command)(TrayCommand::CheckForUpdates);
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
             items.push(MenuItem::Separator);
             items.push(
                 StandardItem {
@@ -501,7 +524,8 @@ mod windows_impl {
     };
 
     use super::{
-        TrayCommand, TrayState, session_label, tooltip_text, visibility_label, wake_label,
+        TrayCommand, TrayState, session_label, tooltip_text, update_label, visibility_label,
+        wake_label,
     };
 
     const TRAY_ICON_ID: u32 = 1;
@@ -512,7 +536,8 @@ mod windows_impl {
     const MENU_TOGGLE_VISIBLE: usize = 1001;
     const MENU_TOGGLE_SESSION: usize = 1002;
     const MENU_TOGGLE_WAKE: usize = 1003;
-    const MENU_QUIT: usize = 1004;
+    const MENU_CHECK_UPDATES: usize = 1004;
+    const MENU_QUIT: usize = 1005;
 
     #[derive(Clone, Copy)]
     struct SendHwnd(HWND);
@@ -730,6 +755,7 @@ mod windows_impl {
         let wake_lbl = state
             .wake_available
             .then(|| to_wide(wake_label(state.wake_word, state.wake_ready)));
+        let update_lbl = to_wide(update_label(state.update_available));
         let quit_label = to_wide("Quit Freefall");
         let wake_flags = MF_STRING
             | if state.wake_word {
@@ -744,6 +770,8 @@ mod windows_impl {
             if let Some(wake_lbl) = &wake_lbl {
                 let _ = AppendMenuW(menu, wake_flags, MENU_TOGGLE_WAKE, wake_lbl.as_ptr());
             }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            let _ = AppendMenuW(menu, MF_STRING, MENU_CHECK_UPDATES, update_lbl.as_ptr());
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
             let _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, quit_label.as_ptr());
 
@@ -770,6 +798,7 @@ mod windows_impl {
                 }),
                 MENU_TOGGLE_SESSION => Some(TrayCommand::ToggleSession),
                 MENU_TOGGLE_WAKE if state.wake_available => Some(TrayCommand::ToggleWakeWord),
+                MENU_CHECK_UPDATES => Some(TrayCommand::CheckForUpdates),
                 MENU_QUIT => Some(TrayCommand::Quit),
                 _ => None,
             };
@@ -873,6 +902,8 @@ mod tests {
         assert_eq!(wake_label(false, false), "Wake-word listening");
         assert_eq!(wake_label(true, false), "Wake-word listening (starting…)");
         assert_eq!(wake_label(true, true), "Wake-word listening");
+        assert_eq!(update_label(false), "Check for updates");
+        assert_eq!(update_label(true), "Update available…");
 
         let mut st = TrayState::default();
         assert_eq!(tooltip_text(st), "Freefall");
