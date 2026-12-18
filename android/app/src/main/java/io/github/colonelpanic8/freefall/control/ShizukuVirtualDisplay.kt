@@ -162,7 +162,16 @@ internal class ShizukuVirtualDisplay private constructor(
         params: JsonObject,
     ) {
         ensureAwake()
-        ShizukuPrimitives.run(injector, method, params)
+        try {
+            ShizukuPrimitives.run(injector, method, params)
+        } catch (error: ShizukuPrimitives.Failure) {
+            if (error.dispatched || !error.recoverable) throw error
+            Log.w(TAG, "Retrying virtual $method after input rejection (${error.message})")
+            Thread.sleep(RETRY_SETTLE_MILLIS)
+            ensureAwake()
+            ShizukuPrimitives.run(injector, method, params)
+            Log.i(TAG, "Recovered virtual $method on retry")
+        }
         synchronized(frameState.lock) {
             frameState.lastInputSequence = frameState.sequence
             frameState.lastInputNanos = System.nanoTime()
@@ -254,7 +263,11 @@ internal class ShizukuVirtualDisplay private constructor(
                     0,
                     InputDevice.SOURCE_KEYBOARD,
                 )
-            return inject(down) && inject(up)
+            if (!inject(down)) return false
+            if (!inject(up)) {
+                throw ShizukuPrimitives.Failure("the key was only partly delivered", dispatched = true, recoverable = true)
+            }
+            return true
         }
 
         private fun inject(event: InputEvent): Boolean =
@@ -277,6 +290,7 @@ internal class ShizukuVirtualDisplay private constructor(
         private const val INJECT_MODE_WAIT_FOR_RESULT = 1
         private const val FIRST_FRAME_TIMEOUT_MILLIS = 4_000L
         private const val WAKE_TIMEOUT_MILLIS = 1_500L
+        private const val RETRY_SETTLE_MILLIS = 50L
 
         private val VIRTUAL_DISPLAY_FLAG_NAMES =
             listOf(

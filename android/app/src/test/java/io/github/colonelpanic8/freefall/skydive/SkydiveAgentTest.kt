@@ -4,6 +4,8 @@ package io.github.colonelpanic8.freefall.skydive
 
 import io.github.colonelpanic8.freefall.auth.str
 import io.github.colonelpanic8.freefall.control.PortalCommand
+import io.github.colonelpanic8.freefall.control.PortalCommandFailure
+import io.github.colonelpanic8.freefall.control.ShizukuControlHost
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
@@ -257,6 +259,73 @@ class SkydiveAgentTest {
             assertEquals(2, peer.inputs.size)
         }
 
+    @Test
+    fun `pre-dispatch Shizuku failure stops session with exact reason and stop notice`() =
+        runTest {
+            peer.execute = { throw SkydiveFailure(ShizukuControlHost.SERVER_STOPPED, inputUncertain = false) }
+            peer.batch(tap)
+            val result = agent.run("Tap once") {}
+            assertEquals(SessionOutcome.FAILED, result.outcome)
+            assertEquals(ShizukuControlHost.SERVER_STOPPED, result.summary)
+            assertEquals(listOf(ShizukuControlHost.SERVER_STOPPED), peer.stopReasons)
+            assertEquals("not_dispatched", result.steps.single().status)
+        }
+
+    @Test
+    fun `uncertain Shizuku failure preserves diagnosis instead of generic unknown text`() =
+        runTest {
+            peer.execute = {
+                throw SkydiveFailure(ShizukuControlHost.HELPER_STOPPED_DURING_INPUT, inputUncertain = true)
+            }
+            peer.batch(tap)
+            val result = agent.run("Tap once") {}
+            assertEquals(SessionOutcome.UNKNOWN, result.outcome)
+            assertEquals(ShizukuControlHost.HELPER_STOPPED_DURING_INPUT, result.summary)
+            assertEquals(listOf(ShizukuControlHost.HELPER_STOPPED_DURING_INPUT), peer.stopReasons)
+            assertEquals("outcome_unknown", result.steps.single().status)
+        }
+
+    @Test
+    fun `stream failure after connecting displays stop notice with exact reason`() =
+        runTest {
+            peer.onStream = { throw SkydiveFailure(ShizukuControlHost.SERVER_STOPPED) }
+            val result = agent.run("Watch screen") {}
+            assertEquals(SessionOutcome.FAILED, result.outcome)
+            assertEquals(ShizukuControlHost.SERVER_STOPPED, result.summary)
+            assertEquals(listOf(ShizukuControlHost.SERVER_STOPPED), peer.stopReasons)
+        }
+
+    @Test
+    fun `screen control failure messages distinguish repaired, partial, and semantic failures`() {
+        val repaired =
+            formatScreenControlFailure(
+                "shizuku",
+                PortalCommandFailure("touch was not accepted", dispatched = false, recoverable = true, repaired = true),
+            )
+        assertTrue(repaired.contains("even after restarting Freefall's Shizuku helper"))
+        assertTrue(repaired.contains("Open Shizuku and restart it"))
+
+        val partial =
+            formatScreenControlFailure(
+                "shizuku",
+                PortalCommandFailure("the gesture was only partly delivered", dispatched = true, recoverable = true, repaired = false),
+            )
+        assertTrue(partial.contains("Check the screen"))
+        assertTrue(partial.contains("restart Shizuku"))
+
+        val semantic =
+            formatScreenControlFailure(
+                "shizuku",
+                PortalCommandFailure("no text field is focused", dispatched = false, recoverable = false, repaired = false),
+            )
+        assertFalse(semantic.contains("Shizuku"))
+        assertTrue(semantic.contains("no text field is focused"))
+
+        val portalDefault = formatScreenControlFailure("portal", PortalCommandFailure("accessibility timeout"))
+        assertTrue(portalDefault.contains("accessibility timeout"))
+        assertTrue(portalDefault.contains("Check the screen"))
+    }
+
     private fun ready(
         id: String,
         command: String,
@@ -272,6 +341,7 @@ class SkydiveAgentTest {
         override var events = Channel<String>(Channel.UNLIMITED)
         var reconnections = 0
         var onShowInput: suspend () -> Unit = {}
+        var onStream: suspend () -> Nothing = { awaitCancellation() }
 
         override fun interrupt() = Unit
 
@@ -326,7 +396,7 @@ class SkydiveAgentTest {
 
         override suspend fun connect(goal: String) = SkydiveDisplay(500, 1000, 1000, 2000)
 
-        override suspend fun stream(): Nothing = awaitCancellation()
+        override suspend fun stream(): Nothing = onStream()
 
         override fun send(event: String) = sent.add(Json.parseToJsonElement(event).jsonObject)
 

@@ -85,6 +85,7 @@ import io.github.colonelpanic8.freefall.auth.ChatGptAccount
 import io.github.colonelpanic8.freefall.auth.SignInState
 import io.github.colonelpanic8.freefall.control.ScreenControlStatus
 import io.github.colonelpanic8.freefall.control.ScreenPrimitives
+import io.github.colonelpanic8.freefall.control.ScreenRouteStatus
 import io.github.colonelpanic8.freefall.control.ShizukuControlHost
 import io.github.colonelpanic8.freefall.data.OverlayRestMode
 import io.github.colonelpanic8.freefall.data.SettingsSnapshot
@@ -182,7 +183,24 @@ internal fun FreefallApp(
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     session.errorBanner?.let { error ->
-                        ErrorBanner(message = error, onDismiss = onDismissError)
+                        val shizukuRoute = screenControl.routes.firstOrNull { it.id == "shizuku" }
+                        val duplicatedByCard =
+                            !session.active &&
+                                account != null &&
+                                !screenControl.ready &&
+                                error == shizukuRoute?.detail
+                        if (!duplicatedByCard) {
+                            val shizukuIssue =
+                                shizukuRoute?.health == ScreenRouteStatus.Health.ERROR ||
+                                    screenControl.shizukuAccess == ShizukuControlHost.SERVER_STOPPED
+                            val showShizukuRecovery = !session.active && shizukuSupported && screenControl.ready && shizukuIssue
+                            ErrorBanner(
+                                message = error,
+                                onDismiss = onDismissError,
+                                onRestartShizuku = if (showShizukuRecovery && screenControl.shizukuReady) onRestartShizuku else null,
+                                onOpenShizuku = if (showShizukuRecovery) onOpenShizuku else null,
+                            )
+                        }
                     }
 
                     if (session.active) {
@@ -208,6 +226,7 @@ internal fun FreefallApp(
                             onCancelSignIn = onCancelSignIn,
                             onRequestShizuku = onRequestShizuku,
                             onOpenShizuku = onOpenShizuku,
+                            onRestartShizuku = onRestartShizuku,
                             onOpenSettings = onOpenSettings,
                             onLiveMicChange = onLiveMicChange,
                             onPickSuggestion = { draft = it },
@@ -464,6 +483,7 @@ private fun ReadyAndSetupContent(
     onCancelSignIn: () -> Unit,
     onRequestShizuku: () -> Unit,
     onOpenShizuku: () -> Unit,
+    onRestartShizuku: () -> Unit,
     onOpenSettings: () -> Unit,
     onLiveMicChange: (Boolean) -> Unit,
     onPickSuggestion: (String) -> Unit,
@@ -519,12 +539,21 @@ private fun ReadyAndSetupContent(
         )
     } else if (!screenControl.ready) {
         val shizukuRoute = screenControl.routes.firstOrNull { it.id == "shizuku" }
+        val shizukuErrored = shizukuSupported && shizukuRoute?.health == ScreenRouteStatus.Health.ERROR
+        val shizukuStopped = shizukuSupported && screenControl.shizukuAccess == ShizukuControlHost.SERVER_STOPPED
         val showOpenShizuku =
             shizukuSupported &&
-                (shizukuRoute?.detail == ShizukuControlHost.SERVER_STOPPED || shizukuRoute?.detail == ShizukuControlHost.PERMISSION_DENIED)
+                (shizukuStopped || shizukuErrored || shizukuRoute?.detail == ShizukuControlHost.PERMISSION_DENIED)
         BorderedCard {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Enable screen control", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    when {
+                        shizukuErrored -> "Screen control needs attention"
+                        shizukuStopped -> "Shizuku is not running"
+                        else -> "Enable screen control"
+                    },
+                    style = MaterialTheme.typography.titleMedium,
+                )
                 Text(
                     shizukuRoute?.detail
                         ?: "Freefall uses Shizuku (recommended) or local Portal to stream your screen and perform taps.",
@@ -535,12 +564,28 @@ private fun ReadyAndSetupContent(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (shizukuSupported) {
+                    if (shizukuErrored) {
+                        Button(onClick = onRestartShizuku, shape = CircleShape, modifier = Modifier.heightIn(min = 40.dp)) {
+                            Text("Restart helper")
+                        }
+                    } else if (shizukuStopped) {
+                        Button(onClick = onOpenShizuku, shape = CircleShape, modifier = Modifier.heightIn(min = 40.dp)) {
+                            Text("Open Shizuku")
+                        }
+                        OutlinedButton(
+                            onClick = onRequestShizuku,
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, colors.outlineVariant),
+                            modifier = Modifier.heightIn(min = 40.dp),
+                        ) {
+                            Text("Check Shizuku")
+                        }
+                    } else if (shizukuSupported) {
                         Button(onClick = onRequestShizuku, shape = CircleShape, modifier = Modifier.heightIn(min = 40.dp)) {
                             Text("Allow Shizuku")
                         }
                     }
-                    if (showOpenShizuku) {
+                    if (showOpenShizuku && !shizukuStopped) {
                         OutlinedButton(
                             onClick = onOpenShizuku,
                             shape = CircleShape,
@@ -924,6 +969,8 @@ private fun ReplyCard(
 private fun ErrorBanner(
     message: String,
     onDismiss: () -> Unit,
+    onRestartShizuku: (() -> Unit)? = null,
+    onOpenShizuku: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(
@@ -932,19 +979,50 @@ private fun ErrorBanner(
         color = colors.errorContainer,
         border = BorderStroke(1.dp, colors.error),
     ) {
-        Row(
+        Column(
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(
-                text = message,
-                style = MaterialTheme.typography.bodyMedium,
-                color = colors.onErrorContainer,
-                modifier = Modifier.weight(1f),
-            )
-            TextButton(onClick = onDismiss) {
-                Text("Dismiss", color = colors.onErrorContainer)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.onErrorContainer,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onDismiss) {
+                    Text("Dismiss", color = colors.onErrorContainer)
+                }
+            }
+            if (onRestartShizuku != null || onOpenShizuku != null) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    if (onRestartShizuku != null) {
+                        OutlinedButton(
+                            onClick = onRestartShizuku,
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, colors.error),
+                            modifier = Modifier.heightIn(min = 36.dp),
+                        ) {
+                            Text("Restart helper", color = colors.onErrorContainer)
+                        }
+                    }
+                    if (onOpenShizuku != null) {
+                        OutlinedButton(
+                            onClick = onOpenShizuku,
+                            shape = CircleShape,
+                            border = BorderStroke(1.dp, colors.error),
+                            modifier = Modifier.heightIn(min = 36.dp),
+                        ) {
+                            Text("Open Shizuku", color = colors.onErrorContainer)
+                        }
+                    }
+                }
             }
         }
     }

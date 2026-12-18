@@ -13,6 +13,7 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.annotation.RequiresApi
 import io.github.colonelpanic8.freefall.skydive.ScreenFrame
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -66,9 +67,8 @@ class ShizukuControlUserService : IDeviceControl.Stub() {
         params: String,
         timeoutMillis: Long,
     ): String =
-        session(timeoutMillis) { automation ->
-            ShizukuPrimitives.run(automation, method, controlJson.parseToJsonElement(params).jsonObject)
-            buildJsonObject { put("ok", true) }
+        session(method, params, timeoutMillis) { automation, parsed ->
+            ShizukuPrimitives.run(automation, method, parsed)
         }
 
     @Synchronized
@@ -76,7 +76,11 @@ class ShizukuControlUserService : IDeviceControl.Stub() {
         screenSize: IntArray,
         timeoutMillis: Long,
     ): Bitmap =
-        withAutomation(timeoutMillis) { automation ->
+        withAutomation(
+            timeoutMillis = timeoutMillis,
+            operation = "videoFrame",
+            canRetry = { it !is IllegalArgumentException },
+        ) { automation ->
             val bitmap = automation.takeScreenshot() ?: error("The screen could not be captured")
             screenSize[0] = bitmap.width
             screenSize[1] = bitmap.height
@@ -130,10 +134,11 @@ class ShizukuControlUserService : IDeviceControl.Stub() {
                 virtual.acquire(leaseId).runCommand(method, controlJson.parseToJsonElement(params).jsonObject)
                 buildJsonObject { put("ok", true) }
             } catch (error: ShizukuPrimitives.Failure) {
-                buildJsonObject {
-                    put("ok", false)
-                    put("detail", error.message.orEmpty().take(MAX_DETAIL_CHARS))
-                }
+                Log.w(
+                    TAG,
+                    "Virtual command $method failed (dispatched=${error.dispatched}, recoverable=${error.recoverable}): ${error.message}",
+                )
+                encodeCommandFailure(error, MAX_DETAIL_CHARS)
             }.toString()
         }
     }
@@ -175,21 +180,42 @@ class ShizukuControlUserService : IDeviceControl.Stub() {
     }
 
     private fun session(
+        method: String,
+        params: String,
         timeoutMillis: Long,
-        block: (UiAutomation) -> JsonObject,
+        block: (UiAutomation, JsonObject) -> Unit,
     ): String =
         try {
-            withAutomation(timeoutMillis, block)
-        } catch (error: Exception) {
-            buildJsonObject {
-                put("ok", false)
-                put("reason", "error")
-                put("detail", "${error.javaClass.simpleName}: ${error.message.orEmpty()}".take(MAX_DETAIL_CHARS))
+            val parsed =
+                try {
+                    controlJson.parseToJsonElement(params).jsonObject
+                } catch (error: Exception) {
+                    throw IllegalArgumentException(error.message ?: "Invalid command parameters", error)
+                }
+            var repaired = false
+            withAutomation(
+                timeoutMillis = timeoutMillis,
+                operation = method,
+                canRetry = ::canRetryCommandAfterReconnect,
+                onRepaired = { repaired = true },
+            ) { automation ->
+                block(automation, parsed)
             }
+            buildJsonObject {
+                put("ok", true)
+                if (repaired) put("repaired", true)
+            }
+        } catch (error: Exception) {
+            val encoded = encodeCommandFailure(error, MAX_DETAIL_CHARS)
+            Log.w(TAG, "Command $method failed (${error.javaClass.simpleName}): $encoded")
+            encoded
         }.toString()
 
     private fun <T> withAutomation(
         timeoutMillis: Long,
+        operation: String,
+        canRetry: (Exception) -> Boolean,
+        onRepaired: () -> Unit = {},
         block: (UiAutomation) -> T,
     ): T {
         require(Process.myUid() == SHELL_UID) { "Device control must run as Android's shell user" }
@@ -197,11 +223,26 @@ class ShizukuControlUserService : IDeviceControl.Stub() {
         pendingRelease?.cancel(false)
         val identity = Binder.clearCallingIdentity()
         try {
-            val current = connection ?: open().also { connection = it }
-            return block(current.automation)
-        } catch (error: Exception) {
-            if (error !is ShizukuPrimitives.Failure) release()
-            throw error
+            var attempt = 0
+            while (true) {
+                val current = connection ?: open().also { connection = it }
+                try {
+                    return block(current.automation).also {
+                        if (attempt > 0) {
+                            Log.i(TAG, "Recovered $operation after UiAutomation reconnect")
+                            onRepaired()
+                        }
+                    }
+                } catch (error: Exception) {
+                    if (shouldReleaseAutomation(error)) release()
+                    if (attempt == 0 && canRetry(error)) {
+                        attempt++
+                        Log.w(TAG, "Retrying $operation after UiAutomation reconnect (${error.javaClass.simpleName}: ${error.message})")
+                        continue
+                    }
+                    throw error
+                }
+            }
         } finally {
             Binder.restoreCallingIdentity(identity)
             pendingRelease = reaper.schedule({ synchronized(this) { release() } }, IDLE_MILLIS, TimeUnit.MILLISECONDS)
@@ -260,3 +301,45 @@ class ShizukuControlUserService : IDeviceControl.Stub() {
 }
 
 private val controlJson = Json { ignoreUnknownKeys = true }
+
+private fun isInvalidCommandError(error: Exception): Boolean =
+    error is IllegalArgumentException || error is NoSuchElementException || error is SerializationException
+
+internal fun shouldReleaseAutomation(error: Exception): Boolean =
+    when {
+        error is ShizukuPrimitives.Failure -> error.recoverable
+        isInvalidCommandError(error) -> false
+        else -> true
+    }
+
+internal fun canRetryCommandAfterReconnect(error: Exception): Boolean =
+    when {
+        error is ShizukuPrimitives.Failure -> !error.dispatched && error.recoverable
+        isInvalidCommandError(error) -> false
+        else -> true
+    }
+
+internal fun encodeCommandFailure(
+    error: Exception,
+    maxDetailChars: Int = 300,
+): JsonObject {
+    val dispatched = (error as? ShizukuPrimitives.Failure)?.dispatched ?: false
+    val recoverable =
+        when {
+            error is ShizukuPrimitives.Failure -> error.recoverable
+            isInvalidCommandError(error) -> false
+            else -> true
+        }
+    val detail =
+        error.message
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: error.javaClass.simpleName
+    return buildJsonObject {
+        put("ok", false)
+        put("reason", "error")
+        put("detail", detail.take(maxDetailChars))
+        put("dispatched", dispatched)
+        put("recoverable", recoverable)
+    }
+}

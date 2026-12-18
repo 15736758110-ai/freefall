@@ -112,6 +112,7 @@ interface SkydiveSession {
 
 open class SkydiveFailure(
     message: String,
+    val inputUncertain: Boolean = false,
 ) : Exception(message)
 
 class SkydiveRejected(

@@ -17,8 +17,11 @@ import androidx.core.graphics.createBitmap
 import io.github.colonelpanic8.freefall.assistant.HeadsetRequest
 import io.github.colonelpanic8.freefall.control.CaptureRejected
 import io.github.colonelpanic8.freefall.control.PortalCommand
+import io.github.colonelpanic8.freefall.control.PortalCommandFailure
 import io.github.colonelpanic8.freefall.control.ScreenPoint
 import io.github.colonelpanic8.freefall.control.ScreenTransport
+import io.github.colonelpanic8.freefall.control.ShizukuControlHost
+import io.github.colonelpanic8.freefall.control.ShizukuUnavailableException
 import io.github.colonelpanic8.freefall.data.FreefallSettings
 import io.github.colonelpanic8.freefall.data.OverlayRestMode
 import io.github.colonelpanic8.freefall.data.TtsMode
@@ -429,8 +432,13 @@ internal class AndroidSkydiveSession(
                             frameFor = null
                             delay(400)
                             continue
-                        } catch (_: Exception) {
-                            route.report("Screen capture failed.")
+                        } catch (error: ShizukuUnavailableException) {
+                            val detail = error.message?.takeIf { it.isNotBlank() } ?: ShizukuControlHost.SERVER_STOPPED
+                            route.report(detail)
+                            throw SkydiveFailure(detail)
+                        } catch (error: Exception) {
+                            val detail = error.message?.takeIf { it.isNotBlank() } ?: "Screen capture failed."
+                            route.report(detail)
                             throw SkydiveFailure("${route.name} stopped providing screen frames.")
                         }
                     missedFrame = false
@@ -693,8 +701,33 @@ internal class AndroidSkydiveSession(
                 if (!peer.connected) throw SkydiveDisconnected()
                 inputGeneration++
                 try {
-                    route.transport.command(command)
-                    true
+                    val canStillDispatch = {
+                        !stopped &&
+                            unavailable() == null &&
+                            (isVirtual || (!keyguard.isKeyguardLocked && power.isInteractive)) &&
+                            current() &&
+                            !connecting &&
+                            peer.connected
+                    }
+                    route.transport.command(command, canRetry = canStillDispatch)
+                } catch (error: ShizukuUnavailableException) {
+                    val detail = error.message?.takeIf { it.isNotBlank() } ?: ShizukuControlHost.SERVER_STOPPED
+                    route.report(detail)
+                    throw SkydiveFailure(detail, inputUncertain = error.inputUncertain)
+                } catch (error: PortalCommandFailure) {
+                    val message = formatScreenControlFailure(route.name, error)
+                    if (error.recoverable) route.report(message)
+                    throw SkydiveFailure(message, inputUncertain = error.dispatched)
+                } catch (error: IOException) {
+                    val raw = error.message?.trim()?.takeIf { it.isNotEmpty() }
+                    val detail =
+                        if (raw != null) {
+                            "${route.name} lost contact during input ($raw). Check the screen before retrying."
+                        } else {
+                            "${route.name} stopped responding during input. Check the screen before retrying."
+                        }
+                    route.report(detail)
+                    throw SkydiveFailure(detail, inputUncertain = true)
                 } finally {
                     inputGeneration++
                 }
@@ -733,6 +766,39 @@ internal class AndroidSkydiveSession(
 
     private companion object {
         const val PREVIEW_INTERVAL_MS = 140L
+    }
+}
+
+internal fun formatScreenControlFailure(
+    routeName: String,
+    error: PortalCommandFailure,
+): String {
+    val detail = error.detail.trim().ifBlank { "unknown error" }
+    val isShizuku = routeName == "shizuku" || routeName == "shizuku-virtual"
+    return when {
+        isShizuku && error.dispatched -> {
+            "Screen control could not finish the gesture ($detail). Check the screen, and restart Shizuku if taps keep failing."
+        }
+
+        !isShizuku && error.dispatched -> {
+            "Screen control reported an error ($detail). Check the screen before retrying."
+        }
+
+        !error.recoverable -> {
+            "Screen control refused the command: $detail."
+        }
+
+        isShizuku && error.repaired -> {
+            "Screen control failed ($detail) even after restarting Freefall's Shizuku helper. Open Shizuku and restart it, then try again."
+        }
+
+        isShizuku -> {
+            "Screen control failed ($detail). Try restarting Freefall's Shizuku helper or restarting Shizuku."
+        }
+
+        else -> {
+            "Screen control refused the command ($detail). Check $routeName and try again."
+        }
     }
 }
 

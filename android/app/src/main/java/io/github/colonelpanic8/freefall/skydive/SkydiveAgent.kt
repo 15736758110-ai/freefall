@@ -103,6 +103,7 @@ class SkydiveAgent(
     private val inputSummary get() = if (effects == 1) "1 phone input" else "$effects phone inputs"
     private val idle get() = session.microphoneProblem?.let { "Watching the screen. $it" } ?: "Listening and watching"
     private var uncertain = false
+    private var uncertainReason: String? = null
     private val acknowledged = mutableMapOf<String, JsonObject>()
     private val pending = mutableSetOf<String>()
     private var sentRevision = 0L
@@ -185,7 +186,13 @@ class SkydiveAgent(
             } catch (_: ClosedReceiveChannelException) {
                 disconnected()
             } catch (error: SkydiveFailure) {
-                failure(checkNotNull(error.message))
+                val failed = failure(checkNotNull(error.message))
+                if (connected) {
+                    withContext(NonCancellable) {
+                        withTimeoutOrNull(SHUTDOWN_TIMEOUT_MILLIS) { session.showStopReason(failed.summary) }
+                    }
+                }
+                failed
             } catch (_: Exception) {
                 failure("The Skydive screen connection failed. Check the network and screen control setup.")
             } finally {
@@ -264,7 +271,7 @@ class SkydiveAgent(
     ) = if (uncertain) {
         SessionResult(
             SessionOutcome.UNKNOWN,
-            "Freefall lost the result of a phone input. Check the screen before retrying.",
+            uncertainReason ?: "Freefall lost the result of a phone input. Check the screen before retrying.",
             effects,
             steps.toList(),
             latestReply,
@@ -471,7 +478,9 @@ class SkydiveAgent(
                     }
                 } catch (error: SkydiveFailure) {
                     succeeded = false
-                    terminal = failure(checkNotNull(error.message))
+                    val failed = failure(checkNotNull(error.message))
+                    if (connected) session.showStopReason(failed.summary)
+                    terminal = failed
                 } catch (error: IllegalArgumentException) {
                     succeeded = false
                     commands.discardDrag()
@@ -557,6 +566,7 @@ class SkydiveAgent(
                     return@withContext
                 }
                 uncertain = true
+                uncertainReason = null
                 val sent = session.perform(action.command, ::current)
                 uncertain = false
                 if (!sent) {
@@ -569,8 +579,9 @@ class SkydiveAgent(
             }
             return status == "ok"
         } catch (error: SkydiveFailure) {
-            uncertain = false
-            status = "not_dispatched"
+            uncertain = error.inputUncertain
+            uncertainReason = error.message?.takeIf { error.inputUncertain && it.isNotBlank() }
+            status = if (error.inputUncertain) "outcome_unknown" else "not_dispatched"
             throw error
         } finally {
             steps +=

@@ -36,6 +36,8 @@ internal object ShizukuPrimitives {
 
     class Failure(
         detail: String,
+        val dispatched: Boolean = false,
+        val recoverable: Boolean = true,
     ) : Exception(detail)
 
     internal interface InputInjector {
@@ -58,9 +60,12 @@ internal object ShizukuPrimitives {
         override fun performGlobal(action: Int): Boolean = automation.performGlobalAction(action)
 
         override fun replaceFocusedText(text: String): Boolean {
+            val root =
+                automation.rootInActiveWindow
+                    ?: throw Failure("no active window was available", dispatched = false, recoverable = true)
             val field =
-                automation.rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
-                    ?: throw Failure("no text field is focused")
+                root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable }
+                    ?: throw Failure("no text field is focused", dispatched = false, recoverable = false)
             val arguments = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
             return field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)
         }
@@ -110,15 +115,23 @@ internal object ShizukuPrimitives {
             "global" -> {
                 val action = params.int("action")
                 require(action in allowedGlobals) { "Unsupported global action" }
-                if (!injector.performGlobal(action)) throw Failure("the system refused the action")
+                if (!injector.performGlobal(action)) {
+                    throw Failure("the system refused the action", dispatched = false, recoverable = true)
+                }
             }
 
             "keyboard/key" -> {
                 val code = params.int("key_code")
                 require(code in allowedKeys) { "Unsupported key" }
                 val now = SystemClock.uptimeMillis()
-                key(injector, KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0))
-                key(injector, KeyEvent(now, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, code, 0))
+                key(injector, KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0), dispatched = false)
+                try {
+                    key(injector, KeyEvent(now, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, code, 0), dispatched = true)
+                } catch (error: Failure) {
+                    throw error
+                } catch (_: Exception) {
+                    throw Failure("the key was only partly delivered", dispatched = true, recoverable = true)
+                }
             }
 
             "keyboard/input" -> {
@@ -145,7 +158,7 @@ internal object ShizukuPrimitives {
     ) {
         val downTime = SystemClock.uptimeMillis()
         if (!inject(injector, motion(downTime, downTime, MotionEvent.ACTION_DOWN, startX.toFloat(), startY.toFloat()))) {
-            throw Failure("touch was not accepted")
+            throw Failure("touch was not accepted", dispatched = false, recoverable = true)
         }
         var x = startX.toFloat()
         var y = startY.toFloat()
@@ -163,7 +176,7 @@ internal object ShizukuPrimitives {
             check(inject(injector, motion(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x, y)))
         } catch (_: Exception) {
             inject(injector, motion(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, x, y))
-            throw Failure("the gesture was only partly delivered")
+            throw Failure("the gesture was only partly delivered", dispatched = true, recoverable = true)
         }
     }
 
@@ -198,7 +211,7 @@ internal object ShizukuPrimitives {
         var activePointers = 0
         val downTime = SystemClock.uptimeMillis()
         if (!inject(injector, multiMotion(downTime, downTime, MotionEvent.ACTION_DOWN, oneProp, arrayOf(pointerCoords(ax, ay))))) {
-            throw Failure("touch was not accepted")
+            throw Failure("touch was not accepted", dispatched = false, recoverable = true)
         }
         activePointers = 1
         try {
@@ -290,7 +303,7 @@ internal object ShizukuPrimitives {
                     arrayOf(pointerCoords(ax, ay))
                 }
             inject(injector, multiMotion(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, cancelProps, cancelCoords))
-            throw Failure("the pinch gesture was only partly delivered")
+            throw Failure("the pinch gesture was only partly delivered", dispatched = true, recoverable = true)
         }
     }
 
@@ -348,9 +361,13 @@ internal object ShizukuPrimitives {
     private fun key(
         injector: InputInjector,
         event: KeyEvent,
+        dispatched: Boolean,
     ) {
         val sourced = KeyEvent.changeFlags(event, event.flags).apply { source = InputDevice.SOURCE_KEYBOARD }
-        if (!injector.injectKey(sourced)) throw Failure("the key was not accepted")
+        if (!injector.injectKey(sourced)) {
+            val detail = if (dispatched) "the key was only partly delivered" else "the key was not accepted"
+            throw Failure(detail, dispatched = dispatched, recoverable = true)
+        }
     }
 
     private fun input(
@@ -359,15 +376,29 @@ internal object ShizukuPrimitives {
         clear: Boolean,
     ) {
         if (clear) {
-            if (!injector.replaceFocusedText(text)) throw Failure("the field did not accept new text")
+            if (!injector.replaceFocusedText(text)) {
+                throw Failure("the field did not accept new text", dispatched = false, recoverable = false)
+            }
             return
         }
         val events =
             KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents(text.toCharArray())
-                ?: throw Failure("these characters cannot be typed")
+                ?: throw Failure("these characters cannot be typed", dispatched = false, recoverable = false)
+        var sentAny = false
         for (event in events) {
             val sourced = KeyEvent.changeFlags(event, event.flags).apply { source = InputDevice.SOURCE_KEYBOARD }
-            if (!injector.injectKey(sourced)) throw Failure("typing was only partly delivered")
+            val accepted =
+                try {
+                    injector.injectKey(sourced)
+                } catch (error: Exception) {
+                    if (sentAny) throw Failure("typing was only partly delivered", dispatched = true, recoverable = true)
+                    throw error
+                }
+            if (!accepted) {
+                val detail = if (sentAny) "typing was only partly delivered" else "typing was not accepted"
+                throw Failure(detail, dispatched = sentAny, recoverable = true)
+            }
+            sentAny = true
         }
     }
 

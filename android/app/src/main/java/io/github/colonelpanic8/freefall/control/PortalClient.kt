@@ -21,13 +21,19 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resumeWithException
 
 interface ScreenTransport {
-    suspend fun command(command: PortalCommand)
+    suspend fun command(
+        command: PortalCommand,
+        canRetry: () -> Boolean = { true },
+    ): Boolean
 
     suspend fun screenshot(): ByteArray
 }
 
 class PortalCommandFailure(
     val detail: String,
+    val dispatched: Boolean = true,
+    val recoverable: Boolean = false,
+    val repaired: Boolean = false,
 ) : Exception("Screen control refused the command: $detail")
 
 enum class PortalHealth { READY, UNAUTHORIZED, UNREACHABLE }
@@ -105,9 +111,13 @@ class PortalClient(
         }
     }
 
-    override suspend fun command(command: PortalCommand) {
+    override suspend fun command(
+        command: PortalCommand,
+        canRetry: () -> Boolean,
+    ): Boolean {
         require(command.method in ALLOWED_METHODS)
         result(request("/${command.method}", command.params))
+        return true
     }
 
     override suspend fun screenshot(): ByteArray {
