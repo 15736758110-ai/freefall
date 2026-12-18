@@ -3836,7 +3836,13 @@ impl BarApp {
         }
     }
 
-    fn collapsed_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, now: Instant) {
+    fn collapsed_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        now: Instant,
+        frame: &eframe::Frame,
+    ) {
         let p = self.palette;
         ui.horizontal(|ui| {
             ui.set_min_height(ButtonSpec::SEND.height);
@@ -3848,9 +3854,7 @@ impl BarApp {
                         .sense(Sense::drag()),
                 )
                 .on_hover_text("Drag to move");
-            if mark.drag_started() {
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-            }
+            start_bar_drag(&mark, frame);
             if self.state.has_session_context() || self.state.session_context_dirty() {
                 let tint = if self.state.session_context_dirty() {
                     p.warning_tint()
@@ -4195,7 +4199,13 @@ impl BarApp {
             });
     }
 
-    fn expanded_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, now: Instant) {
+    fn expanded_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        now: Instant,
+        frame: &eframe::Frame,
+    ) {
         let p = self.palette;
         let header = ui.horizontal(|ui| {
             ui.set_min_height(ButtonSpec::ACTION.height);
@@ -4205,9 +4215,7 @@ impl BarApp {
                     .alt_text("Freefall")
                     .sense(Sense::drag()),
             );
-            if wordmark.drag_started() {
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-            }
+            start_bar_drag(&wordmark, frame);
             let mode_resp = ui.label(RichText::new(self.mode_badge()).size(11.5).color(p.muted));
             let mut drag_left = mode_resp.rect.right();
             if self.state.has_session_context() || self.state.session_context_dirty() {
@@ -4245,9 +4253,7 @@ impl BarApp {
         if drag_rect.width() > 0.0 {
             let drag_handle =
                 ui.interact(drag_rect, ui.scope_id().with("drag_handle"), Sense::drag());
-            if drag_handle.drag_started() {
-                ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-            }
+            start_bar_drag(&drag_handle, frame);
         }
 
         if self.state.pending_confirm.is_some() {
@@ -6971,6 +6977,60 @@ fn session_button(ui: &mut egui::Ui, p: &Palette, state: ConnectionState) -> egu
     button(ui, label, tint, lead, true, ButtonSpec::ACTION).on_hover_text(hint)
 }
 
+fn start_bar_drag(handle: &egui::Response, _frame: &eframe::Frame) {
+    if !handle.drag_started() {
+        return;
+    }
+    #[cfg(windows)]
+    if handle.drag_started_by(egui::PointerButton::Primary) && start_caption_drag(_frame) {
+        return;
+    }
+    handle.ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+}
+
+// WM_NCLBUTTONDOWN carries two signed 16-bit screen coordinates, not a POINT pointer.
+#[cfg(any(windows, test))]
+fn caption_position(x: i32, y: i32) -> Option<isize> {
+    let x = i16::try_from(x).ok()? as u16;
+    let y = i16::try_from(y).ok()? as u16;
+    Some((u32::from(x) | (u32::from(y) << 16)) as isize)
+}
+
+#[cfg(windows)]
+fn start_caption_drag(frame: &eframe::Frame) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::{
+        Input::KeyboardAndMouse::ReleaseCapture,
+        WindowsAndMessaging::{GetCursorPos, HTCAPTION, PostMessageW, WM_NCLBUTTONDOWN},
+    };
+    let Ok(handle) = frame.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::Win32(window) = handle.as_raw() else {
+        return false;
+    };
+    // egui-winit can discard StartDrag before the bar gains focus. Hand off
+    // to the native move loop in screen coordinates so Windows handles DPI.
+    let mut point = Default::default();
+    // SAFETY: the frame owns this HWND on the UI thread. Only integer values
+    // are posted; the message does not borrow the local point.
+    unsafe {
+        if GetCursorPos(&mut point) == 0 {
+            return false;
+        }
+        let Some(position) = caption_position(point.x, point.y) else {
+            return false;
+        };
+        ReleaseCapture();
+        PostMessageW(
+            window.hwnd.get() as *mut _,
+            WM_NCLBUTTONDOWN,
+            HTCAPTION as usize,
+            position,
+        ) != 0
+    }
+}
+
 fn configure_visuals(ctx: &egui::Context, p: &Palette) {
     let mut visuals = if p.dark {
         egui::Visuals::dark()
@@ -7148,9 +7208,9 @@ impl eframe::App for BarApp {
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                     if expanded {
-                        self.expanded_ui(ui, &ctx, now);
+                        self.expanded_ui(ui, &ctx, now, _frame);
                     } else {
-                        self.collapsed_ui(ui, &ctx, now);
+                        self.collapsed_ui(ui, &ctx, now, _frame);
                     }
                 })
                 .response
@@ -7374,6 +7434,17 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn caption_position_preserves_signed_desktop_coordinates() {
+        for (x, y) in [(0, 0), (-1920, 240), (3840, -1080), (-32768, 32767)] {
+            let packed = caption_position(x, y).unwrap();
+            assert_eq!(packed as i16 as i32, x);
+            assert_eq!((packed >> 16) as i16 as i32, y);
+        }
+        assert_eq!(caption_position(32768, 0), None);
+        assert_eq!(caption_position(0, -32769), None);
     }
 
     #[test]
