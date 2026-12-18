@@ -38,7 +38,7 @@ use crate::{
     },
     demo,
     ink::Tone,
-    options::{BarTheme, Mode, Monitors, Options, PortalInputMode, WakeConfig},
+    options::{BarTheme, Mode, Monitors, Options, PortalInputMode, Transport, WakeConfig},
     protocol::{ProbeReport, ProbeSeverity, Screen, Trace},
     renderer::Renderer,
     session::{ConfirmRequest, ConnectionState, ControlCommand, PlannerStatus, SessionEvent},
@@ -1332,10 +1332,13 @@ impl BarState {
             return None;
         }
         let preserve_overlay = self.base_opts.mode == Mode::Android;
+        let preserve_audio = self.base_opts.transport() == Transport::Chrome;
         let s = &mut self.settings;
         let previous = (s.mic, s.wake_enabled, s.overlay, s.monitors.clone());
-        s.mic = self.mic;
-        s.wake_enabled = self.wake_word;
+        if !preserve_audio {
+            s.mic = self.mic;
+            s.wake_enabled = self.wake_word;
+        }
         if !preserve_overlay {
             s.overlay = self.overlay;
         }
@@ -1435,6 +1438,7 @@ impl BarState {
     }
 
     pub fn toggle_wake_word(&mut self, enabled: bool) -> BarAction {
+        let enabled = enabled && self.base_opts.transport() == Transport::Rust;
         self.wake_word = enabled;
         self.wake_ready = false;
         if enabled {
@@ -1484,6 +1488,9 @@ impl BarState {
     }
 
     pub fn toggle_mic(&mut self) -> Option<BarAction> {
+        if self.base_opts.transport() == Transport::Chrome {
+            return None;
+        }
         if self.is_active()
             && let Some(on) = self.live_mic
         {
@@ -2095,7 +2102,12 @@ impl BarState {
                 }
             }
             SessionEvent::Log(line) => {
-                let kind = if line.contains("error") || line.contains("failed") {
+                let is_error = line.contains("error")
+                    || line.contains("failed")
+                    || line.starts_with("[FATAL]")
+                    || line.starts_with("[JS ERR]")
+                    || line.starts_with("[JS REJECT]");
+                let kind = if is_error {
                     self.status_line = line.clone();
                     self.status_tone = Tone::Error;
                     LogKind::Error
@@ -2144,6 +2156,7 @@ impl BarState {
             connection: self.connection,
             wake_word: self.wake_word,
             wake_ready: self.wake_ready,
+            wake_available: self.base_opts.transport() == Transport::Rust,
         }
     }
 
@@ -2183,6 +2196,9 @@ impl BarState {
                 ..TrayCommandEffect::none()
             },
             TrayCommand::ToggleWakeWord => {
+                if self.base_opts.transport() == Transport::Chrome {
+                    return TrayCommandEffect::none();
+                }
                 let next = !self.wake_word;
                 TrayCommandEffect {
                     action: Some(self.toggle_wake_word(next)),
@@ -2548,16 +2564,31 @@ fn start_session(
             &repaint_clone,
             BarEvent::LiveOverlay(has_desktop_overlay.then_some(true)),
         );
-        if let Err(e) = crate::native::run_controlled(
-            &session_opts,
-            backend,
-            trace_clone,
-            ctrl_rx,
-            inner_tx,
-            cancel_child,
-        )
-        .await
-        {
+        let result = match session_opts.transport() {
+            Transport::Rust => {
+                crate::native::run_controlled(
+                    &session_opts,
+                    backend,
+                    trace_clone,
+                    ctrl_rx,
+                    inner_tx,
+                    cancel_child,
+                )
+                .await
+            }
+            Transport::Chrome => {
+                crate::browser::run_controlled(
+                    &session_opts,
+                    backend,
+                    trace_clone,
+                    ctrl_rx,
+                    inner_tx,
+                    cancel_child,
+                )
+                .await
+            }
+        };
+        if let Err(e) = result {
             eprintln!("[BAR] Session ended with error: {e:#}");
         }
     });
@@ -3678,6 +3709,13 @@ impl BarApp {
             self.dispatch(action);
         }
 
+        if self.state.base_opts.transport() == Transport::Chrome {
+            return ui
+                .label(RichText::new("Chromium").size(12.0).color(p.muted))
+                .on_hover_text("Text only · microphone, system audio and wake word off")
+                .rect
+                .left();
+        }
         let mic = mic_button(ui, &p, &self.state, self.mic_smoother.value());
         if mic.clicked()
             && let Some(action) = self.state.toggle_mic()
@@ -4283,17 +4321,23 @@ impl BarApp {
             self.planner_controls(ui);
         }
         let session_running = self.state.is_active();
+        let native_audio = self.state.base_opts.transport() == Transport::Rust;
         let wake_cfg = self.state.base_opts.wake_config();
-        let wake_hint = format!(
-            "Listen locally for “{}” to start and “{}” to stop (configurable in Settings / config.toml)",
-            wake_cfg.primary_start_phrase(),
-            wake_cfg.primary_stop_phrase()
-        );
+        let wake_hint = if native_audio {
+            format!(
+                "Listen locally for “{}” to start and “{}” to stop (configurable in Settings / config.toml)",
+                wake_cfg.primary_start_phrase(),
+                wake_cfg.primary_stop_phrase()
+            )
+        } else {
+            "Wake-word listening is unavailable with Chromium transport (--transport chrome)"
+                .to_owned()
+        };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
 
             let mut prefs_changed = false;
-            if system_audio_supported(self.state.base_opts.mode) {
+            if native_audio && system_audio_supported(self.state.base_opts.mode) {
                 prefs_changed = toggle_chip(
                     ui,
                     &p,
@@ -4312,11 +4356,11 @@ impl BarApp {
                 &p,
                 &mut wake_selected,
                 "Wake",
-                true,
+                native_audio,
                 self.state.wake_word && !self.state.wake_ready,
             )
             .on_hover_text(&wake_hint);
-            if wake_btn.clicked() {
+            if native_audio && wake_btn.clicked() {
                 let action = self.state.toggle_wake_word(wake_selected);
                 self.dispatch(action);
             }
@@ -5075,10 +5119,12 @@ impl BarApp {
             } else {
                 p.disabled(p.off_tint())
             };
-            let save_hint = if can_save {
-                "Remember the current monitor selection, Mic, Wake and Overlay for future runs"
-            } else {
+            let save_hint = if !can_save {
                 "Disconnect before saving the current bar controls"
+            } else if self.state.base_opts.transport() == Transport::Chrome {
+                "Remember the current monitor selection and Overlay for future runs (saved Mic and Wake defaults are preserved)"
+            } else {
+                "Remember the current monitor selection, Mic, Wake and Overlay for future runs"
             };
             if button(
                 ui,
@@ -5652,27 +5698,64 @@ impl BarApp {
         save_immediate: &mut bool,
         refresh_audio: &mut bool,
     ) {
+        let chrome_transport = self.state.base_opts.transport() == Transport::Chrome;
         let s = &mut self.state.settings;
         let audio_devices = &self.state.audio_devices;
         let loading_devices = self.state.audio_devices_loading;
+        if chrome_transport {
+            ui.label(
+                RichText::new(
+                    "Chromium transport is text-only: microphone, system audio, and remote WebRTC playback are unavailable. Omit --transport chrome to use native audio.",
+                )
+                .size(11.5)
+                .color(p.amber),
+            );
+        }
+        let native_audio = !chrome_transport;
         ui.horizontal(|ui| {
             ui.label(RichText::new("Audio defaults").size(12.0).color(p.muted));
-            if toggle_chip(ui, p, &mut s.mic, "Mic", true, false)
-                .on_hover_text("Enable microphone by default on Connect")
+            let mic_hint = if native_audio {
+                "Enable microphone by default on Connect"
+            } else {
+                "Unavailable with Chromium transport (--transport chrome)"
+            };
+            if toggle_chip(ui, p, &mut s.mic, "Mic", native_audio, false)
+                .on_hover_text(mic_hint)
                 .clicked()
+                && native_audio
             {
                 *save_immediate = true;
             }
-            if cfg!(any(target_os = "linux", windows))
-                && toggle_chip(ui, p, &mut s.system_audio, "System audio", true, false)
-                    .on_hover_text("Share desktop playback by default on Connect or Wake")
-                    .clicked()
-            {
-                *save_immediate = true;
-            }
-            if toggle_chip(ui, p, &mut s.play_audio, "Play audio", true, false)
-                .on_hover_text("Play incoming WebRTC audio through the selected speaker")
+            if cfg!(any(target_os = "linux", windows)) {
+                let sys_hint = if native_audio {
+                    "Share desktop playback by default on Connect or Wake"
+                } else {
+                    "Unavailable with Chromium transport (--transport chrome)"
+                };
+                if toggle_chip(
+                    ui,
+                    p,
+                    &mut s.system_audio,
+                    "System audio",
+                    native_audio,
+                    false,
+                )
+                .on_hover_text(sys_hint)
                 .clicked()
+                    && native_audio
+                {
+                    *save_immediate = true;
+                }
+            }
+            let play_hint = if native_audio {
+                "Play incoming WebRTC audio through the selected speaker"
+            } else {
+                "Unavailable with Chromium transport (--transport chrome)"
+            };
+            if toggle_chip(ui, p, &mut s.play_audio, "Play audio", native_audio, false)
+                .on_hover_text(play_hint)
+                .clicked()
+                && native_audio
             {
                 *save_immediate = true;
             }
@@ -5709,15 +5792,20 @@ impl BarApp {
         });
 
         let combo_width = (ui.available_width() - 96.0).max(200.0);
-        if audio_device_picker(
-            ui,
-            p,
-            "Microphone",
-            "settings_mic_device",
-            combo_width,
-            &mut s.mic_device,
-            &audio_devices.inputs,
-        ) {
+        let mic_changed = ui
+            .add_enabled_ui(native_audio, |ui| {
+                audio_device_picker(
+                    ui,
+                    p,
+                    "Microphone",
+                    "settings_mic_device",
+                    combo_width,
+                    &mut s.mic_device,
+                    &audio_devices.inputs,
+                )
+            })
+            .inner;
+        if native_audio && mic_changed {
             *save_immediate = true;
         }
         if audio_device_picker(
@@ -5746,7 +5834,7 @@ impl BarApp {
 
         #[cfg(not(windows))]
         {
-            if (s.mic || s.system_audio || s.play_audio || s.speak_labels)
+            if ((native_audio && (s.mic || s.system_audio || s.play_audio)) || s.speak_labels)
                 && crate::options::executable("pacat").is_none()
             {
                 ui.label(
@@ -5776,95 +5864,128 @@ impl BarApp {
         save_immediate: &mut bool,
         mark_debounced: &mut bool,
     ) {
+        let native_audio = self.state.base_opts.transport() == Transport::Rust;
         let s = &mut self.state.settings;
-        ui.horizontal(|ui| {
-            if toggle_chip(
-                ui,
-                p,
-                &mut s.wake_enabled,
-                "Enabled by default",
-                true,
-                false,
-            )
-            .on_hover_text("Start the offline wake-word listener automatically")
-            .clicked()
-            {
-                *save_immediate = true;
-            }
-            if toggle_chip(ui, p, &mut s.wake_chimes, "Audio chimes", true, false)
-                .on_hover_text("Play local chimes when wake/stop phrases trigger")
+        if !native_audio {
+            ui.label(
+                RichText::new(
+                    "Wake-word listening is unavailable with Chromium transport (--transport chrome). Omit --transport chrome to use offline wake-word listening.",
+                )
+                .size(11.5)
+                .color(p.amber),
+            );
+        }
+        ui.add_enabled_ui(native_audio, |ui| {
+            ui.horizontal(|ui| {
+                let enable_hint = if native_audio {
+                    "Start the offline wake-word listener automatically"
+                } else {
+                    "Unavailable with Chromium transport (--transport chrome)"
+                };
+                if toggle_chip(
+                    ui,
+                    p,
+                    &mut s.wake_enabled,
+                    "Enabled by default",
+                    native_audio,
+                    false,
+                )
+                .on_hover_text(enable_hint)
                 .clicked()
-            {
-                *save_immediate = true;
-            }
-            ui.add_space(8.0);
-            ui.label(RichText::new("Threshold").size(12.0).color(p.muted));
-            let thr_resp = ui.add(
-                egui::Slider::new(&mut s.wake_threshold, 0.05..=0.95)
-                    .step_by(0.01)
-                    .clamping(egui::SliderClamping::Edits),
-            );
-            if thr_resp.drag_stopped() || (thr_resp.changed() && !thr_resp.dragged()) {
-                *save_immediate = true;
-            } else if thr_resp.changed() {
-                *mark_debounced = true;
-            }
-        });
+                    && native_audio
+                {
+                    *save_immediate = true;
+                }
+                let chimes_hint = if native_audio {
+                    "Play local chimes when wake/stop phrases trigger"
+                } else {
+                    "Unavailable with Chromium transport (--transport chrome)"
+                };
+                if toggle_chip(
+                    ui,
+                    p,
+                    &mut s.wake_chimes,
+                    "Audio chimes",
+                    native_audio,
+                    false,
+                )
+                .on_hover_text(chimes_hint)
+                .clicked()
+                    && native_audio
+                {
+                    *save_immediate = true;
+                }
+                ui.add_space(8.0);
+                ui.label(RichText::new("Threshold").size(12.0).color(p.muted));
+                let thr_resp = ui.add(
+                    egui::Slider::new(&mut s.wake_threshold, 0.05..=0.95)
+                        .step_by(0.01)
+                        .clamping(egui::SliderClamping::Edits),
+                );
+                if native_audio
+                    && (thr_resp.drag_stopped() || (thr_resp.changed() && !thr_resp.dragged()))
+                {
+                    *save_immediate = true;
+                } else if native_audio && thr_resp.changed() {
+                    *mark_debounced = true;
+                }
+            });
 
-        ui.columns(2, |cols| {
-            cols[0].label(
-                RichText::new("Start phrases (one per line)")
-                    .size(11.5)
-                    .color(p.muted),
-            );
-            let start_resp = cols[0].add(
-                TextEdit::multiline(&mut s.wake_start_text)
-                    .font(FontId::proportional(12.5))
-                    .desired_rows(2)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(RichText::new("hey freefall").color(p.faint)),
-            );
-            if start_resp.changed() {
-                *mark_debounced = true;
-            }
-            if start_resp.lost_focus() && s.dirty_since.is_some() {
-                *save_immediate = true;
-            }
+            ui.columns(2, |cols| {
+                cols[0].label(
+                    RichText::new("Start phrases (one per line)")
+                        .size(11.5)
+                        .color(p.muted),
+                );
+                let start_resp = cols[0].add(
+                    TextEdit::multiline(&mut s.wake_start_text)
+                        .font(FontId::proportional(12.5))
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(RichText::new("hey freefall").color(p.faint)),
+                );
+                if native_audio && start_resp.changed() {
+                    *mark_debounced = true;
+                }
+                if native_audio && start_resp.lost_focus() && s.dirty_since.is_some() {
+                    *save_immediate = true;
+                }
 
-            cols[1].label(
-                RichText::new("Stop phrases (one per line)")
-                    .size(11.5)
-                    .color(p.muted),
-            );
-            let stop_resp = cols[1].add(
-                TextEdit::multiline(&mut s.wake_stop_text)
-                    .font(FontId::proportional(12.5))
-                    .desired_rows(2)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(RichText::new("stop freefall").color(p.faint)),
-            );
-            if stop_resp.changed() {
-                *mark_debounced = true;
-            }
-            if stop_resp.lost_focus() && s.dirty_since.is_some() {
-                *save_immediate = true;
-            }
-        });
+                cols[1].label(
+                    RichText::new("Stop phrases (one per line)")
+                        .size(11.5)
+                        .color(p.muted),
+                );
+                let stop_resp = cols[1].add(
+                    TextEdit::multiline(&mut s.wake_stop_text)
+                        .font(FontId::proportional(12.5))
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(RichText::new("stop freefall").color(p.faint)),
+                );
+                if native_audio && stop_resp.changed() {
+                    *mark_debounced = true;
+                }
+                if native_audio && stop_resp.lost_focus() && s.dirty_since.is_some() {
+                    *save_immediate = true;
+                }
+            });
 
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Model dir").size(12.0).color(p.muted));
-            let dir_resp = ui.add_sized(
-                Vec2::new(ui.available_width(), 24.0),
-                TextEdit::singleline(&mut s.wake_model_dir)
-                    .font(FontId::proportional(12.0))
-                    .hint_text(RichText::new("Default offline model cache").color(p.faint)),
-            );
-            if dir_resp.changed() {
-                *mark_debounced = true;
-            }
-            if dir_resp.lost_focus() && s.dirty_since.is_some() {
-                *save_immediate = true;
-            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Model dir").size(12.0).color(p.muted));
+                let dir_resp = ui.add_sized(
+                    Vec2::new(ui.available_width(), 24.0),
+                    TextEdit::singleline(&mut s.wake_model_dir)
+                        .font(FontId::proportional(12.0))
+                        .hint_text(RichText::new("Default offline model cache").color(p.faint)),
+                );
+                if native_audio && dir_resp.changed() {
+                    *mark_debounced = true;
+                }
+                if native_audio && dir_resp.lost_focus() && s.dirty_since.is_some() {
+                    *save_immediate = true;
+                }
+            });
         });
     }
 
@@ -7292,6 +7413,7 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         connection: ConnectionState::Disconnected,
         wake_word: opts.wake_word_enabled(),
         wake_ready: false,
+        wake_available: opts.transport() == Transport::Rust,
     };
     let tray_tx = event_tx.clone();
     let tray_repaint = repaint.clone();
@@ -7539,6 +7661,94 @@ mod tests {
         assert!(!detector.armed_at(t0 + Duration::from_millis(1201)));
         // Immediate third press does not re-trigger without another pair.
         assert!(!detector.record(t0 + Duration::from_millis(1300)));
+    }
+
+    #[test]
+    fn chromium_bar_is_text_only_with_no_implicit_deadline() {
+        let mut opts = Options::parse_from(["freefall", "--bar", "--transport", "chrome"]);
+        opts.loaded_config.mic = Some(true);
+        opts.loaded_config.system_audio = Some(true);
+        opts.validate().unwrap();
+        let mut state = BarState::new(opts);
+        assert!(state.toggle_mic().is_none());
+        assert_eq!(state.toggle_wake_word(true), BarAction::SetWakeWord(false));
+        assert!(!state.wake_word);
+        assert!(!state.tray_state().wake_available);
+        let session = state.session_options(Some("hello".into()));
+        assert_eq!(session.transport(), Transport::Chrome);
+        assert!(session.bar && !session.ui);
+        assert_eq!(session.limit(), None);
+        assert!(!session.mic() && !session.system_audio() && !session.wake_word_enabled());
+        assert!(!session.browser_mic());
+    }
+
+    #[test]
+    fn save_bar_defaults_preserves_mic_and_wake_under_chromium_transport() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config_dir = dir.path().join("freefall");
+        std::fs::create_dir_all(&config_dir)?;
+        std::fs::write(
+            config_dir.join("config.toml"),
+            "mic = true\nwake_word = true\noverlay = true\nmonitors = \"focused\"\n",
+        )?;
+
+        let mut opts = Options::parse_from([
+            "freefall",
+            "--bar",
+            "--mode",
+            "linux",
+            "--transport",
+            "chrome",
+        ]);
+        opts.load_session_config_in(Some(dir.path()))?;
+        let mut state = BarState::new(opts);
+        assert!(!state.mic && !state.wake_word);
+        assert!(state.settings.mic && state.settings.wake_enabled);
+
+        state.overlay = false;
+        state.monitors = Monitors::All;
+        let saved = state
+            .save_bar_defaults()
+            .expect("save bar defaults under chrome transport");
+        assert_eq!(saved.mic, Some(true));
+        assert!(saved.resolved_wake_config().enabled);
+        assert_eq!(saved.overlay, Some(false));
+        assert_eq!(saved.monitors, Some(Monitors::All));
+
+        // Reloading under the default native Rust transport must keep mic & wake_word enabled.
+        let mut native_opts = Options::parse_from(["freefall", "--bar", "--mode", "linux"]);
+        native_opts.load_session_config_in(Some(dir.path()))?;
+        assert!(native_opts.mic());
+        assert!(native_opts.wake_word_enabled());
+        assert!(!native_opts.overlay());
+        assert_eq!(native_opts.monitors(), Monitors::All);
+        Ok(())
+    }
+
+    #[test]
+    fn bar_classifies_browser_fatal_and_js_errors_as_persistent_errors() {
+        for line in [
+            "[FATAL] H.264 unavailable",
+            "[JS ERR] ReferenceError: boom",
+            "[JS REJECT] AbortError",
+        ] {
+            let mut state = BarState::new(Options::parse_from([
+                "freefall",
+                "--bar",
+                "--transport",
+                "chrome",
+            ]));
+            state.apply_event(SessionEvent::State(ConnectionState::Connecting));
+            state.apply_event(SessionEvent::Log(line.to_owned()));
+            assert_eq!(state.logs.back().unwrap().kind, LogKind::Error, "{line}");
+            assert!(matches!(state.status_tone, Tone::Error), "{line}");
+            assert_eq!(state.status_line, line);
+
+            // Disconnecting afterwards must not overwrite the fatal/JS error status line.
+            state.apply_event(SessionEvent::State(ConnectionState::Disconnected));
+            assert_eq!(state.status_line, line);
+            assert!(matches!(state.status_tone, Tone::Error));
+        }
     }
 
     #[test]

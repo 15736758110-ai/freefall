@@ -531,6 +531,19 @@ pub fn log(trace: &Trace, message: &str) {
     trace.record("ui", &json!({"message":message}));
 }
 
+pub(crate) fn suppressed_chrome_bar_log(message: &str) -> bool {
+    [
+        "[SKYDIVE TEXT]",
+        "[SKYDIVE]",
+        "[USER SEND]",
+        "[CONFIRM]",
+        "[PLANNER]",
+        "[STATS]",
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(*prefix))
+}
+
 fn marker_text(value: &str) -> String {
     value.replace(
         |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'),
@@ -750,6 +763,15 @@ impl Session<'_> {
                 "log" => {
                     let message = packet["message"].as_str().unwrap_or_default();
                     log(self.trace, message);
+                    // The page echoes raw data-channel events, text, and periodic
+                    // stats for its debug console. Do not copy these into the
+                    // native bar log while still preserving trace/stdout logging.
+                    if self.opts.bar
+                        && self.opts.transport() == Transport::Chrome
+                        && suppressed_chrome_bar_log(message)
+                    {
+                        continue;
+                    }
                     self.notify(SessionEvent::Log(message.to_owned()));
                 }
                 "fatal" => bail!("{}", packet["message"].as_str().unwrap_or("Media error")),
@@ -776,11 +798,7 @@ impl Session<'_> {
                         }
                     }
                 }
-                "submit_text"
-                    if self.opts.transport() == Transport::Chrome
-                        && self.planner.is_some()
-                        && *self.ready.borrow() =>
-                {
+                "submit_text" if self.opts.ui && self.planner.is_some() && *self.ready.borrow() => {
                     if let Some(text) = packet["text"]
                         .as_str()
                         .map(str::trim)
@@ -1258,7 +1276,7 @@ impl Session<'_> {
                                 self.notify(SessionEvent::Log(format!(
                                     "Command failed: {message}"
                                 )));
-                                if self.opts.transport() == Transport::Chrome {
+                                if self.opts.ui {
                                     self.send(json!({"kind":"failed","message":message}))
                                         .await?;
                                 }
@@ -1280,11 +1298,11 @@ impl Session<'_> {
                                     format!("Ran @ff {action}")
                                 };
                                 self.notify(SessionEvent::Log(summary.clone()));
-                                if self.opts.transport() == Transport::Chrome {
+                                if self.opts.ui {
                                     self.send(
-                                    json!({"kind":"log","message":format!("[ACTION] {summary}")}),
-                                )
-                                .await?;
+                                        json!({"kind":"log","message":format!("[ACTION] {summary}")}),
+                                    )
+                                    .await?;
                                 } else {
                                     println!("[ACTION] {summary}");
                                 }
@@ -2573,8 +2591,17 @@ mod tests {
 
     #[tokio::test]
     async fn control_channel_dispatches_text_overlay_clear_and_disconnect() -> Result<()> {
-        let opts = Options::parse_from(["freefall", "--bar"]);
-        let trace = Trace::default();
+        for transport in ["rust", "chrome"] {
+            check_bar_controls(transport).await?;
+        }
+        Ok(())
+    }
+
+    async fn check_bar_controls(transport: &str) -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let trace_path = dir.path().join("trace.jsonl");
+        let opts = Options::parse_from(["freefall", "--bar", "--transport", transport]);
+        let trace = Trace::open(Some(&trace_path))?;
         let mut backend = Backend::open(&opts).await?;
         let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
         let (ctrl_tx, ctrl_rx) = mpsc::channel(8);
@@ -2582,6 +2609,24 @@ mod tests {
         let session = session.with_observer(obs_tx);
 
         let driver = async {
+            if transport == "chrome" {
+                for message in [
+                    "[SKYDIVE TEXT] private-test",
+                    "[SKYDIVE] private-test",
+                    "[USER SEND] private-test",
+                    "[CONFIRM] private-test",
+                    "[PLANNER] private-test",
+                    "[STATS] private-test",
+                    "[RTC] Selected transport: tcp",
+                    "[PC] state=failed",
+                    "[JS REJECT] SDP error",
+                    "[ICE] warning: gathering failed",
+                ] {
+                    peer.incoming
+                        .send(json!({"kind":"log","message":message}))
+                        .await?;
+                }
+            }
             receive(&peer, json!({"type":"session.created"})).await?;
             let Packet::Frame(_, sent) = peer.outgoing.recv().await.unwrap() else {
                 panic!("expected initial frame")
@@ -2609,12 +2654,15 @@ mod tests {
                     {"op":"ready","command_id":"r1","command":{
                         "type":"computer.ink","tool":"text1","color":"cyan",
                         "points":["100,100"],"text":"Look on the left"
+                    }},
+                    {"op":"ready","command_id":"bad1","command":{
+                        "type":"computer.click","x":99999,"y":99999
                     }}
                 ]}),
             )
             .await?;
 
-            // Wait for command acknowledgment so we know the reply was processed.
+            // Wait for command acknowledgment and verify no UI-only "failed" echo is sent under --bar.
             loop {
                 match peer.outgoing.recv().await.context("No ack")? {
                     Packet::Frame(_, sent) => {
@@ -2623,7 +2671,16 @@ mod tests {
                     Packet::Json(msg) if msg["event"]["type"] == "computer.command.results" => {
                         break;
                     }
-                    Packet::Json(_) => {}
+                    Packet::Json(msg) => {
+                        assert_ne!(
+                            msg["kind"], "failed",
+                            "UI-only failed packet must not be sent under --bar: {msg}"
+                        );
+                        assert_ne!(
+                            msg["kind"], "log",
+                            "UI-only log packet must not be sent under --bar: {msg}"
+                        );
+                    }
                 }
             }
 
@@ -2643,8 +2700,13 @@ mod tests {
         let mut saw_connected = false;
         let mut saw_reply = false;
         let mut saw_cleared = false;
+        let mut diagnostics = Vec::new();
         while let Ok(ev) = obs_rx.try_recv() {
             match ev {
+                SessionEvent::Log(line) => {
+                    assert!(!line.contains("private-test"));
+                    diagnostics.push(line);
+                }
                 SessionEvent::State(ConnectionState::Connected) => saw_connected = true,
                 SessionEvent::Reply(text) if text == "Look on the left" => saw_reply = true,
                 SessionEvent::Cleared => saw_cleared = true,
@@ -2654,6 +2716,24 @@ mod tests {
         assert!(saw_connected);
         assert!(saw_reply);
         assert!(saw_cleared);
+        if transport == "chrome" {
+            for expected in [
+                "[RTC] Selected transport: tcp",
+                "[PC] state=failed",
+                "[JS REJECT] SDP error",
+                "[ICE] warning: gathering failed",
+            ] {
+                assert!(
+                    diagnostics.iter().any(|line| line == expected),
+                    "{expected}"
+                );
+            }
+            let trace_text = std::fs::read_to_string(&trace_path)?;
+            assert!(
+                trace_text.contains("[STATS] private-test"),
+                "suppressed bar [STATS] must still be logged to trace: {trace_text}"
+            );
+        }
         Ok(())
     }
 

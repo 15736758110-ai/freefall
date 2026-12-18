@@ -226,6 +226,19 @@ Add `--idle-timeout 180` to disconnect after three minutes of inactivity and lea
 
 The idle timer is disabled by default. If you also set `--timeout`, it still limits the total session length.
 
+**Native bar with Chromium (text only).** If the native WebRTC peer times out
+but the browser control page works, try this on Windows:
+
+```powershell
+.\freefall.exe --mode windows --bar --transport chrome --monitors primary
+```
+
+Quit the previous bar first. Click **Connect** in the native bar. Freefall starts
+a headless Chrome or Edge instance with a temporary profile and closes it on
+**Stop**. The bar still handles typing, overlays and confirmations. Microphone,
+system audio, wake word and remote audio playback are unavailable in this mode.
+Omit `--transport chrome` to return to the default Rust peer.
+
 ### 3. Run from the terminal with voice and text (`--mic --interactive`)
 
 ```sh

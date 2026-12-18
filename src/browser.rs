@@ -3,7 +3,10 @@
 use std::{
     net::Ipv4Addr,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -43,7 +46,7 @@ use crate::{
     process::{ProcessTree, command},
     protocol::{self, Screen, Trace},
     renderer::Renderer,
-    session::{self, Packet},
+    session::{self, ConnectionState, ControlCommand, Packet, SessionEvent},
 };
 
 fn page(opts: &Options, screen: Screen) -> String {
@@ -89,6 +92,10 @@ struct PendingPeer {
     attached: oneshot::Sender<()>,
 }
 
+struct BarBridge {
+    control: mpsc::Receiver<ControlCommand>,
+    observer: mpsc::UnboundedSender<SessionEvent>,
+}
 struct App {
     opts: Options,
     trace: Trace,
@@ -96,10 +103,14 @@ struct App {
     capture: Capture,
     renderer: Mutex<Option<Renderer>>,
     backend: Arc<AsyncMutex<Backend>>,
+    backend_reset: AtomicBool,
     active: Mutex<Option<OfferSlot>>,
     stop: CancellationToken,
     finished: mpsc::Sender<Result<()>>,
     pending_peer: Mutex<Option<PendingPeer>>,
+    // A native bar owns one peer per Connect, unlike the reusable browser UI.
+    bar: Mutex<Option<BarBridge>>,
+    bar_observer: Option<mpsc::UnboundedSender<SessionEvent>>,
     port: u16,
 }
 
@@ -117,10 +128,13 @@ impl App {
             port,
             finished,
             pending_peer: Mutex::new(None),
+            bar: Mutex::new(None),
+            bar_observer: None,
             screen: backend.screen,
             capture: backend.capture.clone(),
             renderer: Mutex::new(backend.renderer.clone()),
             backend: Arc::new(AsyncMutex::new(backend)),
+            backend_reset: AtomicBool::new(false),
             active: Mutex::new(None),
             stop: CancellationToken::new(),
         }
@@ -214,6 +228,11 @@ async fn offer(State(app): State<Shared>, Json(body): Json<Offer>) -> Result<Res
 async fn browser_log(State(app): State<Shared>, Json(message): Json<Value>) -> Json<Value> {
     if let Some(line) = message["message"].as_str() {
         session::log(&app.trace, line);
+        if let Some(observer) = &app.bar_observer
+            && !session::suppressed_chrome_bar_log(line)
+        {
+            let _ = observer.send(SessionEvent::Log(line.to_owned()));
+        }
     }
     Json(json!({"ok":true}))
 }
@@ -343,6 +362,11 @@ async fn connection(
         planner.review_on_report = saved.review_on_report;
     }
     let (session, events, peer) = session::pair(&opts, &app.trace, &backend.capture);
+    let (session, control) = match app.bar.lock().unwrap().take() {
+        Some(bar) => (session.with_observer(bar.observer), Some(bar.control)),
+        None if opts.bar => return,
+        None => (session, None),
+    };
     if let Some(planner) = session.planner_client()
         && let Some(slot) = app.active.lock().unwrap().as_mut()
     {
@@ -361,13 +385,14 @@ async fn connection(
         let writer = write(&mut sink, peer.outgoing);
         tokio::pin!(writer);
         tokio::select! {
+            biased;
             _ = app.stop.cancelled()=>Ok(()),
             _ = limit=>{
                 reason = "Session time limit reached";
                 println!("[TIMEOUT] {reason}");
                 Ok(())
             }
-            result = session.run(&mut backend,events)=>{
+            result = session.run_with_control(&mut backend,events,control)=>{
                 // A failed switch queues its command results just before ending the session.
                 if app.capture.current_epoch().is_none() || backend.check_input().is_err() {
                     match timeout(Duration::from_millis(500), writer).await {
@@ -394,6 +419,7 @@ async fn connection(
         reason: reason.into(),
     })));
     let (_, reset) = tokio::join!(timeout(Duration::from_millis(500), close), backend.reset());
+    app.backend_reset.store(true, Ordering::Release);
     if let Err(error) = &reset {
         eprintln!("[SESSION] Reset failed: {error:#}");
     }
@@ -401,7 +427,7 @@ async fn connection(
     if !app.opts.ui {
         let outcome = reset.and(result).and_then(|_| {
             ensure!(
-                *peer.ready.borrow(),
+                *peer.ready.borrow() || app.stop.is_cancelled(),
                 "Connection closed before the session started"
             );
             Ok(())
@@ -438,6 +464,7 @@ async fn upgrade(
         eprintln!("[DISPLAY] Cannot restore display: {e:#}");
         StatusCode::SERVICE_UNAVAILABLE
     })?;
+    app.backend_reset.store(false, Ordering::Release);
     *app.active.lock().unwrap() = Some(OfferSlot {
         id,
         cancel: app.stop.child_token(),
@@ -510,24 +537,6 @@ enum StartupSelect {
     Completed(StartupOutcome),
 }
 
-async fn headless(
-    app: &App,
-    url: &str,
-    finished: mpsc::Receiver<Result<()>>,
-    listen_interrupt: bool,
-) -> Result<()> {
-    headless_with(
-        app,
-        url,
-        finished,
-        browser_candidates(),
-        listen_interrupt,
-        STARTUP_TOTAL_TIMEOUT,
-        STARTUP_ATTEMPT_TIMEOUT,
-    )
-    .await
-}
-
 async fn headless_with(
     app: &App,
     url: &str,
@@ -571,7 +580,8 @@ async fn headless_with(
             .prefix("freefall-chrome-")
             .tempdir()?;
         let mut cmd = command(chrome);
-        cmd.env_remove("FREEFALL_ACCESS_TOKEN")
+        cmd.env_remove(crate::auth::ENV_ACCESS_TOKEN)
+            .env_remove(crate::auth::ENV_ACCOUNT_ID)
             .arg("--headless=new")
             .arg(format!("--user-data-dir={}", profile.path().display()))
             .args([
@@ -712,6 +722,7 @@ async fn headless_with(
             }
         };
         let result = tokio::select! {
+            biased;
             _ = app.stop.cancelled() => Ok(()),
             outcome = finished.recv() => outcome.unwrap_or_else(|| Err(anyhow::anyhow!("Browser stopped"))),
             status = child.wait(), if !child.has_exited() => match status {
@@ -733,11 +744,81 @@ async fn headless_with(
 }
 
 pub async fn run(opts: Options, backend: Backend, trace: Trace) -> Result<()> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, opts.port)).await?;
+    serve(opts, backend, trace, None, CancellationToken::new(), None).await
+}
+
+pub(crate) async fn run_controlled(
+    opts: &Options,
+    backend: Backend,
+    trace: Trace,
+    control: mpsc::Receiver<ControlCommand>,
+    observer: mpsc::UnboundedSender<SessionEvent>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    run_controlled_with(opts, backend, trace, control, observer, cancel, None).await
+}
+
+async fn run_controlled_with(
+    opts: &Options,
+    backend: Backend,
+    trace: Trace,
+    control: mpsc::Receiver<ControlCommand>,
+    observer: mpsc::UnboundedSender<SessionEvent>,
+    cancel: CancellationToken,
+    browsers: Option<Vec<PathBuf>>,
+) -> Result<()> {
+    let bar = BarBridge {
+        control,
+        observer: observer.clone(),
+    };
+    let result = serve(
+        opts.clone(),
+        backend,
+        trace,
+        Some(bar),
+        cancel.child_token(),
+        browsers,
+    )
+    .await;
+    if let Err(error) = &result {
+        let _ = observer.send(SessionEvent::Log(format!("Session error: {error:#}")));
+    }
+    let _ = observer.send(SessionEvent::State(ConnectionState::Disconnected));
+    result
+}
+
+async fn serve(
+    opts: Options,
+    mut backend: Backend,
+    trace: Trace,
+    bar: Option<BarBridge>,
+    stop: CancellationToken,
+    browsers: Option<Vec<PathBuf>>,
+) -> Result<()> {
+    let bar_observer = bar.as_ref().map(|b| b.observer.clone());
+    let listen_interrupt = !opts.bar && bar.is_none();
+    let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, opts.port)).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            let reset = backend.reset().await;
+            if let Err(reset_err) = &reset {
+                eprintln!("[SESSION] Reset failed: {reset_err:#}");
+                if let Some(observer) = &bar_observer {
+                    let _ = observer.send(SessionEvent::Log(format!("Reset error: {reset_err:#}")));
+                }
+            }
+            reset?;
+            return Err(err.into());
+        }
+    };
     let port = listener.local_addr()?.port();
     let url = format!("http://127.0.0.1:{port}/");
     let (finished, outcome) = mpsc::channel(1);
-    let app = Arc::new(App::new(opts, backend, trace, port, finished));
+    let mut app = App::new(opts, backend, trace, port, finished);
+    app.stop = stop;
+    app.bar = Mutex::new(bar);
+    app.bar_observer = bar_observer;
+    let app = Arc::new(app);
     let server = axum::serve(listener, routes(app.clone()))
         .with_graceful_shutdown(app.stop.clone().cancelled_owned());
     let mut server = tokio::spawn(async move { server.await });
@@ -745,11 +826,11 @@ pub async fn run(opts: Options, backend: Backend, trace: Trace) -> Result<()> {
         "[SERVER] freefall listening on {url} (mode={:?})",
         app.opts.mode
     );
-    let listen_interrupt = !app.opts.bar;
     let client = async {
         if app.opts.ui {
             println!("[UI] Open {url} in Chrome and click Connect to start a live session.");
             tokio::select! {
+                biased;
                 _ = app.stop.cancelled() => Ok(()),
                 signal = wait_interrupt(listen_interrupt) => {
                     app.stop.cancel();
@@ -757,11 +838,22 @@ pub async fn run(opts: Options, backend: Backend, trace: Trace) -> Result<()> {
                 }
             }
         } else {
-            headless(&app, &url, outcome, listen_interrupt).await
+            let candidates = browsers.unwrap_or_else(browser_candidates);
+            headless_with(
+                &app,
+                &url,
+                outcome,
+                candidates,
+                listen_interrupt,
+                STARTUP_TOTAL_TIMEOUT,
+                STARTUP_ATTEMPT_TIMEOUT,
+            )
+            .await
         }
     };
     tokio::pin!(client);
     let result = tokio::select! {
+        biased;
         result = &mut client => result,
         ended = &mut server => {
             ended??;
@@ -775,9 +867,19 @@ pub async fn run(opts: Options, backend: Backend, trace: Trace) -> Result<()> {
         server.abort();
     }
     // Upgraded WebSockets outlive the HTTP server until their input has been released.
-    let _guard = timeout(Duration::from_secs(6), app.backend.lock())
+    let mut guard = timeout(Duration::from_secs(6), app.backend.lock())
         .await
         .context("Timed out releasing browser input")?;
+    if !app.backend_reset.swap(true, Ordering::AcqRel) {
+        let reset = guard.reset().await;
+        if let Err(reset_err) = &reset {
+            eprintln!("[SESSION] Reset failed: {reset_err:#}");
+            if let Some(observer) = &app.bar_observer {
+                let _ = observer.send(SessionEvent::Log(format!("Reset error: {reset_err:#}")));
+            }
+        }
+        reset?;
+    }
     result
 }
 
@@ -1103,6 +1205,7 @@ mod tests {
                 assert!(app.renderer.lock().unwrap().as_ref().unwrap().is_closed());
                 fs::write("focus", "null")?;
 
+                app.backend_reset.store(false, Ordering::Release);
                 *app.active.lock().unwrap() = Some(OfferSlot {
                     id: Uuid::new_v4(),
                     cancel: CancellationToken::new(),
@@ -1222,6 +1325,494 @@ mod tests {
         let html = page(&opts, crate::sandbox::SCREEN);
         assert!(html.contains("AUTO_CONNECT = true") && html.contains("USE_MIC = false"));
     }
+    #[tokio::test]
+    async fn cancelled_chromium_bar_reports_disconnect_without_opening_a_browser() -> Result<()> {
+        let opts = Options::parse_from(["freefall", "--bar", "--transport", "chrome"]);
+        let backend = Backend::open(&opts).await?;
+        let html = page(&opts, backend.screen);
+        assert!(html.contains("AUTO_CONNECT = true") && html.contains("USE_MIC = false"));
+        let (_tx, control) = mpsc::channel(1);
+        let (observer, mut events) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        timeout(
+            Duration::from_secs(3),
+            run_controlled(&opts, backend, Trace::default(), control, observer, cancel),
+        )
+        .await??;
+        assert!(matches!(
+            events.recv().await,
+            Some(SessionEvent::State(ConnectionState::Disconnected))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn run_controlled_resets_backend_on_early_bind_and_browser_failures() -> Result<()> {
+        use crate::renderer::Request;
+
+        // 1. Early failure when no Chromium binary is found still resets the backend.
+        {
+            let opts = Options::parse_from(["freefall", "--bar", "--transport", "chrome"]);
+            let mut backend = Backend::open(&opts).await?;
+            let (renderer, mut requests) = Renderer::channel();
+            backend.renderer = Some(renderer);
+            let (_tx, control) = mpsc::channel(1);
+            let (observer, mut events) = mpsc::unbounded_channel();
+            let cancel = CancellationToken::new();
+
+            let reset_watcher = tokio::spawn(async move {
+                while let Some(req) = requests.recv().await {
+                    if let Request::Reset(reply) = req {
+                        let _ = reply.send(Ok(()));
+                        return true;
+                    }
+                }
+                false
+            });
+
+            let err = timeout(
+                Duration::from_secs(3),
+                run_controlled_with(
+                    &opts,
+                    backend,
+                    Trace::default(),
+                    control,
+                    observer,
+                    cancel,
+                    Some(Vec::new()),
+                ),
+            )
+            .await?
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("Chrome, Chromium or Edge"),
+                "{err:#}"
+            );
+            assert!(
+                timeout(Duration::from_secs(2), reset_watcher).await??,
+                "backend.reset() did not run when browser discovery failed"
+            );
+
+            let mut saw_error = false;
+            let mut saw_disconnected = false;
+            while let Ok(ev) = events.try_recv() {
+                match ev {
+                    SessionEvent::Log(line) if line.starts_with("Session error:") => {
+                        saw_error = true;
+                    }
+                    SessionEvent::State(ConnectionState::Disconnected) => saw_disconnected = true,
+                    _ => {}
+                }
+            }
+            assert!(saw_error && saw_disconnected);
+        }
+
+        // 2. Early failure on TcpListener::bind still resets the backend.
+        {
+            let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let occupied_port = occupied.local_addr()?.port();
+            let opts = Options::parse_from([
+                "freefall",
+                "--bar",
+                "--transport",
+                "chrome",
+                "--port",
+                &occupied_port.to_string(),
+            ]);
+            let mut backend = Backend::open(&opts).await?;
+            let (renderer, mut requests) = Renderer::channel();
+            backend.renderer = Some(renderer);
+            let (_tx, control) = mpsc::channel(1);
+            let (observer, mut events) = mpsc::unbounded_channel();
+            let cancel = CancellationToken::new();
+
+            let reset_watcher = tokio::spawn(async move {
+                while let Some(req) = requests.recv().await {
+                    if let Request::Reset(reply) = req {
+                        let _ = reply.send(Ok(()));
+                        return true;
+                    }
+                }
+                false
+            });
+
+            let err = timeout(
+                Duration::from_secs(3),
+                run_controlled_with(
+                    &opts,
+                    backend,
+                    Trace::default(),
+                    control,
+                    observer,
+                    cancel,
+                    Some(Vec::new()),
+                ),
+            )
+            .await?
+            .unwrap_err();
+            drop(occupied);
+            assert!(
+                timeout(Duration::from_secs(2), reset_watcher).await??,
+                "backend.reset() did not run after bind failure ({err:#})"
+            );
+            let mut saw_disconnected = false;
+            while let Ok(ev) = events.try_recv() {
+                if matches!(ev, SessionEvent::State(ConnectionState::Disconnected)) {
+                    saw_disconnected = true;
+                }
+            }
+            assert!(saw_disconnected);
+        }
+
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_controlled_loopback_lifecycle_forwards_controls_confirm_and_http_logs()
+    -> Result<()> {
+        use futures_util::{SinkExt, StreamExt};
+        use std::{fs, os::unix::fs::PermissionsExt};
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        let dir = tempfile::tempdir()?;
+        let args_file = dir.path().join("args.txt");
+        let trace_path = dir.path().join("trace.jsonl");
+        let stub = dir.path().join("stub-chrome");
+        fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}.tmp\"\nmv \"{}.tmp\" \"{}\"\nsleep 30\n",
+                args_file.display(),
+                args_file.display(),
+                args_file.display(),
+            ),
+        )?;
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755))?;
+
+        let opts = Options::parse_from(["freefall", "--bar", "--transport", "chrome"]);
+        let backend = Backend::open(&opts).await?;
+        let trace = Trace::open(Some(&trace_path))?;
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(16);
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+
+        let run_handle = tokio::spawn({
+            let opts = opts.clone();
+            let cancel = cancel.clone();
+            let stub = stub.clone();
+            async move {
+                run_controlled_with(
+                    &opts,
+                    backend,
+                    trace,
+                    ctrl_rx,
+                    obs_tx,
+                    cancel,
+                    Some(vec![stub]),
+                )
+                .await
+            }
+        });
+
+        let content = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(text) = fs::read_to_string(&args_file)
+                    && text.contains("#peer=")
+                {
+                    return text;
+                }
+                sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .context("stub browser did not write launch args")?;
+
+        let profile_dir = content
+            .lines()
+            .find_map(|line| line.strip_prefix("--user-data-dir="))
+            .map(PathBuf::from)
+            .context("missing --user-data-dir")?;
+        let launch_url = content
+            .lines()
+            .find(|line| line.contains("#peer="))
+            .context("missing peer URL")?;
+        let (base_url, peer_id_str) = launch_url
+            .split_once("#peer=")
+            .context("malformed peer URL")?;
+        let port: u16 = base_url
+            .trim_start_matches("http://127.0.0.1:")
+            .trim_end_matches('/')
+            .parse()?;
+        let peer_id = Uuid::parse_str(peer_id_str.trim())?;
+
+        // Pre-WS POST /log must forward non-suppressed errors to the bar observer
+        // while keeping suppressed [STATS] in trace only.
+        let http = reqwest::Client::new();
+        let origin = format!("http://127.0.0.1:{port}");
+        for message in ["[FATAL] Pre-WS boot error", "[STATS] pre-ws tick"] {
+            let resp = http
+                .post(format!("{origin}/log"))
+                .header("Origin", &origin)
+                .json(&json!({ "message": message }))
+                .send()
+                .await?;
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        let (mut ws, resp) = tokio_tungstenite::connect_async(ws_request(port, peer_id)?).await?;
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+        // Deliver session.created over the WebSocket.
+        ws.send(WsMessage::Text(
+            json!({"kind":"dc_recv","raw":json!({"type":"session.created"}).to_string()})
+                .to_string()
+                .into(),
+        ))
+        .await?;
+
+        // Wait for Connected state and verify pre-WS [FATAL] arrived (and [STATS] did not).
+        let mut seen_logs = Vec::new();
+        timeout(Duration::from_secs(5), async {
+            while let Some(ev) = obs_rx.recv().await {
+                match ev {
+                    SessionEvent::Log(line) => seen_logs.push(line),
+                    SessionEvent::State(ConnectionState::Connected) => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .context("timed out waiting for Connected")?;
+        assert!(
+            seen_logs.iter().any(|l| l == "[FATAL] Pre-WS boot error"),
+            "{seen_logs:?}"
+        );
+        assert!(
+            !seen_logs.iter().any(|l| l.contains("[STATS]")),
+            "{seen_logs:?}"
+        );
+
+        // Wait for the initial JPEG frame so session freshness accepts commands.
+        timeout(Duration::from_secs(5), async {
+            while let Some(frame) = ws.next().await {
+                if matches!(frame?, WsMessage::Binary(_)) {
+                    return Ok::<(), anyhow::Error>(());
+                }
+            }
+            anyhow::bail!("WebSocket closed before initial frame")
+        })
+        .await??;
+
+        // SubmitText through BarBridge arrives as dc_send on the WebSocket.
+        ctrl_tx
+            .send(ControlCommand::SubmitText("Highlight submit".into()))
+            .await?;
+        let sent_text = timeout(Duration::from_secs(5), async {
+            while let Some(frame) = ws.next().await {
+                if let WsMessage::Text(txt) = frame? {
+                    let msg: Value = serde_json::from_str(&txt)?;
+                    if msg["kind"] == "dc_send" && msg["event"]["type"] == "input.text.append" {
+                        return Ok::<Value, anyhow::Error>(msg);
+                    }
+                }
+            }
+            anyhow::bail!("WebSocket closed before SubmitText")
+        })
+        .await??;
+        assert_eq!(sent_text["event"]["text"], "Highlight submit");
+
+        // Confirm prompt goes to bar observer (NOT UI-only confirm_request over WS)
+        // and ConfirmResponse resolves the command with succeeded status.
+        ws.send(WsMessage::Text(
+            json!({
+                "kind":"dc_recv",
+                "raw": json!({
+                    "type":"computer.commands",
+                    "updates":[{
+                        "op":"ready",
+                        "command_id":"bar_c1",
+                        "command":{"type":"computer.confirm","title":"Run action?","detail":"Confirm detail"}
+                    }]
+                }).to_string()
+            })
+            .to_string()
+            .into(),
+        ))
+        .await?;
+
+        let confirm_req = timeout(Duration::from_secs(5), async {
+            while let Some(ev) = obs_rx.recv().await {
+                if let SessionEvent::ConfirmPrompt(Some(req)) = ev {
+                    return Ok::<_, anyhow::Error>(req);
+                }
+            }
+            anyhow::bail!("observer closed before ConfirmPrompt")
+        })
+        .await??;
+        assert_eq!(confirm_req.command_id, "bar_c1");
+        assert_eq!(confirm_req.title, "Run action?");
+
+        ctrl_tx
+            .send(ControlCommand::ConfirmResponse {
+                command_id: "bar_c1".into(),
+                approved: true,
+            })
+            .await?;
+
+        let ack = timeout(Duration::from_secs(5), async {
+            while let Some(frame) = ws.next().await {
+                if let WsMessage::Text(txt) = frame? {
+                    let msg: Value = serde_json::from_str(&txt)?;
+                    assert_ne!(
+                        msg["kind"], "confirm_request",
+                        "UI-only confirm_request must not be sent under --bar"
+                    );
+                    assert_ne!(
+                        msg["kind"], "confirm_clear",
+                        "UI-only confirm_clear must not be sent under --bar"
+                    );
+                    if msg["event"]["type"] == "computer.command.results" {
+                        return Ok::<Value, anyhow::Error>(msg);
+                    }
+                }
+            }
+            anyhow::bail!("WebSocket closed before confirm results")
+        })
+        .await??;
+        assert_eq!(ack["event"]["results"][0]["command_id"], "bar_c1");
+        assert_eq!(ack["event"]["results"][0]["status"], "succeeded");
+
+        // Clean Disconnect ends run_controlled without any Session error.
+        ctrl_tx.send(ControlCommand::Disconnect).await?;
+        timeout(Duration::from_secs(5), run_handle).await???;
+        let _ = ws.close(None).await;
+
+        let mut saw_disconnected = false;
+        while let Ok(ev) = obs_rx.try_recv() {
+            match ev {
+                SessionEvent::Log(line) => {
+                    assert!(
+                        !line.starts_with("Session error:"),
+                        "unexpected error on clean disconnect: {line}"
+                    );
+                }
+                SessionEvent::State(ConnectionState::Disconnected) => saw_disconnected = true,
+                _ => {}
+            }
+        }
+        assert!(saw_disconnected);
+        assert!(
+            !profile_dir.exists(),
+            "temp profile directory leaked: {}",
+            profile_dir.display()
+        );
+        let trace_text = fs::read_to_string(&trace_path)?;
+        assert!(
+            trace_text.contains("[STATS] pre-ws tick"),
+            "suppressed bar [STATS] must still be written to trace: {trace_text}"
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_after_ws_attach_before_session_created_reports_no_session_error()
+    -> Result<()> {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let dir = tempfile::tempdir()?;
+        for attempt in 0..3 {
+            let args_file = dir.path().join(format!("args-{attempt}.txt"));
+            let stub = dir.path().join(format!("stub-cancel-{attempt}"));
+            fs::write(
+                &stub,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}.tmp\"\nmv \"{}.tmp\" \"{}\"\nsleep 30\n",
+                    args_file.display(),
+                    args_file.display(),
+                    args_file.display(),
+                ),
+            )?;
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755))?;
+
+            let opts = Options::parse_from(["freefall", "--bar", "--transport", "chrome"]);
+            let backend = Backend::open(&opts).await?;
+            let (_ctrl_tx, ctrl_rx) = mpsc::channel(4);
+            let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+            let cancel = CancellationToken::new();
+
+            let run_handle = tokio::spawn({
+                let opts = opts.clone();
+                let cancel = cancel.clone();
+                let stub = stub.clone();
+                async move {
+                    run_controlled_with(
+                        &opts,
+                        backend,
+                        Trace::default(),
+                        ctrl_rx,
+                        obs_tx,
+                        cancel,
+                        Some(vec![stub]),
+                    )
+                    .await
+                }
+            });
+
+            let content = timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(text) = fs::read_to_string(&args_file)
+                        && text.contains("#peer=")
+                    {
+                        return text;
+                    }
+                    sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .context("stub did not start")?;
+
+            let launch_url = content
+                .lines()
+                .find(|line| line.contains("#peer="))
+                .context("missing peer URL")?;
+            let (base_url, peer_id_str) = launch_url.split_once("#peer=").unwrap();
+            let port: u16 = base_url
+                .trim_start_matches("http://127.0.0.1:")
+                .trim_end_matches('/')
+                .parse()?;
+            let peer_id = Uuid::parse_str(peer_id_str.trim())?;
+
+            // Attach WebSocket, then immediately cancel before session.created arrives.
+            let (mut ws, resp) =
+                tokio_tungstenite::connect_async(ws_request(port, peer_id)?).await?;
+            assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+            sleep(Duration::from_millis(30)).await;
+            cancel.cancel();
+            let _ = ws.close(None).await;
+
+            timeout(Duration::from_secs(5), run_handle).await???;
+            let mut saw_disconnected = false;
+            while let Ok(ev) = obs_rx.try_recv() {
+                match ev {
+                    SessionEvent::Log(line) => {
+                        assert!(
+                            !line.contains("Session error:")
+                                && !line.contains("Connection closed before the session started"),
+                            "spurious error on cancel: {line}"
+                        );
+                    }
+                    SessionEvent::State(ConnectionState::Disconnected) => saw_disconnected = true,
+                    _ => {}
+                }
+            }
+            assert!(saw_disconnected);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn browser_clear_overlay_clears_capture_banner() -> Result<()> {
         use crate::backend::capture::ActionBanner;
