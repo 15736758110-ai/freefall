@@ -1,5 +1,8 @@
 use std::env;
 #[cfg(unix)]
+use std::ffi::OsStr;
+use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -1016,13 +1019,18 @@ pub(crate) fn default_mic_available() -> bool {
 }
 
 #[cfg(unix)]
-pub fn executable(name: &str) -> Option<PathBuf> {
-    env::split_paths(&env::var_os("PATH")?)
+fn executable_in(name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    env::split_paths(path_env?)
         .map(|dir| dir.join(name))
         .find(|path| {
             path.metadata()
                 .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         })
+}
+
+#[cfg(unix)]
+pub fn executable(name: &str) -> Option<PathBuf> {
+    executable_in(name, env::var_os("PATH").as_deref())
 }
 
 #[cfg(windows)]
@@ -1056,47 +1064,100 @@ pub fn executable(name: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg(any(windows, test))]
+const WINDOWS_BROWSER_FAMILIES: &[(&str, &[&str])] = &[
+    ("chrome", &["Google", "Chrome", "Application", "chrome.exe"]),
+    ("chromium", &["Chromium", "Application", "chromium.exe"]),
+    (
+        "msedge",
+        &["Microsoft", "Edge", "Application", "msedge.exe"],
+    ),
+];
+
+fn dedup_push(paths: &mut Vec<PathBuf>, seen: &mut Vec<PathBuf>, path: PathBuf) {
+    if !path.is_file() {
+        return;
+    }
+    let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    let duplicate = seen.iter().any(|existing| {
+        existing == &key
+            || (cfg!(windows)
+                && existing
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&key.to_string_lossy()))
+    });
+    if !duplicate {
+        seen.push(key);
+        paths.push(path);
+    }
+}
+
+#[cfg(any(windows, test))]
+fn resolve_browser_families<F>(
+    families: &[(&str, &[&str])],
+    install_roots: &[PathBuf],
+    mut find_on_path: F,
+) -> Vec<PathBuf>
+where
+    F: FnMut(&str) -> Option<PathBuf>,
+{
+    let mut paths = Vec::new();
+    let mut seen = Vec::new();
+    for &(name, rel_segments) in families {
+        // Resolve by family first so Edge on PATH never masks Chrome, while
+        // preferring a user's PATH entry over system installs within each family.
+        if let Some(found) = find_on_path(name) {
+            dedup_push(&mut paths, &mut seen, found);
+        }
+        for root in install_roots {
+            let mut candidate = root.clone();
+            for segment in rel_segments {
+                candidate.push(segment);
+            }
+            dedup_push(&mut paths, &mut seen, candidate);
+        }
+    }
+    paths
+}
+
+#[cfg(not(windows))]
+fn browser_candidates_in(path_env: Option<&OsStr>) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut seen = Vec::new();
+    for name in [
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+    ] {
+        if let Some(found) = executable_in(name, path_env) {
+            dedup_push(&mut paths, &mut seen, found);
+        }
+    }
+    paths
+}
+
 pub fn chrome() -> Option<PathBuf> {
     browser_candidates().into_iter().next()
 }
 
 pub(crate) fn browser_candidates() -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    let mut add = |path: PathBuf| {
-        if path.is_file()
-            && !paths.iter().any(|p: &PathBuf| {
-                p == &path
-                    || (cfg!(windows)
-                        && p.to_string_lossy()
-                            .eq_ignore_ascii_case(&path.to_string_lossy()))
-            })
-        {
-            paths.push(path);
-        }
-    };
     #[cfg(windows)]
-    for (name, suffix) in [
-        ("chrome.exe", r"Google\Chrome\Application\chrome.exe"),
-        ("chromium.exe", r"Chromium\Application\chromium.exe"),
-        ("msedge.exe", r"Microsoft\Edge\Application\msedge.exe"),
-    ] {
-        // Resolve by family first: an Edge entry on PATH must not mask Chrome.
-        for var in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
-            if let Some(base) = env::var_os(var).filter(|v| !v.is_empty()) {
-                add(PathBuf::from(base).join(suffix));
-            }
-        }
-        if let Some(found) = executable(name) {
-            add(found);
-        }
+    {
+        let roots: Vec<PathBuf> = ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"]
+            .into_iter()
+            .filter_map(|var| {
+                env::var_os(var)
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .collect();
+        resolve_browser_families(WINDOWS_BROWSER_FAMILIES, &roots, executable)
     }
     #[cfg(not(windows))]
-    for name in ["google-chrome", "google-chrome-stable", "chromium"] {
-        if let Some(found) = executable(name) {
-            add(found);
-        }
+    {
+        browser_candidates_in(env::var_os("PATH").as_deref())
     }
-    paths
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -1963,5 +2024,130 @@ argv = ["uname", "-sm"]
             ..ConfigFile::default()
         });
         assert!(with_cfg.close_to_tray());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_browser_candidates_deduplicate_symlinks_and_include_chromium_browser() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir()?;
+        let opt = dir.path().join("opt");
+        let bin1 = dir.path().join("bin1");
+        let bin2 = dir.path().join("bin2");
+        fs::create_dir_all(&opt)?;
+        fs::create_dir_all(&bin1)?;
+        fs::create_dir_all(&bin2)?;
+
+        let write_exec = |path: &Path| -> Result<()> {
+            fs::write(path, "#!/bin/sh\nexit 0\n")?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+            Ok(())
+        };
+
+        let real_chrome = opt.join("google-chrome");
+        write_exec(&real_chrome)?;
+        let link_chrome = bin1.join("google-chrome");
+        let link_stable = bin1.join("google-chrome-stable");
+        symlink(&real_chrome, &link_chrome)?;
+        symlink(&real_chrome, &link_stable)?;
+
+        let chromium_browser = bin2.join("chromium-browser");
+        write_exec(&chromium_browser)?;
+
+        let path_env = env::join_paths([&bin1, &bin2])?;
+        let candidates = browser_candidates_in(Some(path_env.as_os_str()));
+        assert_eq!(candidates, vec![link_chrome, chromium_browser]);
+        Ok(())
+    }
+
+    #[test]
+    fn browser_families_prefer_path_within_family_without_edge_masking_chrome() -> Result<()> {
+        // Keep extensionless lookup names so Windows PATHEXT (.cmd/.bat) continues to work.
+        assert_eq!(
+            WINDOWS_BROWSER_FAMILIES
+                .iter()
+                .map(|(name, _)| *name)
+                .collect::<Vec<_>>(),
+            vec!["chrome", "chromium", "msedge"]
+        );
+
+        let dir = tempfile::tempdir()?;
+        let program_files = dir.path().join("ProgramFiles");
+        let local_appdata = dir.path().join("LocalAppData");
+        let path_dir = dir.path().join("PathBin");
+
+        let sys_chrome = program_files
+            .join("Google")
+            .join("Chrome")
+            .join("Application")
+            .join("chrome.exe");
+        let user_chrome = local_appdata
+            .join("Google")
+            .join("Chrome")
+            .join("Application")
+            .join("chrome.exe");
+        let sys_edge = program_files
+            .join("Microsoft")
+            .join("Edge")
+            .join("Application")
+            .join("msedge.exe");
+        let path_edge = path_dir.join("msedge.cmd");
+        let path_chrome = path_dir.join("chrome.cmd");
+
+        for file in [
+            &sys_chrome,
+            &user_chrome,
+            &sys_edge,
+            &path_edge,
+            &path_chrome,
+        ] {
+            if let Some(parent) = file.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(file, b"stub")?;
+        }
+
+        let roots = vec![program_files.clone(), local_appdata.clone()];
+
+        // Edge on PATH must never mask installed Chrome.
+        let edge_only_on_path =
+            resolve_browser_families(WINDOWS_BROWSER_FAMILIES, &roots, |name| {
+                (name == "msedge").then(|| path_edge.clone())
+            });
+        assert_eq!(
+            edge_only_on_path,
+            vec![
+                sys_chrome.clone(),
+                user_chrome.clone(),
+                path_edge.clone(),
+                sys_edge.clone(),
+            ]
+        );
+
+        // Within each family, a user's PATH entry comes before system installs.
+        let chrome_and_edge_on_path =
+            resolve_browser_families(WINDOWS_BROWSER_FAMILIES, &roots, |name| match name {
+                "chrome" => Some(path_chrome.clone()),
+                "msedge" => Some(path_edge.clone()),
+                _ => None,
+            });
+        assert_eq!(
+            chrome_and_edge_on_path,
+            vec![
+                path_chrome,
+                sys_chrome.clone(),
+                user_chrome.clone(),
+                path_edge,
+                sys_edge.clone(),
+            ]
+        );
+
+        // A PATH entry pointing at the same binary as an install root is deduplicated.
+        let deduped = resolve_browser_families(WINDOWS_BROWSER_FAMILIES, &roots, |name| {
+            (name == "chrome").then(|| sys_chrome.clone())
+        });
+        assert_eq!(deduped, vec![sys_chrome, user_chrome, sys_edge]);
+        Ok(())
     }
 }

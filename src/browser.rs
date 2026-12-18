@@ -2,6 +2,7 @@
 //! an offer, and dropping that connection cancels any pending HTTP request.
 use std::{
     net::Ipv4Addr,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -27,7 +28,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
     net::TcpListener,
-    sync::{Mutex as AsyncMutex, mpsc},
+    sync::{Mutex as AsyncMutex, mpsc, oneshot},
     time::{interval, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
@@ -39,7 +40,7 @@ use crate::{
     config::ConfigFile,
     ink::Tone,
     options::{Mode, Options, browser_candidates},
-    process::{command, isolate_process_group, terminate_gracefully},
+    process::{ProcessTree, command},
     protocol::{self, Screen, Trace},
     renderer::Renderer,
     session::{self, Packet},
@@ -83,6 +84,11 @@ struct OfferSlot {
     planner: Option<protocol::PlannerClient>,
 }
 
+struct PendingPeer {
+    id: Uuid,
+    attached: oneshot::Sender<()>,
+}
+
 struct App {
     opts: Options,
     trace: Trace,
@@ -93,8 +99,7 @@ struct App {
     active: Mutex<Option<OfferSlot>>,
     stop: CancellationToken,
     finished: mpsc::Sender<Result<()>>,
-    pending_peer: Mutex<Option<Uuid>>,
-    attached: tokio::sync::Notify,
+    pending_peer: Mutex<Option<PendingPeer>>,
     port: u16,
 }
 
@@ -112,7 +117,6 @@ impl App {
             port,
             finished,
             pending_peer: Mutex::new(None),
-            attached: tokio::sync::Notify::new(),
             screen: backend.screen,
             capture: backend.capture.clone(),
             renderer: Mutex::new(backend.renderer.clone()),
@@ -320,12 +324,10 @@ async fn connection(
     lease: Lease,
     socket: WebSocket,
     mut backend: tokio::sync::OwnedMutexGuard<Backend>,
+    attached: Option<oneshot::Sender<()>>,
 ) {
-    if !app.opts.ui {
-        if !claim_peer(&app.pending_peer, lease.1) {
-            return;
-        }
-        app.attached.notify_one();
+    if let Some(attached) = attached {
+        let _ = attached.send(());
     }
     let (mut sink, stream) = socket.split();
     let mut opts = app.opts.clone();
@@ -419,9 +421,11 @@ async fn upgrade(
     ws: WebSocketUpgrade,
 ) -> Result<Response, StatusCode> {
     let id = Uuid::parse_str(&query.id).map_err(|_| StatusCode::BAD_REQUEST)?;
-    if !app.opts.ui && *app.pending_peer.lock().unwrap() != Some(id) {
-        return Err(StatusCode::GONE);
-    }
+    let attached = if !app.opts.ui {
+        Some(claim_peer(&app.pending_peer, id).ok_or(StatusCode::GONE)?)
+    } else {
+        None
+    };
     // The next upgrade can arrive before the previous socket's close frame.
     let mut backend = tokio::select! {
         biased;
@@ -443,7 +447,7 @@ async fn upgrade(
     let lease = Lease(app.clone(), id);
     Ok(ws
         .max_message_size(1024 * 1024)
-        .on_upgrade(move |socket| connection(app, lease, socket, backend)))
+        .on_upgrade(move |socket| connection(app, lease, socket, backend, attached)))
 }
 
 fn routes(app: Shared) -> Router {
@@ -464,28 +468,86 @@ fn routes(app: Shared) -> Router {
         .with_state(app)
 }
 
-// The socket and the startup timer compete for the same one-shot claim.
+// The WebSocket upgrade and the startup timer compete for the same one-shot claim.
 // A delayed launcher cannot take over the next attempt or replay a session.
-fn claim_peer(pending: &Mutex<Option<Uuid>>, id: Uuid) -> bool {
+fn claim_peer(pending: &Mutex<Option<PendingPeer>>, id: Uuid) -> Option<oneshot::Sender<()>> {
     let mut slot = pending.lock().unwrap();
-    if *slot != Some(id) {
-        return false;
+    if slot.as_ref().is_some_and(|peer| peer.id == id) {
+        slot.take().map(|peer| peer.attached)
+    } else {
+        None
     }
-    *slot = None;
-    true
 }
 
-async fn headless(app: &App, url: &str, mut finished: mpsc::Receiver<Result<()>>) -> Result<()> {
+async fn wait_interrupt(enabled: bool) -> Result<()> {
+    if enabled {
+        crate::interrupt().await
+    } else {
+        std::future::pending().await
+    }
+}
+
+const STARTUP_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+const STARTUP_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+const LAUNCHER_HANDOFF_GRACE: Duration = Duration::from_secs(3);
+
+enum StartupStep {
+    Attached,
+    UpgradeFailed,
+    TimedOut,
+    Exited(std::io::Result<std::process::ExitStatus>),
+}
+
+enum StartupOutcome {
+    Attached,
+    UpgradeFailed(String),
+    Failed(String),
+}
+
+enum StartupSelect {
+    Cancelled,
+    Interrupted(Result<()>),
+    Completed(StartupOutcome),
+}
+
+async fn headless(
+    app: &App,
+    url: &str,
+    finished: mpsc::Receiver<Result<()>>,
+    listen_interrupt: bool,
+) -> Result<()> {
+    headless_with(
+        app,
+        url,
+        finished,
+        browser_candidates(),
+        listen_interrupt,
+        STARTUP_TOTAL_TIMEOUT,
+        STARTUP_ATTEMPT_TIMEOUT,
+    )
+    .await
+}
+
+async fn headless_with(
+    app: &App,
+    url: &str,
+    mut finished: mpsc::Receiver<Result<()>>,
+    browsers: Vec<PathBuf>,
+    listen_interrupt: bool,
+    total_timeout: Duration,
+    attempt_timeout: Duration,
+) -> Result<()> {
     if app.stop.is_cancelled() {
         return Ok(());
     }
-    let browsers = browser_candidates();
     ensure!(
         !browsers.is_empty(),
         "Chrome, Chromium or Edge required for --transport chrome"
     );
-    let startup_end = tokio::time::Instant::now() + Duration::from_secs(30);
-    let mut failure = String::new();
+    let interrupt = wait_interrupt(listen_interrupt);
+    tokio::pin!(interrupt);
+    let startup_end = tokio::time::Instant::now() + total_timeout;
+    let mut failures = Vec::new();
     for chrome in browsers {
         if app.stop.is_cancelled() {
             return Ok(());
@@ -500,7 +562,11 @@ async fn headless(app: &App, url: &str, mut finished: mpsc::Receiver<Result<()>>
             .into_owned();
         println!("[Browser] Starting {name}");
         let id = Uuid::new_v4();
-        *app.pending_peer.lock().unwrap() = Some(id);
+        let (attached_tx, mut attached_rx) = oneshot::channel();
+        *app.pending_peer.lock().unwrap() = Some(PendingPeer {
+            id,
+            attached: attached_tx,
+        });
         let profile = tempfile::Builder::new()
             .prefix("freefall-chrome-")
             .tempdir()?;
@@ -517,54 +583,124 @@ async fn headless(app: &App, url: &str, mut finished: mpsc::Receiver<Result<()>>
             ])
             .arg(format!("{url}#peer={id}"))
             .env_remove("CODEX_HOME");
-        isolate_process_group(&mut cmd);
-        let mut child = match cmd.spawn() {
+        let mut child = match ProcessTree::spawn(&mut cmd) {
             Ok(child) => child,
             Err(err) => {
-                claim_peer(&app.pending_peer, id);
-                failure = format!("{name} could not start: {err}");
-                eprintln!("[Browser] {failure}");
+                let _ = claim_peer(&app.pending_peer, id);
+                let reason = format!("{name} could not start: {err}");
+                eprintln!("[Browser] {reason}");
+                failures.push(reason);
                 continue;
             }
         };
-        let end = startup_end.min(tokio::time::Instant::now() + Duration::from_secs(10));
-        let mut exited = false;
-        let startup = async {
-            tokio::select! {
-                _ = app.attached.notified() => None,
-                _ = tokio::time::sleep_until(end) => Some(format!("{name} did not attach")),
-                status = child.wait() => {
-                    exited = true;
-                    // A Windows launcher can hand off to a separate browser process.
-                    if matches!(&status, Ok(s) if s.success()) {
-                        let until = end.min(tokio::time::Instant::now() + Duration::from_secs(3));
-                        if tokio::time::timeout_at(until, app.attached.notified()).await.is_ok() {
-                            return None;
-                        }
+        let end = startup_end.min(tokio::time::Instant::now() + attempt_timeout);
+        let startup_select = {
+            let startup = async {
+                let step = tokio::select! {
+                    attached = &mut attached_rx => match attached {
+                        Ok(()) => StartupStep::Attached,
+                        Err(_) => StartupStep::UpgradeFailed,
+                    },
+                    _ = tokio::time::sleep_until(end) => StartupStep::TimedOut,
+                    status = child.wait() => StartupStep::Exited(status),
+                };
+                match step {
+                    StartupStep::Attached => StartupOutcome::Attached,
+                    StartupStep::UpgradeFailed => StartupOutcome::UpgradeFailed(format!(
+                        "{name} failed during WebSocket upgrade"
+                    )),
+                    StartupStep::TimedOut => {
+                        StartupOutcome::Failed(format!("{name} did not attach"))
                     }
-                    Some(format!("{name} exited before attaching: {status:?}"))
+                    StartupStep::Exited(Ok(status)) => {
+                        // A Windows launcher can hand off to a separate browser process.
+                        if status.success() {
+                            let until =
+                                end.min(tokio::time::Instant::now() + LAUNCHER_HANDOFF_GRACE);
+                            match tokio::time::timeout_at(until, &mut attached_rx).await {
+                                Ok(Ok(())) => return StartupOutcome::Attached,
+                                Ok(Err(_)) => {
+                                    return StartupOutcome::UpgradeFailed(format!(
+                                        "{name} failed during WebSocket upgrade"
+                                    ));
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        StartupOutcome::Failed(format!("{name} exited before attaching ({status})"))
+                    }
+                    StartupStep::Exited(Err(err)) => StartupOutcome::Failed(format!(
+                        "failed waiting for {name} before attaching: {err}"
+                    )),
                 }
+            };
+            tokio::select! {
+                biased;
+                _ = app.stop.cancelled() => StartupSelect::Cancelled,
+                signal = &mut interrupt => StartupSelect::Interrupted(signal),
+                outcome = startup => StartupSelect::Completed(outcome),
             }
         };
-        let reason = tokio::select! {
-            biased;
-            _ = app.stop.cancelled() => {
-                terminate_gracefully(&mut child, Duration::from_secs(1)).await;
+        match startup_select {
+            StartupSelect::Cancelled => {
+                let _ = claim_peer(&app.pending_peer, id);
+                app.stop.cancel();
+                child.terminate(Duration::from_secs(1)).await;
                 return Ok(());
-            },
-            signal = crate::interrupt() => {
-                terminate_gracefully(&mut child, Duration::from_secs(1)).await;
+            }
+            StartupSelect::Interrupted(signal) => {
+                let _ = claim_peer(&app.pending_peer, id);
+                app.stop.cancel();
+                child.terminate(Duration::from_secs(1)).await;
                 return signal;
-            },
-            reason = startup => reason,
-        };
-        if let Some(reason) = reason
-            && claim_peer(&app.pending_peer, id)
-        {
-            failure = reason;
-            eprintln!("[Browser] {failure}");
-            terminate_gracefully(&mut child, Duration::from_secs(1)).await;
-            continue;
+            }
+            StartupSelect::Completed(StartupOutcome::Attached) => {}
+            StartupSelect::Completed(StartupOutcome::UpgradeFailed(reason)) => {
+                eprintln!("[Browser] {reason}");
+                failures.push(reason);
+                child.terminate(Duration::from_secs(1)).await;
+                continue;
+            }
+            StartupSelect::Completed(StartupOutcome::Failed(reason)) => {
+                if claim_peer(&app.pending_peer, id).is_some() {
+                    eprintln!("[Browser] {reason}");
+                    failures.push(reason);
+                    child.terminate(Duration::from_secs(1)).await;
+                    continue;
+                }
+                // An upgrade claimed this peer just as startup timed out or exited.
+                // Wait for the in-flight upgrade to finish attaching or fail.
+                enum ClaimRace {
+                    Cancelled,
+                    Interrupted(Result<()>),
+                    Result(std::result::Result<(), oneshot::error::RecvError>),
+                }
+                let race = tokio::select! {
+                    biased;
+                    _ = app.stop.cancelled() => ClaimRace::Cancelled,
+                    signal = &mut interrupt => ClaimRace::Interrupted(signal),
+                    res = &mut attached_rx => ClaimRace::Result(res),
+                };
+                match race {
+                    ClaimRace::Cancelled => {
+                        app.stop.cancel();
+                        child.terminate(Duration::from_secs(1)).await;
+                        return Ok(());
+                    }
+                    ClaimRace::Interrupted(signal) => {
+                        app.stop.cancel();
+                        child.terminate(Duration::from_secs(1)).await;
+                        return signal;
+                    }
+                    ClaimRace::Result(Ok(())) => {}
+                    ClaimRace::Result(Err(_)) => {
+                        eprintln!("[Browser] {reason}");
+                        failures.push(reason);
+                        child.terminate(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                }
+            }
         }
         // After attachment the session owns the control channel. Do not
         // repeat a potentially billable offer on another browser.
@@ -578,18 +714,22 @@ async fn headless(app: &App, url: &str, mut finished: mpsc::Receiver<Result<()>>
         let result = tokio::select! {
             _ = app.stop.cancelled() => Ok(()),
             outcome = finished.recv() => outcome.unwrap_or_else(|| Err(anyhow::anyhow!("Browser stopped"))),
-            status = child.wait(), if !exited => match status {
+            status = child.wait(), if !child.has_exited() => match status {
                 Ok(status) => Err(anyhow::anyhow!("{name} exited with {status}")),
                 Err(error) => Err(error).context("Waiting for browser"),
             },
-            signal = crate::interrupt() => signal,
+            signal = &mut interrupt => signal,
             _ = deadline => Err(anyhow::anyhow!("Browser session timed out")),
         };
+        *app.pending_peer.lock().unwrap() = None;
         app.stop.cancel();
-        terminate_gracefully(&mut child, Duration::from_secs(3)).await;
+        child.terminate(Duration::from_secs(3)).await;
         return result;
     }
-    anyhow::bail!("No browser attached: {failure}")
+    if failures.is_empty() {
+        anyhow::bail!("No browser attached before startup timed out");
+    }
+    anyhow::bail!("No browser attached: {}", failures.join("; "))
 }
 
 pub async fn run(opts: Options, backend: Backend, trace: Trace) -> Result<()> {
@@ -605,12 +745,19 @@ pub async fn run(opts: Options, backend: Backend, trace: Trace) -> Result<()> {
         "[SERVER] freefall listening on {url} (mode={:?})",
         app.opts.mode
     );
+    let listen_interrupt = !app.opts.bar;
     let client = async {
         if app.opts.ui {
             println!("[UI] Open {url} in Chrome and click Connect to start a live session.");
-            crate::interrupt().await
+            tokio::select! {
+                _ = app.stop.cancelled() => Ok(()),
+                signal = wait_interrupt(listen_interrupt) => {
+                    app.stop.cancel();
+                    signal
+                }
+            }
         } else {
-            headless(&app, &url, outcome).await
+            headless(&app, &url, outcome, listen_interrupt).await
         }
     };
     tokio::pin!(client);
@@ -643,12 +790,283 @@ mod tests {
     fn expired_browser_cannot_claim_a_retry_or_replay_a_session() {
         let first = Uuid::new_v4();
         let next = Uuid::new_v4();
-        let slot = Mutex::new(Some(first));
-        assert!(claim_peer(&slot, first));
-        *slot.lock().unwrap() = Some(next);
-        assert!(!claim_peer(&slot, first));
-        assert!(claim_peer(&slot, next));
-        assert!(!claim_peer(&slot, next));
+        let (tx1, _rx1) = oneshot::channel();
+        let (tx2, _rx2) = oneshot::channel();
+        let slot = Mutex::new(Some(PendingPeer {
+            id: first,
+            attached: tx1,
+        }));
+        assert!(claim_peer(&slot, first).is_some());
+        *slot.lock().unwrap() = Some(PendingPeer {
+            id: next,
+            attached: tx2,
+        });
+        assert!(claim_peer(&slot, first).is_none());
+        assert!(claim_peer(&slot, next).is_some());
+        assert!(claim_peer(&slot, next).is_none());
+    }
+
+    fn ws_request(
+        port: u16,
+        id: Uuid,
+    ) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut req = format!("ws://127.0.0.1:{port}/ws?id={id}").into_client_request()?;
+        req.headers_mut()
+            .insert("Origin", format!("http://127.0.0.1:{port}").parse()?);
+        Ok(req)
+    }
+
+    async fn connect_ws_status(port: u16, id: Uuid) -> Result<StatusCode> {
+        use tokio_tungstenite::tungstenite::Error as WsError;
+        match tokio_tungstenite::connect_async(ws_request(port, id)?).await {
+            Ok((mut socket, response)) => {
+                let _ = socket.close(None).await;
+                Ok(response.status())
+            }
+            Err(WsError::Http(response)) => Ok(response.status()),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_upgrade_rejects_stale_unknown_and_concurrent_peer_claims() -> Result<()> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = listener.local_addr()?.port();
+        let opts = Options::parse_from(["freefall", "--transport", "chrome"]);
+        let backend = Backend::open(&opts).await?;
+        let (finished, mut outcome) = mpsc::channel(4);
+        let app = Arc::new(App::new(opts, backend, Trace::default(), port, finished));
+        let server = axum::serve(listener, routes(app.clone()))
+            .with_graceful_shutdown(app.stop.clone().cancelled_owned());
+        let server = tokio::spawn(async move { server.await });
+
+        // Unknown peer ID when nothing is pending returns 410 Gone.
+        assert_eq!(
+            connect_ws_status(port, Uuid::new_v4()).await?,
+            StatusCode::GONE
+        );
+
+        let id1 = Uuid::new_v4();
+        let wrong_id = Uuid::new_v4();
+        let (tx1, rx1) = oneshot::channel();
+        *app.pending_peer.lock().unwrap() = Some(PendingPeer {
+            id: id1,
+            attached: tx1,
+        });
+
+        // Wrong peer ID returns 410 Gone without consuming the pending claim.
+        assert_eq!(connect_ws_status(port, wrong_id).await?, StatusCode::GONE);
+        assert!(
+            app.pending_peer
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|p| p.id == id1)
+        );
+
+        // Hold the backend lock so the winning upgrade pauses after claiming pending_peer.
+        let backend_hold = app.backend.clone().lock_owned().await;
+        let first_req = ws_request(port, id1)?;
+        let first_upgrade =
+            tokio::spawn(async move { tokio_tungstenite::connect_async(first_req).await });
+
+        // Wait until the first upgrade atomically claims pending_peer.
+        timeout(Duration::from_secs(2), async {
+            while app.pending_peer.lock().unwrap().is_some() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .context("first upgrade did not claim pending_peer")?;
+
+        // A second concurrent upgrade for the exact same ID must immediately get 410 Gone.
+        assert_eq!(connect_ws_status(port, id1).await?, StatusCode::GONE);
+
+        // Releasing the backend lets the winning upgrade finish and notify attachment.
+        drop(backend_hold);
+        let (mut ws1, resp1) = first_upgrade.await??;
+        assert_eq!(resp1.status(), StatusCode::SWITCHING_PROTOCOLS);
+        timeout(Duration::from_secs(2), rx1)
+            .await
+            .context("attached signal timed out")??;
+        let _ = ws1.close(None).await;
+        let _ = timeout(Duration::from_secs(2), outcome.recv()).await;
+
+        // Replaying the already-used ID returns 410 Gone.
+        assert_eq!(connect_ws_status(port, id1).await?, StatusCode::GONE);
+
+        // A subsequent retry with a new ID still rejects the stale ID and accepts the new ID.
+        let id2 = Uuid::new_v4();
+        let (tx2, rx2) = oneshot::channel();
+        *app.pending_peer.lock().unwrap() = Some(PendingPeer {
+            id: id2,
+            attached: tx2,
+        });
+        assert_eq!(connect_ws_status(port, id1).await?, StatusCode::GONE);
+        let (mut ws2, resp2) = tokio_tungstenite::connect_async(ws_request(port, id2)?).await?;
+        assert_eq!(resp2.status(), StatusCode::SWITCHING_PROTOCOLS);
+        timeout(Duration::from_secs(2), rx2)
+            .await
+            .context("second attached signal timed out")??;
+        let _ = ws2.close(None).await;
+        let _ = timeout(Duration::from_secs(2), outcome.recv()).await;
+
+        app.stop.cancel();
+        server.await??;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn headless_retries_after_candidate_failure_and_cleans_up_process_tree() -> Result<()> {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let dir = tempfile::tempdir()?;
+        let write_script = |name: &str, body: &str| -> Result<PathBuf> {
+            let path = dir.path().join(name);
+            fs::write(&path, body)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+            Ok(path)
+        };
+
+        let failing_stub = write_script("stub-fail", "#!/bin/sh\nexit 42\n")?;
+        let args_file = dir.path().join("args.txt");
+        let child_pid_file = dir.path().join("grandchild.pid");
+        let attach_stub = write_script(
+            "stub-attach",
+            &format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > \"{}\"\nprintf '%s\\n' \"$@\" > \"{}.tmp\"\nmv \"{}.tmp\" \"{}\"\nwait\n",
+                child_pid_file.display(),
+                args_file.display(),
+                args_file.display(),
+                args_file.display(),
+            ),
+        )?;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = listener.local_addr()?.port();
+        let url = format!("http://127.0.0.1:{port}/");
+        let opts = Options::parse_from(["freefall", "--transport", "chrome"]);
+        let backend = Backend::open(&opts).await?;
+        let (finished, outcome) = mpsc::channel(1);
+        let app = Arc::new(App::new(opts, backend, Trace::default(), port, finished));
+        let server = axum::serve(listener, routes(app.clone()))
+            .with_graceful_shutdown(app.stop.clone().cancelled_owned());
+        let server = tokio::spawn(async move { server.await });
+
+        let app_for_client = app.clone();
+        let args_path = args_file.clone();
+        let peer_driver = tokio::spawn(async move {
+            let content = timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Ok(text) = fs::read_to_string(&args_path)
+                        && text.contains("#peer=")
+                    {
+                        return text;
+                    }
+                    sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .context("second browser stub was not started")?;
+
+            let profile_dir = content
+                .lines()
+                .find_map(|line| line.strip_prefix("--user-data-dir="))
+                .map(PathBuf::from)
+                .context("missing --user-data-dir argument")?;
+            let peer_id = content
+                .lines()
+                .find_map(|line| line.split_once("#peer=").map(|(_, id)| id.trim()))
+                .context("missing #peer= argument")?;
+            let peer_id = Uuid::parse_str(peer_id)?;
+            let (mut socket, resp) =
+                tokio_tungstenite::connect_async(ws_request(port, peer_id)?).await?;
+            assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+            // Give headless() a moment to observe attachment, then stop cleanly.
+            sleep(Duration::from_millis(50)).await;
+            app_for_client.stop.cancel();
+            let _ = socket.close(None).await;
+            Ok::<PathBuf, anyhow::Error>(profile_dir)
+        });
+
+        let result = headless_with(
+            &app,
+            &url,
+            outcome,
+            vec![failing_stub, attach_stub],
+            false,
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+        )
+        .await;
+        result?;
+
+        let profile_dir = peer_driver.await??;
+        assert!(
+            !profile_dir.exists(),
+            "temp profile directory leaked: {}",
+            profile_dir.display()
+        );
+
+        let grandchild_pid: i32 = fs::read_to_string(&child_pid_file)?.trim().parse()?;
+        let pid =
+            rustix::process::Pid::from_raw(grandchild_pid).context("invalid grandchild pid")?;
+        assert!(
+            matches!(
+                rustix::process::test_kill_process(pid),
+                Err(rustix::io::Errno::SRCH)
+            ),
+            "grandchild process {grandchild_pid} survived process-group termination"
+        );
+
+        server.await??;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn headless_aggregates_candidate_failures_cleanly() -> Result<()> {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let dir = tempfile::tempdir()?;
+        let write_script = |name: &str, code: i32| -> Result<PathBuf> {
+            let path = dir.path().join(name);
+            fs::write(&path, format!("#!/bin/sh\nexit {code}\n"))?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+            Ok(path)
+        };
+
+        let first = write_script("stub-first", 17)?;
+        let second = write_script("stub-second", 23)?;
+
+        let opts = Options::parse_from(["freefall", "--transport", "chrome"]);
+        let backend = Backend::open(&opts).await?;
+        let (finished, outcome) = mpsc::channel(1);
+        let app = App::new(opts, backend, Trace::default(), 0, finished);
+
+        let err = headless_with(
+            &app,
+            "http://127.0.0.1:0/",
+            outcome,
+            vec![first, second],
+            false,
+            Duration::from_secs(10),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert!(err.contains("stub-first"), "{err}");
+        assert!(err.contains("stub-second"), "{err}");
+        assert!(err.contains("17"), "{err}");
+        assert!(err.contains("23"), "{err}");
+        assert!(!err.contains("ExitStatus("), "{err}");
+        assert!(!err.contains("unix_wait_status"), "{err}");
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
