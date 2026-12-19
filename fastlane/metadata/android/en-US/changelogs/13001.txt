@@ -1,0 +1,3 @@
+* Improved: Clarified missing-credential errors so they lead with Freefall's built-in ChatGPT sign-in (`freefall --login` / in-bar **Sign in**) and note that the `codex` CLI is not required.
+* Improved: Added a pre-flight CLI auth check before spawning media workers that fails fast when non-interactive and offers an interactive `Sign in with ChatGPT now? [Y/n]` prompt on terminals.
+* ...see CHANGELOG.md for the rest.

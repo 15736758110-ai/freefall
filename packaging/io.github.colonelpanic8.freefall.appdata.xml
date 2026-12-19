@@ -37,6 +37,11 @@
     <category>Utility</category>
   </categories>
   <releases>
+    <release version="0.13.1" date="2026-12-18">
+      <description>
+        <p>Clarified missing-credential errors and diagnostics so users know ChatGPT sign-in is built in without needing the Codex CLI, added a pre-flight CLI auth check that offers an interactive sign-in prompt on terminals, and marked codex as optional in --probe / --doctor output.</p>
+      </description>
+    </release>
     <release version="0.13.0" date="2026-12-18">
       <description>
         <p>Added in-app and CLI auto-updating with SHA-256 verification against GitHub Releases (supporting silent in-place upgrades and automatic relaunch for the Windows Inno Setup installer and Linux AppImage), plus optional launch-at-sign-in in the Windows installer and clipboard paste support in the Windows control bar.</p>

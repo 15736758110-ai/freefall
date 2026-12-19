@@ -2,6 +2,13 @@
 
 All notable changes to Freefall are documented in this file.
 
+## [0.13.1]
+
+### Improved
+- Clarified missing-credential errors so they lead with Freefall's built-in ChatGPT sign-in (`freefall --login` / in-bar **Sign in**) and note that the `codex` CLI is not required.
+- Added a pre-flight CLI auth check before spawning media workers that fails fast when non-interactive and offers an interactive `Sign in with ChatGPT now? [Y/n]` prompt on terminals.
+- Marked `codex` as optional (`(not installed; optional — use \`freefall --login\`)`) in `--probe` / `--doctor` tool diagnostics.
+
 ## [0.13.0]
 
 ### Added
