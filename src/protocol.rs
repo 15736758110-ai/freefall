@@ -683,6 +683,14 @@ async fn probe_endpoint(
     }
 }
 
+fn missing_tool_label(tool: &str) -> &'static str {
+    if tool == "codex" {
+        "(not installed; optional — use `freefall --login`)"
+    } else {
+        "(missing)"
+    }
+}
+
 #[cfg(not(windows))]
 fn missing_tool_severity(compositor: Compositor, tool: &str) -> ProbeSeverity {
     match (compositor, tool) {
@@ -964,7 +972,8 @@ pub(crate) async fn probe_report_for(
                 let sev = missing_tool_severity(compositor, tool);
                 #[cfg(windows)]
                 let sev = ProbeSeverity::Info;
-                ("(missing)".into(), sev)
+                let missing = missing_tool_label(tool);
+                (missing.into(), sev)
             }
         };
         tool_checks.push(ProbeCheck::new(*tool, value, severity));
@@ -1033,15 +1042,9 @@ pub(crate) async fn probe_report_for(
         }
         Err(e) => {
             let hint = if let Some(profile) = accounts.and_then(|a| a.current.as_ref()) {
-                format!(
-                    "Sign in to '{}' under Settings → Account or use freefall --login --account NAME.",
-                    profile.name
-                )
+                auth::profile_sign_in_hint(&profile.name)
             } else {
-                format!(
-                    "Click Sign in, run `freefall --login` or `codex login`, or set {}.",
-                    auth::ENV_ACCESS_TOKEN
-                )
+                auth::default_sign_in_hint()
             };
             let msg = format!("{e:#}");
             let reason = msg
@@ -1943,5 +1946,14 @@ mod tests {
             missing_tool_severity(Compositor::GnomeWayland, "hyprctl"),
             ProbeSeverity::Info
         );
+    }
+
+    #[test]
+    fn missing_tool_label_marks_codex_optional() {
+        let codex = missing_tool_label("codex");
+        assert!(codex.contains("optional"), "{codex}");
+        assert!(codex.contains("freefall --login"), "{codex}");
+        assert_eq!(missing_tool_label("chrome"), "(missing)");
+        assert_eq!(missing_tool_label("adb"), "(missing)");
     }
 }

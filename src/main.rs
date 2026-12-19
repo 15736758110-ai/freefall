@@ -8,7 +8,7 @@ use freefall::{
 };
 #[allow(unused_imports)]
 use freefall::{eprint, eprintln, print, println};
-use std::process::ExitCode;
+use std::{io::IsTerminal, process::ExitCode};
 
 async fn run_async(opts: Options) -> Result<()> {
     if opts.login {
@@ -29,14 +29,21 @@ async fn run_async(opts: Options) -> Result<()> {
     if opts.demo {
         return freefall::demo::run(&opts).await;
     }
+    let interactive_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     if opts.wake_word_enabled() {
+        auth::ensure_cli_auth(&opts.accounts, interactive_tty).await?;
         return freefall::wake::run_headless(opts).await;
     }
     let trace = Trace::open(opts.trace.as_deref())?;
     let backend = Backend::open(&opts).await?;
     match opts.transport() {
         Transport::Rust => freefall::native::run(&opts, backend, trace).await,
-        Transport::Chrome => freefall::browser::run(opts, backend, trace).await,
+        Transport::Chrome => {
+            if interactive_tty {
+                auth::ensure_cli_auth(&opts.accounts, true).await?;
+            }
+            freefall::browser::run(opts, backend, trace).await
+        }
     }
 }
 

@@ -2,7 +2,7 @@
 //! Codex fallback credential resolution, and secret redaction.
 use std::{
     env, fmt, fs,
-    io::Write,
+    io::{self, BufRead, Write},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, Mutex, OnceLock},
@@ -758,6 +758,18 @@ fn parse_auth_json_with_summary(
     Ok((creds, summary))
 }
 
+pub(crate) fn default_sign_in_hint() -> String {
+    format!(
+        "Run `freefall --login` (or click Sign in in `freefall --bar`) to sign in with ChatGPT — Codex CLI is not required. You can also reuse `codex login` or set {ENV_ACCESS_TOKEN}."
+    )
+}
+
+pub(crate) fn profile_sign_in_hint(name: &str) -> String {
+    format!(
+        "Sign in to '{name}' under Settings → Account or run `freefall --login --account {name}`."
+    )
+}
+
 /// Named profiles only use their own native OAuth credentials.
 /// The Default profile uses the original credential order.
 /// 1. `FREEFALL_ACCESS_TOKEN` (with optional `FREEFALL_ACCOUNT_ID`)
@@ -834,36 +846,48 @@ async fn resolve_with(env: &ResolveEnv) -> Result<Credentials> {
     }
     if let Some(p) = &env.profile {
         bail!(
-            "Account '{}' is signed out. Sign in to this profile in Settings → Account.",
-            p.name
+            "Account '{}' is signed out. {}",
+            p.name,
+            profile_sign_in_hint(&p.name)
         );
     }
 
     let primary_path = auth_json_path(env.codex_home.as_deref(), env.home.as_deref());
-    let file_err = match &primary_path {
+    let file_read_err = match &primary_path {
         Some(path) => match fs::read_to_string(path) {
             Ok(contents) => {
                 return parse_auth_json(&contents, path, AuthSource::AuthFile(path.clone()));
             }
-            Err(err) => format!("{}: {err}", path.display()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => Some(format!("{}: {err}", path.display())),
         },
-        None => "HOME and CODEX_HOME are unset".to_owned(),
+        None => None,
     };
 
+    let hint = default_sign_in_hint();
     if let Some(codex) = &env.codex_bin {
         match resolve_via_app_server(codex, primary_path.as_deref(), env.app_server_timeout).await {
             Ok(creds) => return Ok(creds),
             Err(app_err) => {
+                if let Some(file_err) = file_read_err {
+                    bail!(
+                        "Not signed in to Freefall (optional Codex fallback failed: {file_err}; codex app-server: {app_err:#}). {hint}"
+                    );
+                }
                 bail!(
-                    "Cannot load credentials ({file_err}; codex app-server fallback failed: {app_err:#}). Click Sign in, run `freefall --login` or `codex login`, or set {ENV_ACCESS_TOKEN}."
+                    "Not signed in to Freefall (optional codex app-server fallback failed: {app_err:#}). {hint}"
                 );
             }
         }
     }
 
-    bail!(
-        "Cannot open Codex auth.json ({file_err}) and `codex` was not found on PATH. Click Sign in, run `freefall --login` or `codex login`, or set {ENV_ACCESS_TOKEN}."
-    )
+    if let Some(file_err) = file_read_err {
+        bail!(
+            "Not signed in to Freefall (could not read optional Codex auth.json: {file_err}). {hint}"
+        );
+    }
+
+    bail!("Not signed in to Freefall. {hint}")
 }
 
 async fn inspect_status_with(env: &ResolveEnv) -> AuthStatus {
@@ -2003,6 +2027,116 @@ pub async fn login_for(accounts: &Accounts) -> Result<()> {
     Ok(())
 }
 
+fn parse_yes_no_default_yes(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes")
+}
+
+async fn read_prompt_line() -> Result<Option<String>> {
+    // A blocking Tokio stdin read would hold runtime shutdown open on SIGINT.
+    let (tx, rx) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("auth-prompt".into())
+        .spawn(move || {
+            let mut line = String::new();
+            let res = io::stdin().lock().read_line(&mut line).map(|n| (n, line));
+            let _ = tx.send(res);
+        })?;
+    tokio::select! {
+        biased;
+        signal = crate::interrupt() => {
+            signal?;
+            bail!("Sign-in canceled");
+        }
+        res = rx => match res {
+            Ok(Ok((0, _))) => Ok(None),
+            Ok(Ok((_, line))) => Ok(Some(line)),
+            Ok(Err(err)) => Err(err).context("Reading sign-in confirmation"),
+            Err(_) => Ok(None),
+        },
+    }
+}
+
+async fn ensure_cli_auth_with<PromptFn, PromptFut, LoginFn, LoginFut>(
+    env: &ResolveEnv,
+    accounts: &Accounts,
+    allow_prompt: bool,
+    prompt_user: PromptFn,
+    run_login: LoginFn,
+) -> Result<()>
+where
+    PromptFn: FnOnce(&str, &str) -> PromptFut,
+    PromptFut: std::future::Future<Output = Result<bool>>,
+    LoginFn: FnOnce() -> LoginFut,
+    LoginFut: std::future::Future<Output = Result<()>>,
+{
+    let err = match resolve_with(env).await {
+        Ok(_) => return Ok(()),
+        Err(err) => err,
+    };
+
+    // If FREEFALL_ACCESS_TOKEN is explicitly set for the Default profile,
+    // signing in natively would still be overridden by the environment variable.
+    if !allow_prompt || (env.profile.is_none() && env.access_token.is_some()) {
+        return Err(err);
+    }
+
+    let (notice, prompt) = if let Some(profile) = &accounts.current {
+        let msg = format!("{err:#}");
+        let notice = if msg.starts_with(&format!("Account '{}' is signed out.", profile.name)) {
+            format!("Account '{}' is not signed in.", profile.name)
+        } else {
+            msg
+        };
+        (
+            notice,
+            format!("Sign in to '{}' with ChatGPT now? [Y/n] ", profile.name),
+        )
+    } else {
+        let msg = format!("{err:#}");
+        let notice = if msg.starts_with("Not signed in to Freefall") {
+            "Not signed in to Freefall (ChatGPT sign-in is built in — Codex CLI is not required)."
+                .to_owned()
+        } else {
+            msg
+        };
+        (notice, "Sign in with ChatGPT now? [Y/n] ".to_owned())
+    };
+
+    if prompt_user(&notice, &prompt).await? {
+        run_login().await
+    } else {
+        Err(err)
+    }
+}
+
+/// Verify credentials before starting a CLI session. When `allow_prompt` is true
+/// (interactive terminal), offer to run the built-in ChatGPT OAuth sign-in flow
+/// immediately so users do not need the `codex` CLI or a separate setup step.
+pub async fn ensure_cli_auth(accounts: &Accounts, allow_prompt: bool) -> Result<()> {
+    let env = ResolveEnv::from_process(accounts);
+    ensure_cli_auth_with(
+        &env,
+        accounts,
+        allow_prompt,
+        |notice, prompt| {
+            let notice = notice.to_owned();
+            let prompt = prompt.to_owned();
+            async move {
+                println!("{notice}");
+                print!("{prompt}");
+                let _ = io::stdout().flush();
+                match read_prompt_line().await? {
+                    Some(line) => Ok(parse_yes_no_default_yes(&line)),
+                    None => Ok(false),
+                }
+            }
+        },
+        || login_for(accounts),
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2299,6 +2433,9 @@ done
         .await
         .unwrap_err();
         let msg = err.to_string();
+        assert!(msg.starts_with("Not signed in to Freefall."), "{msg}");
+        assert!(msg.contains("Codex CLI is not required"), "{msg}");
+        assert!(!msg.contains("Cannot open Codex auth.json"), "{msg}");
         assert!(msg.contains("freefall --login"), "{msg}");
         assert!(msg.contains("codex login"), "{msg}");
         assert!(msg.contains(ENV_ACCESS_TOKEN), "{msg}");
@@ -3087,6 +3224,146 @@ done
             }
             other => panic!("expected Env SignedIn, got {other:?}"),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_yes_no_default_yes_handles_common_inputs() {
+        assert!(parse_yes_no_default_yes(""));
+        assert!(parse_yes_no_default_yes("   \n"));
+        assert!(parse_yes_no_default_yes("y"));
+        assert!(parse_yes_no_default_yes("Y"));
+        assert!(parse_yes_no_default_yes("yes"));
+        assert!(parse_yes_no_default_yes(" YES \n"));
+        assert!(!parse_yes_no_default_yes("n"));
+        assert!(!parse_yes_no_default_yes("no"));
+        assert!(!parse_yes_no_default_yes("maybe"));
+    }
+
+    #[tokio::test]
+    async fn ensure_cli_auth_handles_signed_in_prompt_and_non_interactive_flows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let accounts = Accounts::default();
+
+        // Already signed in: neither prompt nor login should run.
+        let signed_in_env = ResolveEnv {
+            access_token: Some("valid-token".into()),
+            ..base_env()
+        };
+        let prompted = Arc::new(AtomicUsize::new(0));
+        let logged_in = Arc::new(AtomicUsize::new(0));
+        let p = prompted.clone();
+        let l = logged_in.clone();
+        ensure_cli_auth_with(
+            &signed_in_env,
+            &accounts,
+            true,
+            move |_, _| async move {
+                p.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            },
+            move || async move {
+                l.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await?;
+        assert_eq!(prompted.load(Ordering::SeqCst), 0);
+        assert_eq!(logged_in.load(Ordering::SeqCst), 0);
+
+        let signed_out_env = ResolveEnv {
+            freefall_auth_path: Some(dir.path().join("missing-ff.json")),
+            codex_home: Some(dir.path().join("missing-codex")),
+            ..base_env()
+        };
+
+        // Non-interactive: fails fast without prompting.
+        let p = prompted.clone();
+        let l = logged_in.clone();
+        let err = ensure_cli_auth_with(
+            &signed_out_env,
+            &accounts,
+            false,
+            move |_, _| async move {
+                p.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            },
+            move || async move {
+                l.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("freefall --login"), "{err:#}");
+        assert_eq!(prompted.load(Ordering::SeqCst), 0);
+        assert_eq!(logged_in.load(Ordering::SeqCst), 0);
+
+        // Interactive & accepted: prompts with clear notice and runs login.
+        let p = prompted.clone();
+        let l = logged_in.clone();
+        ensure_cli_auth_with(
+            &signed_out_env,
+            &accounts,
+            true,
+            move |notice, prompt| {
+                assert!(notice.contains("Codex CLI is not required"), "{notice}");
+                assert!(prompt.contains("[Y/n]"), "{prompt}");
+                async move {
+                    p.fetch_add(1, Ordering::SeqCst);
+                    Ok(true)
+                }
+            },
+            move || async move {
+                l.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await?;
+        assert_eq!(prompted.load(Ordering::SeqCst), 1);
+        assert_eq!(logged_in.load(Ordering::SeqCst), 1);
+
+        // Interactive & declined: does not run login and returns original error.
+        let l = logged_in.clone();
+        let err = ensure_cli_auth_with(
+            &signed_out_env,
+            &accounts,
+            true,
+            |_, _| async { Ok(false) },
+            move || async move {
+                l.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("Not signed in to Freefall"),
+            "{err:#}"
+        );
+        assert_eq!(logged_in.load(Ordering::SeqCst), 1);
+
+        // Empty FREEFALL_ACCESS_TOKEN set: fails directly without prompting.
+        let empty_env = ResolveEnv {
+            access_token: Some("   ".into()),
+            ..base_env()
+        };
+        let p = prompted.clone();
+        let err = ensure_cli_auth_with(
+            &empty_env,
+            &accounts,
+            true,
+            move |_, _| async move {
+                p.fetch_add(1, Ordering::SeqCst);
+                Ok(true)
+            },
+            || async { Ok(()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains(ENV_ACCESS_TOKEN), "{err:#}");
+        assert_eq!(prompted.load(Ordering::SeqCst), 1);
+
         Ok(())
     }
 }

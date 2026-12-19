@@ -34,6 +34,25 @@ fn missing_display_fails_before_auth_or_signaling() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn missing_auth_fails_fast_with_freefall_login_hint() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let trace = dir.path().join("trace.jsonl");
+    let output = Command::new(env!("CARGO_BIN_EXE_freefall"))
+        .args(["--mode", "sandbox", "--trace"])
+        .arg(&trace)
+        .env_clear()
+        .env("HOME", dir.path())
+        .output()?;
+    assert!(!output.status.success());
+    let message = String::from_utf8(output.stderr)?;
+    assert!(message.contains("Not signed in to Freefall"), "{message}");
+    assert!(message.contains("Codex CLI is not required"), "{message}");
+    assert!(message.contains("freefall --login"), "{message}");
+    assert!(fs::read_to_string(trace)?.is_empty());
+    Ok(())
+}
+
 fn isolated(test: &str, fixture: impl Future<Output = Result<()>>) -> Result<()> {
     isolated_on(test, "HYPRLAND_INSTANCE_SIGNATURE", fixture)
 }

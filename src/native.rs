@@ -1,5 +1,6 @@
 //! The WebRTC child sees audio settings, SDP, frames and events only.
 use std::{
+    io::IsTerminal,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -181,16 +182,19 @@ async fn drain(worker: &mut Worker, trace: &Trace) -> Result<()> {
 
 pub async fn run(opts: &Options, mut backend: Backend, trace: Trace) -> Result<()> {
     let limit = opts.limit().context("Missing session timeout")?;
-    let deadline = tokio::time::Instant::now() + limit;
+    let capture_deadline = tokio::time::Instant::now() + limit;
     if opts.mode != Mode::Sandbox {
         tokio::select! {
             signal = crate::interrupt() => return signal,
-            frame = tokio::time::timeout_at(deadline, backend.capture.frame(FrameEncoding::NativeRaw)) => {
+            frame = tokio::time::timeout_at(capture_deadline, backend.capture.frame(FrameEncoding::NativeRaw)) => {
                 frame.context("Timed out checking screen capture")?
                     .context("Cannot capture the screen before connecting")?;
             }
         }
     }
+    let interactive_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    crate::auth::ensure_cli_auth(&opts.accounts, interactive_tty).await?;
+    let deadline = tokio::time::Instant::now() + limit;
     let mut worker = Worker::start("freefall-rtc", [])?;
     let ice = Arc::new(Mutex::new(IceTracker::default()));
     let (session, events, peer) = session::pair(opts, &trace, &backend.capture);
