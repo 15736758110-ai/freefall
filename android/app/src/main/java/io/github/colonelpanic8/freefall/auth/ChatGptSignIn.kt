@@ -33,10 +33,10 @@ class ChatGptSignIn(
             try {
                 login.requestCode()
             } catch (error: IllegalStateException) {
-                mutable.value = SignInState.Failed(error.message ?: "ChatGPT sign-in failed.")
+                mutable.value = SignInState.Failed(error.message ?: "ChatGPT 登录失败。")
                 return false
             } catch (_: IOException) {
-                mutable.value = SignInState.Failed("ChatGPT sign-in could not reach the network.")
+                mutable.value = SignInState.Failed("ChatGPT 登录无法连接网络。")
                 return false
             }
         mutable.value = SignInState.Waiting(code.userCode, code.verificationUrl)
@@ -45,10 +45,10 @@ class ChatGptSignIn(
             mutable.value = SignInState.Idle
             true
         } catch (error: IllegalStateException) {
-            mutable.value = SignInState.Failed(error.message ?: "ChatGPT sign-in failed.")
+            mutable.value = SignInState.Failed(error.message ?: "ChatGPT 登录失败。")
             false
         } catch (_: IOException) {
-            mutable.value = SignInState.Failed("ChatGPT sign-in could not reach the network.")
+            mutable.value = SignInState.Failed("ChatGPT 登录无法连接网络。")
             false
         }
     }

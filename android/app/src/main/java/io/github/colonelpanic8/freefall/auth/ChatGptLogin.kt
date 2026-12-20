@@ -73,14 +73,14 @@ class ChatGptLogin(
         val body = buildJsonObject { put("client_id", ChatGpt.CLIENT_ID) }
         val response =
             postJson("$issuer/api/accounts/deviceauth/usercode", body) { code, text ->
-                check(code != 404) { "This account cannot sign in by device code." }
+                check(code != 404) { "此账户无法通过设备码登录。" }
                 error(authErrorMessage(code, text))
             }
         val interval = (response.str("interval")?.trim()?.toLongOrNull() ?: 5L).coerceIn(1L, 60L)
         return ChatGptDeviceCode(
-            userCode = requireNotNull(response.str("user_code")) { "The account returned no sign-in code." },
+            userCode = requireNotNull(response.str("user_code")) { "账户未返回登录码。" },
             verificationUrl = "$issuer/codex/device",
-            deviceAuthId = requireNotNull(response.str("device_auth_id")) { "The account returned no sign-in code." },
+            deviceAuthId = requireNotNull(response.str("device_auth_id")) { "账户未返回登录码。" },
             pollSeconds = interval,
         )
     }
@@ -115,7 +115,7 @@ class ChatGptLogin(
             delay(code.pollSeconds * 1000)
         }
         unreachable?.takeUnless { reached }?.let { throw it }
-        error("That sign-in code expired before it was approved.")
+        error("登录码在批准前已过期。")
     }
 
     private suspend fun exchange(granted: JsonObject): ChatGptTokens {
@@ -156,7 +156,7 @@ class ChatGptLogin(
     ): ChatGptTokens {
         val idToken = response.str("id_token") ?: previous?.idToken
         val accessToken = response.str("access_token") ?: previous?.accessToken
-        check(idToken != null && accessToken != null) { "The account returned no usable tokens." }
+        check(idToken != null && accessToken != null) { "账户未返回可用令牌。" }
         val claims = chatGptClaims(idToken)
         return ChatGptTokens(
             idToken = idToken,
@@ -192,7 +192,7 @@ class ChatGptLogin(
                 val text = response.body.string()
                 if (!response.isSuccessful) return@awaitResponse onFailure(response.code, text)
                 runCatching { json.parseToJsonElement(text).jsonObject }
-                    .getOrElse { error("The account returned an unreadable sign-in response.") }
+                    .getOrElse { error("账户返回的登录响应无法读取。") }
             }
         }
 

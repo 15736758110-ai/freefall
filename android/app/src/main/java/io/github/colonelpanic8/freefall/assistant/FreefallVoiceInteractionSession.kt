@@ -158,7 +158,7 @@ internal class AssistantCard(
             }
         val body =
             TextView(context).apply {
-                text = "Starting Freefall…"
+                text = "正在启动 Freefall…"
                 setTextColor(Color.rgb(196, 204, 214))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                 maxLines = 4
@@ -204,22 +204,22 @@ internal class AssistantCard(
             }
 
         val interrupt =
-            pillButton("Interrupt", Color.rgb(59, 130, 246), Color.WHITE) {
+            pillButton("打断", Color.rgb(59, 130, 246), Color.WHITE) {
                 controller.interruptCurrentOutput()
             }.apply {
                 visibility = View.GONE
             }
         val mute =
-            pillButton("Mute", Color.rgb(42, 48, 58), Color.WHITE) {
+            pillButton("静音", Color.rgb(42, 48, 58), Color.WHITE) {
                 controller.toggleMute()
             }
         val end =
-            pillButton("End", Color.rgb(198, 54, 62), Color.WHITE) {
+            pillButton("结束", Color.rgb(198, 54, 62), Color.WHITE) {
                 controller.endSession()
                 hide()
             }
         val close =
-            pillButton("Hide", Color.rgb(42, 48, 58), Color.rgb(212, 220, 230)) {
+            pillButton("隐藏", Color.rgb(42, 48, 58), Color.rgb(212, 220, 230)) {
                 hide()
             }
 
@@ -334,33 +334,33 @@ internal class AssistantCard(
         }
         val suffix =
             when {
-                state.assistantMode -> " · Voice assistant"
-                state.virtualDisplay -> " · Virtual display"
+                state.assistantMode -> " · 语音助手"
+                state.virtualDisplay -> " · 虚拟显示"
                 else -> ""
             }
         titleView?.text =
             when {
-                !state.active -> "Freefall stopped"
-                state.phase == SessionPhase.CONNECTING -> "Connecting$suffix"
-                state.speaking -> "Speaking$suffix"
-                state.phase == SessionPhase.ACTING -> "Acting$suffix"
-                state.micIssue != null -> "Microphone unavailable"
-                state.phase == SessionPhase.THINKING -> "Thinking$suffix"
-                state.micMuted -> "Mic muted$suffix"
-                else -> "Listening$suffix"
+                !state.active -> "Freefall 已停止"
+                state.phase == SessionPhase.CONNECTING -> "连接中$suffix"
+                state.speaking -> "说话中$suffix"
+                state.phase == SessionPhase.ACTING -> "操作中$suffix"
+                state.micIssue != null -> "麦克风不可用"
+                state.phase == SessionPhase.THINKING -> "思考中$suffix"
+                state.micMuted -> "麦克风已静音$suffix"
+                else -> "聆听中$suffix"
             }
         bodyView?.text =
             when {
-                !state.active -> state.errorBanner ?: state.latestReply ?: state.lastResult?.summary ?: "Session ended."
+                !state.active -> state.errorBanner ?: state.latestReply ?: state.lastResult?.summary ?: "会话已结束。"
                 state.micIssue != null -> state.micIssue
                 state.phase == SessionPhase.CONNECTING -> state.statusLine
                 !state.latestReply.isNullOrBlank() -> state.latestReply
                 state.statusLine.isNotBlank() -> state.statusLine
-                else -> "Speak a request for Freefall."
+                else -> "对 Freefall 说出你的指令。"
             }
         interruptButton?.visibility = if (state.canInterrupt) View.VISIBLE else View.GONE
         muteButton?.visibility = if (state.active) View.VISIBLE else View.GONE
-        muteButton?.text = if (state.micMuted) "Unmute" else "Mute"
+        muteButton?.text = if (state.micMuted) "取消静音" else "静音"
         endButton?.visibility = if (state.active) View.VISIBLE else View.GONE
     }
 

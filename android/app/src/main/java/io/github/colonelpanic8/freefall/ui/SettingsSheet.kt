@@ -74,7 +74,7 @@ internal fun Context.openOverlayPermissionSettings() {
     try {
         startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, "package:$packageName".toUri()))
     } catch (_: ActivityNotFoundException) {
-        Toast.makeText(this, "Allow Freefall to display over other apps in Android settings.", Toast.LENGTH_LONG).show()
+        Toast.makeText(this, "请在安卓设置中允许 Freefall 显示在其他应用上层。", Toast.LENGTH_LONG).show()
     }
 }
 
@@ -85,7 +85,7 @@ internal fun Context.openAssistantSettings() {
         try {
             startActivity(Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS))
         } catch (_: ActivityNotFoundException) {
-            Toast.makeText(this, "Open Android Settings → Apps → Default apps → Digital assistant app.", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "打开安卓设置 → 应用 → 默认应用 → 数字助手应用。", Toast.LENGTH_LONG).show()
         }
     }
 }
@@ -94,7 +94,7 @@ internal fun Context.openNotificationListenerSettings() {
     try {
         startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
     } catch (_: ActivityNotFoundException) {
-        Toast.makeText(this, "Open Android Settings → Notifications → Notification read, reply & control.", Toast.LENGTH_LONG).show()
+        Toast.makeText(this, "打开安卓设置 → 通知 → 通知读取、回复与控制。", Toast.LENGTH_LONG).show()
     }
 }
 
@@ -105,7 +105,7 @@ internal fun Context.openBatteryOptimizationSettings() {
         try {
             startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:$packageName".toUri()))
         } catch (_: ActivityNotFoundException) {
-            Toast.makeText(this, "Set Freefall battery usage to Unrestricted in Android Settings.", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "请在安卓设置中将 Freefall 电池用量设为“不受限制”。", Toast.LENGTH_LONG).show()
         }
     }
 }
@@ -200,12 +200,12 @@ internal fun SettingsSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text("Settings", style = MaterialTheme.typography.titleLarge)
-                TextButton(onClick = onDismiss) { Text("Done") }
+                Text("设置", style = MaterialTheme.typography.titleLarge)
+                TextButton(onClick = onDismiss) { Text("完成") }
             }
 
             // 1. Reasoning effort
-            SectionLabel("REASONING EFFORT", trailing = "from the next session")
+            SectionLabel("推理强度", trailing = "从下一次会话起")
             SegmentedRow(
                 options = FreefallSettings.EFFORTS.map { it to it },
                 selected = settings.effort,
@@ -213,10 +213,10 @@ internal fun SettingsSheet(
             )
 
             // 2. Screen control
-            SectionLabel("SCREEN CONTROL")
+            SectionLabel("屏幕控制")
             val primaryBackend = settings.backends.firstOrNull() ?: "shizuku"
             SegmentedRow(
-                options = listOf("shizuku" to "Shizuku first", "portal" to "Portal first"),
+                options = listOf("shizuku" to "优先 Shizuku", "portal" to "优先 Portal"),
                 selected = primaryBackend,
                 onSelect = onPreferredRouteChange,
             )
@@ -224,9 +224,9 @@ internal fun SettingsSheet(
             if (virtualDisplaySupported) {
                 BorderedCard {
                     SettingSwitchRow(
-                        title = "Virtual display (experimental)",
+                        title = "虚拟显示（实验性）",
                         subtitle =
-                            "Run your signed-in apps on an offscreen display using Shizuku. Locked use is controlled in Voice assistant.",
+                            "通过 Shizuku 在离屏显示上运行你已登录的应用。锁屏使用在“语音助手”中控制。",
                         checked = settings.virtualDisplay,
                         onCheckedChange = onVirtualDisplayChange,
                     )
@@ -234,13 +234,13 @@ internal fun SettingsSheet(
             }
 
             // 2b. Voice Assistant (dedicated sub-page)
-            SectionLabel("VOICE ASSISTANT")
+            SectionLabel("语音助手")
             val assistantSummary =
                 buildList {
-                    if (virtualDisplaySupported && settings.assistantHandsFree) add("Hands-free virtual display")
-                    if (settings.allowLockedAssistant) add("Allowed while locked")
-                    if (canReadNotifications && settings.shareNotificationSummary) add("Notification summaries on")
-                    if (isEmpty()) add("Gesture and speech settings")
+                    if (virtualDisplaySupported && settings.assistantHandsFree) add("免手操作虚拟显示")
+                    if (settings.allowLockedAssistant) add("锁屏下允许使用")
+                    if (canReadNotifications && settings.shareNotificationSummary) add("通知摘要已开启")
+                    if (isEmpty()) add("手势与语音设置")
                 }.joinToString(" · ")
             BorderedCard(
                 modifier = Modifier.clickable { page = SettingsPage.VOICE_ASSISTANT },
@@ -251,7 +251,7 @@ internal fun SettingsSheet(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("Voice assistant", style = MaterialTheme.typography.titleMedium)
+                        Text("语音助手", style = MaterialTheme.typography.titleMedium)
                         Text(
                             assistantSummary,
                             style = MaterialTheme.typography.bodyMedium,
@@ -259,7 +259,7 @@ internal fun SettingsSheet(
                         )
                     }
                     Text(
-                        text = "Configure ›",
+                        text = "配置 ›",
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -283,21 +283,21 @@ internal fun SettingsSheet(
                                 modifier = Modifier.heightIn(min = 40.dp),
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                             ) {
-                                Text("Allow Shizuku", style = MaterialTheme.typography.labelLarge)
+                                Text("允许 Shizuku", style = MaterialTheme.typography.labelLarge)
                             }
                             OutlinedButton(
                                 onClick = onOpenShizuku,
                                 modifier = Modifier.heightIn(min = 40.dp),
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                             ) {
-                                Text("Open Shizuku", style = MaterialTheme.typography.labelLarge)
+                                Text("打开 Shizuku", style = MaterialTheme.typography.labelLarge)
                             }
                             OutlinedButton(
                                 onClick = onRestartShizuku,
                                 modifier = Modifier.heightIn(min = 40.dp),
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                             ) {
-                                Text("Restart", style = MaterialTheme.typography.labelLarge)
+                                Text("重启", style = MaterialTheme.typography.labelLarge)
                             }
                         }
                         OutlinedButton(
@@ -312,7 +312,7 @@ internal fun SettingsSheet(
                     if (showPortalEditor) {
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         Text(
-                            "Local Portal server (127.0.0.1)",
+                            "本地 Portal 服务器（127.0.0.1）",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -323,7 +323,7 @@ internal fun SettingsSheet(
                             OutlinedTextField(
                                 value = portalPortText,
                                 onValueChange = { portalPortText = it.filter(Char::isDigit).take(5) },
-                                label = { Text("Port") },
+                                label = { Text("端口") },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                 modifier = Modifier.weight(0.35f),
@@ -331,7 +331,7 @@ internal fun SettingsSheet(
                             OutlinedTextField(
                                 value = portalTokenText,
                                 onValueChange = { portalTokenText = it },
-                                label = { Text(if (settings.hasPortalToken) "Replace token" else "Bearer token") },
+                                label = { Text(if (settings.hasPortalToken) "更换令牌" else "Bearer 令牌") },
                                 singleLine = true,
                                 visualTransformation = PasswordVisualTransformation(),
                                 modifier = Modifier.weight(0.65f),
@@ -341,7 +341,7 @@ internal fun SettingsSheet(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.End,
                         ) {
-                            TextButton(onClick = onRefreshRoutes) { Text("Test") }
+                            TextButton(onClick = onRefreshRoutes) { Text("测试") }
                             Button(
                                 onClick = {
                                     val port = portalPortText.toIntOrNull()?.coerceIn(1, 65535) ?: settings.portalPort
@@ -352,7 +352,7 @@ internal fun SettingsSheet(
                                 },
                                 modifier = Modifier.heightIn(min = 40.dp),
                             ) {
-                                Text("Save Portal")
+                                Text("保存 Portal")
                             }
                         }
                     }
@@ -360,7 +360,7 @@ internal fun SettingsSheet(
             }
 
             // 3. Overlay
-            SectionLabel("SKYDIVE OVERLAY")
+            SectionLabel("Skydive 悬浮层")
             BorderedCard {
                 Column {
                     Row(
@@ -368,23 +368,23 @@ internal fun SettingsSheet(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(Modifier.weight(1f)) {
-                            Text("Display over other apps", style = MaterialTheme.typography.titleMedium)
+                            Text("显示在其他应用上层", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                if (canDrawOverlay) "Granted — drawings & HUD pill active" else "Needed for drawings and the HUD pill",
+                                if (canDrawOverlay) "已授权 — 画笔与 HUD 胶囊已启用" else "画笔与 HUD 胶囊需要此权限",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                         if (!canDrawOverlay && Build.VERSION.SDK_INT >= 26) {
-                            TextButton(onClick = { context.openOverlayPermissionSettings() }) { Text("Allow") }
+                            TextButton(onClick = { context.openOverlayPermissionSettings() }) { Text("允许") }
                         } else {
                             LeadGlyph(LeadGlyphKind.FILLED, MaterialTheme.colorScheme.primary)
                         }
                     }
                     HorizontalDivider(Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
                     SettingSwitchRow(
-                        title = "Floating HUD pill",
-                        subtitle = "Compact draggable controls over your app",
+                        title = "悬浮 HUD 胶囊",
+                        subtitle = "悬浮在应用上方、可拖动的精简控制条",
                         checked = settings.floatingPill,
                         onCheckedChange = onFloatingPillChange,
                     )
@@ -395,16 +395,16 @@ internal fun SettingsSheet(
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Column(Modifier.weight(1f)) {
-                            Text("Rest as", style = MaterialTheme.typography.titleMedium)
+                            Text("空闲时显示为", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "How the pill idles after 4 seconds",
+                                "胶囊在 4 秒无操作后的闲置样式",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
                         Box(Modifier.fillMaxWidth(0.45f)) {
                             SegmentedRow(
-                                options = listOf("BEAD" to "Bead", "PILL" to "Pill"),
+                                options = listOf("BEAD" to "圆珠", "PILL" to "胶囊"),
                                 selected = settings.restMode.name,
                                 onSelect = { onRestModeChange(OverlayRestMode.valueOf(it)) },
                             )
@@ -412,22 +412,22 @@ internal fun SettingsSheet(
                     }
                     HorizontalDivider(Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
                     SettingSwitchRow(
-                        title = "Show Skydive's taps",
-                        subtitle = "Animated tap ripples and swipe trails",
+                        title = "显示 Skydive 的点击",
+                        subtitle = "点击波纹与滑动轨迹动画",
                         checked = settings.tapFeedback,
                         onCheckedChange = onTapFeedbackChange,
                     )
                     HorizontalDivider(Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
                     SettingSwitchRow(
-                        title = "Show drawings",
-                        subtitle = "Hide ink and callouts without clearing them",
+                        title = "显示画笔标注",
+                        subtitle = "隐藏墨迹与标注，但不清除内容",
                         checked = settings.showInk,
                         onCheckedChange = onShowInkChange,
                     )
                     HorizontalDivider(Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
                     SettingSwitchRow(
-                        title = "Clear drawings on stop",
-                        subtitle = "Remove strokes when a session ends",
+                        title = "结束时清除画笔标注",
+                        subtitle = "会话结束时移除笔迹",
                         checked = settings.clearOnStop,
                         onCheckedChange = onClearOnStopChange,
                     )
@@ -435,16 +435,16 @@ internal fun SettingsSheet(
             }
 
             // 4. Appearance
-            SectionLabel("APPEARANCE")
+            SectionLabel("外观")
             SegmentedRow(
-                options = listOf("SYSTEM" to "System", "LIGHT" to "Light", "DARK" to "Dark"),
+                options = listOf("SYSTEM" to "跟随系统", "LIGHT" to "浅色", "DARK" to "深色"),
                 selected = settings.themeMode.name,
                 onSelect = { onThemeModeChange(ThemeMode.valueOf(it)) },
             )
 
             // 5. Account
             if (account != null) {
-                SectionLabel("ACCOUNT")
+                SectionLabel("账户")
                 BorderedCard {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -454,7 +454,7 @@ internal fun SettingsSheet(
                         Column(Modifier.weight(1f)) {
                             Text(account.description, style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "ChatGPT subscription · Skydive WebRTC",
+                                "ChatGPT 订阅 · Skydive WebRTC",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -464,7 +464,7 @@ internal fun SettingsSheet(
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
                         ) {
-                            Text("Sign out")
+                            Text("退出登录")
                         }
                     }
                 }
@@ -486,17 +486,17 @@ private fun HeadsetPermissionRow() {
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { granted = allowed() }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text("Bluetooth headset", style = MaterialTheme.typography.titleMedium)
+            Text("蓝牙耳机", style = MaterialTheme.typography.titleMedium)
             Text(
                 if (granted) {
-                    "Nearby devices allowed for headset voice commands."
+                    "已允许附近设备，用于耳机语音指令。"
                 } else {
-                    "Optional. Allow Nearby devices to use the mic on the headset that started Freefall."
+                    "可选。允许附近设备以使用发起 Freefall 的耳机麦克风。"
                 },
                 style = MaterialTheme.typography.bodyMedium,
             )
         }
-        if (!granted) TextButton(onClick = { request.launch(permission) }) { Text("Allow") }
+        if (!granted) TextButton(onClick = { request.launch(permission) }) { Text("允许") }
     }
 }
 
@@ -535,28 +535,28 @@ private fun VoiceAssistantSettingsPage(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            TextButton(onClick = onBack) { Text("‹ Settings") }
-            Text("Voice assistant", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
-            TextButton(onClick = onDone) { Text("Done") }
+            TextButton(onClick = onBack) { Text("‹ 设置") }
+            Text("语音助手", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+            TextButton(onClick = onDone) { Text("完成") }
         }
 
-        SectionLabel("SETUP")
+        SectionLabel("安装与授权")
         BorderedCard {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    if (signedIn) "Signed in to ChatGPT" else "Sign in to ChatGPT on the main screen.",
+                    if (signedIn) "已登录 ChatGPT" else "请在主界面登录 ChatGPT。",
                     style = MaterialTheme.typography.titleMedium,
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
-                        Text("Microphone", style = MaterialTheme.typography.titleMedium)
+                        Text("麦克风", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            if (microphoneGranted) "Permission granted" else "Required for voice requests",
+                            if (microphoneGranted) "权限已授予" else "语音指令需要此权限",
                             style = MaterialTheme.typography.bodyMedium,
                         )
                     }
-                    if (!microphoneGranted) TextButton(onClick = onRequestMicrophone) { Text("Allow") }
+                    if (!microphoneGranted) TextButton(onClick = onRequestMicrophone) { Text("允许") }
                 }
                 if (Build.VERSION.SDK_INT >= 37) {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -566,18 +566,18 @@ private fun VoiceAssistantSettingsPage(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
                         Text("Shizuku", style = MaterialTheme.typography.titleMedium)
-                        Text(screenControl.shizukuAccess ?: "Checking availability…", style = MaterialTheme.typography.bodyMedium)
+                        Text(screenControl.shizukuAccess ?: "正在检查可用性…", style = MaterialTheme.typography.bodyMedium)
                     }
                     if (virtualDisplaySupported && !screenControl.shizukuReady) {
-                        TextButton(onClick = onRequestShizuku) { Text("Set up") }
+                        TextButton(onClick = onRequestShizuku) { Text("配置") }
                     }
                 }
-                Text("Virtual display", style = MaterialTheme.typography.titleMedium)
+                Text("虚拟显示", style = MaterialTheme.typography.titleMedium)
                 Text(
                     when {
-                        !virtualDisplaySupported -> "Requires Android 13 or later and Shizuku."
-                        !screenControl.shizukuReady -> "Start Shizuku and allow Freefall to connect."
-                        else -> screenControl.virtualDisplayStatus ?: "Checked when you start a session."
+                        !virtualDisplaySupported -> "需要 Android 13 及以上并安装 Shizuku。"
+                        !screenControl.shizukuReady -> "启动 Shizuku 并允许 Freefall 连接。"
+                        else -> screenControl.virtualDisplayStatus ?: "在开始会话时检查。"
                     },
                     style = MaterialTheme.typography.bodyMedium,
                 )
@@ -588,14 +588,14 @@ private fun VoiceAssistantSettingsPage(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text("Digital assistant", style = MaterialTheme.typography.titleMedium)
+                        Text("数字助手", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            if (defaultAssistant) "Freefall is your default assistant." else "Choose Freefall for the assistant gesture.",
+                            if (defaultAssistant) "Freefall 已是你的默认助手。" else "将 Freefall 选为助手手势应用。",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    TextButton(onClick = { context.openAssistantSettings() }) { Text("Choose") }
+                    TextButton(onClick = { context.openAssistantSettings() }) { Text("选择") }
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Row(
@@ -604,19 +604,19 @@ private fun VoiceAssistantSettingsPage(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text("Notification access", style = MaterialTheme.typography.titleMedium)
+                        Text("通知访问", style = MaterialTheme.typography.titleMedium)
                         Text(
                             if (canReadNotifications) {
-                                "Granted. Opening the virtual notification list shows its contents to Skydive."
+                                "已授权。打开虚拟通知列表会将其内容提供给 Skydive。"
                             } else {
-                                "Allow Freefall to read, open, and dismiss notifications on the virtual display"
+                                "允许 Freefall 在虚拟显示上读取、打开和清除通知"
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                     if (!canReadNotifications) {
-                        TextButton(onClick = { context.openNotificationListenerSettings() }) { Text("Allow") }
+                        TextButton(onClick = { context.openNotificationListenerSettings() }) { Text("允许") }
                     } else {
                         LeadGlyph(LeadGlyphKind.FILLED, MaterialTheme.colorScheme.primary)
                     }
@@ -628,19 +628,19 @@ private fun VoiceAssistantSettingsPage(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Column(Modifier.weight(1f)) {
-                        Text("Unrestricted battery", style = MaterialTheme.typography.titleMedium)
+                        Text("电池不受限制", style = MaterialTheme.typography.titleMedium)
                         Text(
                             if (ignoringBatteryOptimizations) {
-                                "Exemption enabled. This may improve connections from sleep."
+                                "已启用豁免。可改善锁屏休眠后的重连。"
                             } else {
-                                "An exemption may help Freefall reconnect from sleep."
+                                "电池豁免有助于 Freefall 从休眠中重连。"
                             },
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                     if (!ignoringBatteryOptimizations) {
-                        TextButton(onClick = { context.openBatteryOptimizationSettings() }) { Text("Allow") }
+                        TextButton(onClick = { context.openBatteryOptimizationSettings() }) { Text("允许") }
                     } else {
                         LeadGlyph(LeadGlyphKind.FILLED, MaterialTheme.colorScheme.primary)
                     }
@@ -649,48 +649,48 @@ private fun VoiceAssistantSettingsPage(
         }
 
         // 2. Session & speech
-        SectionLabel("LAUNCH & SPEECH")
+        SectionLabel("启动与语音")
         BorderedCard {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (virtualDisplaySupported) {
                     SettingSwitchRow(
-                        title = "Hands-free virtual display",
+                        title = "免手操作虚拟显示",
                         subtitle =
-                            "Start with the mic and spoken replies on, even if they’re off in normal sessions. " +
-                                "Skydive sees the Apps grid on the virtual display.",
+                            "即使普通会话中关闭了麦克风和语音播报，启动时也一并开启。" +
+                                "Skydive 在虚拟显示上看到应用列表。",
                         checked = settings.assistantHandsFree,
                         onCheckedChange = onAssistantHandsFreeChange,
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     SettingSwitchRow(
-                        title = "Allow use while locked",
+                        title = "锁屏下允许使用",
                         subtitle =
-                            "Anyone who invokes Freefall can use your signed-in apps and hear replies without unlocking. " +
-                                "Android may light the lock screen. Applies to all virtual display sessions.",
+                            "任何人唤起 Freefall 后，无需解锁即可使用你已登录的应用并听到回复。" +
+                                "安卓可能点亮锁屏。对所有虚拟显示会话生效。",
                         checked = settings.allowLockedAssistant,
                         onCheckedChange = onAllowLockedChange,
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     SettingSwitchRow(
-                        title = "Share notification summaries",
+                        title = "共享通知摘要",
                         subtitle =
-                            "With notification access, send up to 10 recent notifications to Skydive at the start of each " +
-                                "virtual session, even if you never open the list.",
+                            "在已获通知访问权限时，每次虚拟会话开始时将最近最多 10 条通知发送给 Skydive，" +
+                                "即使你从未打开该列表。",
                         checked = settings.shareNotificationSummary,
                         onCheckedChange = onNotificationSummaryChange,
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text("Speak replies in normal sessions", style = MaterialTheme.typography.titleMedium)
+                    Text("普通会话中语音播报回复", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "Voice assistant mode always speaks replies aloud.",
+                        "语音助手模式始终朗读回复。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 SegmentedRow(
-                    options = listOf("OFF" to "Off", "LOCKED" to "When locked", "ALWAYS" to "Always"),
+                    options = listOf("OFF" to "关闭", "LOCKED" to "锁屏时", "ALWAYS" to "始终"),
                     selected = settings.ttsMode.name,
                     onSelect = { onTtsModeChange(TtsMode.valueOf(it)) },
                 )
@@ -698,13 +698,13 @@ private fun VoiceAssistantSettingsPage(
         }
 
         // 3. Interrupting
-        SectionLabel("INTERRUPTING")
+        SectionLabel("打断")
         BorderedCard {
             SettingSwitchRow(
-                title = "Assistant gesture interrupts",
+                title = "助手手势打断",
                 subtitle =
-                    "Use the gesture to stop speech and queued actions. Interrupting starts a new conversation on the " +
-                        "same display. Wait for Listening before speaking.",
+                    "用手势停止朗读与排队操作。打断后在同一显示上开始新对话。" +
+                        "请等待“聆听”后再说话。",
                 checked = settings.assistantRetriggerInterrupt,
                 onCheckedChange = onAssistantRetriggerInterruptChange,
             )

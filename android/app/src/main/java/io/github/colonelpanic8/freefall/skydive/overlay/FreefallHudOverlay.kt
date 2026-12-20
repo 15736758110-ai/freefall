@@ -124,7 +124,7 @@ internal class FreefallHudOverlay(
     private var mode = HudMode.PILL
     private var cardPage = HudCardPage.REPLY
     private var tone = HudTone.LISTENING
-    private var statusText = "Listening"
+    private var statusText = "聆听中"
     private var replyText: String? = null
     private var lastActionText: String? = null
     private var micActive = true
@@ -333,7 +333,7 @@ internal class FreefallHudOverlay(
                     PixelFormat.TRANSLUCENT,
                 ).apply {
                     gravity = Gravity.TOP or Gravity.START
-                    title = "Freefall controls"
+                    title = "Freefall 控制"
                     alpha = 1.0f
                     windowAnimations = 0
                     if (Build.VERSION.SDK_INT >= 30) {
@@ -457,7 +457,7 @@ internal class FreefallHudOverlay(
         val wave =
             WaveformButton(windowContext).apply {
                 update(if (micActive) micLevel else null, tone)
-                contentDescription = if (micActive) "Mute microphone" else "Unmute microphone"
+                contentDescription = if (micActive) "静音麦克风" else "取消静音"
             }
         attachDrag(wave, onLongPress = null) { actions.onToggleMute() }
         row.addView(wave, LinearLayout.LayoutParams(dp(40), dp(44)))
@@ -477,7 +477,7 @@ internal class FreefallHudOverlay(
         row.addView(status, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
         // Stop button: short tap ends session, drag moves pill, NO long-press controls override.
-        val stop = StopCircleButton(windowContext).apply { contentDescription = "End Freefall" }
+        val stop = StopCircleButton(windowContext).apply { contentDescription = "结束 Freefall" }
         attachDrag(stop, onLongPress = null) { actions.onEndSession() }
         row.addView(stop, LinearLayout.LayoutParams(dp(36), dp(36)))
         wrapper.addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)))
@@ -529,7 +529,7 @@ internal class FreefallHudOverlay(
 
         val title =
             TextView(windowContext).apply {
-                text = if (cardPage == HudCardPage.CONTROLS) "Controls" else statusText
+                text = if (cardPage == HudCardPage.CONTROLS) "控制" else statusText
                 setTextColor(if (hasWarning && cardPage == HudCardPage.REPLY) OverlayPalette.AMBER else OverlayPalette.TEXT)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -542,7 +542,7 @@ internal class FreefallHudOverlay(
         // 36dp sliders toggle button left of collapse chevron.
         val slidersButton =
             SlidersIconButton(windowContext, active = cardPage == HudCardPage.CONTROLS).apply {
-                contentDescription = if (cardPage == HudCardPage.CONTROLS) "Show reply" else "Show controls"
+                contentDescription = if (cardPage == HudCardPage.CONTROLS) "查看回复" else "查看控制"
                 setOnClickListener {
                     cardPage = if (cardPage == HudCardPage.CONTROLS) HudCardPage.REPLY else HudCardPage.CONTROLS
                     render()
@@ -556,7 +556,7 @@ internal class FreefallHudOverlay(
 
         val collapseButton =
             ChevronUpButton(windowContext).apply {
-                contentDescription = "Collapse"
+                contentDescription = "收起"
                 setOnClickListener { setMode(HudMode.PILL) }
             }
         header.addView(collapseButton, LinearLayout.LayoutParams(dp(36), dp(36)))
@@ -630,7 +630,7 @@ internal class FreefallHudOverlay(
         val buttons = LinearLayout(windowContext).apply { orientation = LinearLayout.HORIZONTAL }
         buttons.addView(
             cardButton(
-                label = if (micActive) "Mic on" else "Mic off",
+                label = if (micActive) "麦克风 开" else "麦克风 关",
                 fill = if (micActive) OverlayPalette.TOGGLE_ON_FILL else OverlayPalette.RAISED,
                 border = if (micActive) OverlayPalette.TOGGLE_ON_BORDER else OverlayPalette.BORDER,
                 textColor = if (micActive) OverlayPalette.TOGGLE_ON_TEXT else OverlayPalette.AMBER,
@@ -639,15 +639,15 @@ internal class FreefallHudOverlay(
             buttonWeightParams(endGap = dp(6)),
         )
         buttons.addView(
-            cardButton("Clear", OverlayPalette.RAISED, OverlayPalette.BORDER, OverlayPalette.TEXT) { actions.onClearInk() },
+            cardButton("清除", OverlayPalette.RAISED, OverlayPalette.BORDER, OverlayPalette.TEXT) { actions.onClearInk() },
             buttonWeightParams(endGap = dp(6)),
         )
         buttons.addView(
-            cardButton("Open", OverlayPalette.RAISED, OverlayPalette.BORDER, OverlayPalette.TEXT) { actions.onOpenApp() },
+            cardButton("打开", OverlayPalette.RAISED, OverlayPalette.BORDER, OverlayPalette.TEXT) { actions.onOpenApp() },
             buttonWeightParams(endGap = dp(6)),
         )
         buttons.addView(
-            cardButton("End", OverlayPalette.STOP, OverlayPalette.STOP, Color.WHITE) { actions.onEndSession() },
+            cardButton("结束", OverlayPalette.STOP, OverlayPalette.STOP, Color.WHITE) { actions.onEndSession() },
             buttonWeightParams(endGap = 0),
         )
         card.addView(
@@ -695,7 +695,9 @@ internal class FreefallHudOverlay(
         // 2. Five-segment effort control
         val effortRow =
             buildSegmentedControl(
-                options = FreefallSettings.EFFORTS.map { it to it },
+                options = FreefallSettings.EFFORTS.map { it ->
+                it to when (it) { "none" -> "关闭"; "xlow" -> "极低"; "low" -> "低"; "medium" -> "中"; "high" -> "高"; else -> it }
+            },
                 selected = current.effort,
             ) { chosen ->
                 actions.onSetEffort(chosen)
@@ -713,7 +715,7 @@ internal class FreefallHudOverlay(
         // 3. Toggle rows with 1dp dividers
         card.addView(dividerView(innerWidth))
         card.addView(
-            buildSwitchRow("Show Skydive's taps", current.tapFeedback, innerWidth) { next ->
+            buildSwitchRow("显示 Skydive 的点击", current.tapFeedback, innerWidth) { next ->
                 actions.onSetTapFeedback(next)
                 render()
                 scheduleAutoCollapse()
@@ -722,7 +724,7 @@ internal class FreefallHudOverlay(
 
         card.addView(dividerView(innerWidth))
         card.addView(
-            buildSwitchRow("Show drawings", current.showInk, innerWidth) { next ->
+            buildSwitchRow("显示画笔标注", current.showInk, innerWidth) { next ->
                 actions.onSetShowInk(next)
                 render()
                 scheduleAutoCollapse()
@@ -748,7 +750,7 @@ internal class FreefallHudOverlay(
         )
         val restPicker =
             buildSegmentedControl(
-                options = listOf("BEAD" to "Bead", "PILL" to "Pill"),
+                options = listOf("BEAD" to "圆珠", "PILL" to "胶囊"),
                 selected = current.restMode.name,
             ) { chosen ->
                 actions.onSetRestMode(OverlayRestMode.valueOf(chosen))
@@ -891,11 +893,11 @@ internal class FreefallHudOverlay(
                 gravity = Gravity.END
             }
         row.addView(
-            cardButton("Dismiss", OverlayPalette.RAISED, OverlayPalette.BORDER, OverlayPalette.MUTED) { close() },
+            cardButton("关闭", OverlayPalette.RAISED, OverlayPalette.BORDER, OverlayPalette.MUTED) { close() },
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)).apply { marginEnd = dp(8) },
         )
         row.addView(
-            cardButton("Open Freefall", OverlayPalette.TOGGLE_ON_FILL, OverlayPalette.TOGGLE_ON_BORDER, OverlayPalette.TOGGLE_ON_TEXT) {
+            cardButton("打开 Freefall", OverlayPalette.TOGGLE_ON_FILL, OverlayPalette.TOGGLE_ON_BORDER, OverlayPalette.TOGGLE_ON_TEXT) {
                 close()
                 actions.onOpenApp()
             },
@@ -1151,8 +1153,8 @@ internal class FreefallHudOverlay(
     private fun copyReply() {
         val text = replyText?.takeIf { it.isNotBlank() } ?: return
         val clipboard = windowContext.getSystemService(ClipboardManager::class.java) ?: return
-        clipboard.setPrimaryClip(ClipData.newPlainText("Freefall reply", text))
-        Toast.makeText(windowContext, "Copied reply", Toast.LENGTH_SHORT).show()
+        clipboard.setPrimaryClip(ClipData.newPlainText("Freefall 回复", text))
+        Toast.makeText(windowContext, "已复制回复", Toast.LENGTH_SHORT).show()
     }
 
     private fun stateAccentColor(): Int =

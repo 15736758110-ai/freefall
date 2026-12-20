@@ -65,7 +65,7 @@ internal class ShizukuRouteTracker {
         virtualDisplay: Boolean,
     ): ScreenRouteStatus {
         if (access == null) {
-            return ScreenRouteStatus("shizuku", "Shizuku", ScreenRouteStatus.Health.SETUP_NEEDED, "Requires Android 11 or later.")
+            return ScreenRouteStatus("shizuku", "Shizuku", ScreenRouteStatus.Health.SETUP_NEEDED, "需要 Android 11 及以上版本。")
         }
         val errorKey = if (virtualDisplay) "shizuku-virtual" else "shizuku"
         val lastErr = errors[errorKey]

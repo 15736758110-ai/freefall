@@ -164,7 +164,7 @@ class SkydiveAgent(
                 async(start = CoroutineStart.LAZY) {
                     report = onProgress
                     startNanos = nanoTime()
-                    progress(SessionPhase.CONNECTING, "Connecting to the phone screen…")
+                    progress(SessionPhase.CONNECTING, "正在连接手机屏幕…")
                     runExchanges(goal)
                 }
             synchronized(control) {
@@ -228,7 +228,7 @@ class SkydiveAgent(
             unsupported = 0
             lastVisibleSince = null
             lastInputNtpMillis = 0
-            progress(SessionPhase.CONNECTING, "Interrupted. Reconnecting before the next request…")
+            progress(SessionPhase.CONNECTING, "已打断，将在下一条请求前重新连接…")
             display = session.reconnect()
         }
     }
@@ -244,7 +244,7 @@ class SkydiveAgent(
             val video =
                 launch {
                     session.stream()
-                    throw SkydiveFailure("Freefall stopped receiving screen frames.")
+                    throw SkydiveFailure("Freefall 已停止接收屏幕画面。")
                 }
             try {
                 var terminal: SessionResult? = null
@@ -320,7 +320,7 @@ class SkydiveAgent(
                 put("type", type)
                 fields()
             }.toString()
-        if (event.toByteArray().size > 65536) throw SkydiveFailure("The Skydive message exceeded its 64 KiB protocol limit.")
+        if (event.toByteArray().size > 65536) throw SkydiveFailure("Skydive 消息超过了 64 KiB 协议上限。")
         if (!session.send(event)) throw SkydiveDisconnected()
         return eventId
     }
@@ -336,7 +336,7 @@ class SkydiveAgent(
                 put("submission_id", UUID.randomUUID().toString())
             }
         sentRevision = correction.revision
-        progress(SessionPhase.THINKING, "Sending your message…")
+        progress(SessionPhase.THINKING, "正在发送消息…")
     }
 
     private suspend fun receive(event: JsonObject): SessionResult? {
@@ -345,13 +345,13 @@ class SkydiveAgent(
         when (event.str("type")) {
             "input.accepted" -> {
                 if (pending.remove(event.str("client_event_id")) && pending.isEmpty()) {
-                    progress(SessionPhase.THINKING, "Message received")
+                    progress(SessionPhase.THINKING, "消息已收到")
                 }
             }
 
             "computer.safety.started" -> {
                 checking = true
-                progress(SessionPhase.THINKING, "Checking the action…")
+                progress(SessionPhase.THINKING, "正在检查操作…")
             }
 
             "computer.safety.finished" -> {
@@ -449,7 +449,7 @@ class SkydiveAgent(
                         }
 
                         is ScreenCommand.Wait -> {
-                            progress(SessionPhase.ACTING, "Waiting…")
+                            progress(SessionPhase.ACTING, "等待中…")
                             val correction = withTimeoutOrNull(action.millis) { corrections.receive() }
                             if (correction != null) {
                                 steer(correction)

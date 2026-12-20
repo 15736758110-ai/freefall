@@ -121,7 +121,7 @@ internal class SkydiveInkOverlay(
                     PixelFormat.TRANSLUCENT,
                 ).apply {
                     gravity = Gravity.TOP or Gravity.START
-                    title = "Freefall ink"
+                    title = "Freefall 墨迹"
                     // Single non-touchable window at 0.8f allows touches through on Android 12+.
                     alpha = 0.8f
                     if (Build.VERSION.SDK_INT >= 30) {

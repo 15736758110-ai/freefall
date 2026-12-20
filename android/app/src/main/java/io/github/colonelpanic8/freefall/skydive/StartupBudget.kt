@@ -16,7 +16,7 @@ internal class StartupBudget(
 
     val remainingMillis get() = (started + timeoutMillis - now()).coerceAtLeast(0L)
 
-    @Volatile var stage = "Starting Freefall"
+    @Volatile var stage = "正在启动 Freefall"
         private set
 
     fun mark(label: String) {
@@ -24,7 +24,7 @@ internal class StartupBudget(
         report(label, now() - started)
     }
 
-    fun failure() = SkydiveFailure("$stage timed out. Check the connection and try again.")
+    fun failure() = SkydiveFailure("$stage 超时，请检查连接后重试。")
 
     suspend fun <T : Any> run(
         label: String,

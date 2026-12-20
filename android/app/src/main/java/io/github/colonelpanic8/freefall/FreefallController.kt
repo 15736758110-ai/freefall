@@ -245,7 +245,7 @@ class FreefallController(
             if (outcome.isSuccess) {
                 routeTracker.clearShizuku()
                 mutableSession.value = mutableSession.value.copy(errorBanner = null)
-                Toast.makeText(app, "Shizuku helper restarted.", Toast.LENGTH_SHORT).show()
+                Toast.makeText(app, "Shizuku 助手服务已重启。", Toast.LENGTH_SHORT).show()
             } else {
                 val message = outcome.exceptionOrNull()?.message ?: ShizukuControlHost.SERVER_STOPPED
                 if (host.accessStatus() == ShizukuControlHost.ALLOWED) {
@@ -290,7 +290,7 @@ class FreefallController(
         val clean = prompt?.trim().orEmpty()
         if (followUp(clean, returnToSharedApp)) return
         if (!virtualDisplaySupported) {
-            mutableSession.value = SessionUiState(errorBanner = "Voice assistant requires Android 13 or later with Shizuku.")
+            mutableSession.value = SessionUiState(errorBanner = "语音助手需要 Android 13 及以上并安装 Shizuku。")
             return
         }
         val profile =
@@ -324,7 +324,7 @@ class FreefallController(
         returnToSharedApp: () -> Unit,
     ) {
         if (!accountStore.signedIn) {
-            mutableSession.value = mutableSession.value.copy(errorBanner = "Sign in to ChatGPT before starting Freefall.")
+            mutableSession.value = mutableSession.value.copy(errorBanner = "启动 Freefall 前请先登录 ChatGPT。")
             return
         }
         val assistantMode = profile.mode == SessionMode.VOICE_ASSISTANT
@@ -341,7 +341,7 @@ class FreefallController(
                 lifecycle = SessionLifecycle.STARTING,
                 virtualDisplay = profile.virtualDisplay,
                 assistantMode = assistantMode,
-                statusLine = "Starting Freefall…",
+                statusLine = "正在启动 Freefall…",
                 micMuted = !micWanted || !hasMicPermission(),
             )
         attempt.job =
@@ -365,12 +365,12 @@ class FreefallController(
                     }
                 var watchdog = startupWatchdog()
                 try {
-                    val binding = budget.run("Starting the background service", 5_000L) { FreefallService.ensureStarted(app, attempt.id) }
+                    val binding = budget.run("正在启动后台服务", 5_000L) { FreefallService.ensureStarted(app, attempt.id) }
                     if (binding.coverage == ServiceCoverage.NONE) {
-                        throw SkydiveFailure("Android did not allow Freefall to run in the background.")
+                        throw SkydiveFailure("安卓未允许 Freefall 在后台运行。")
                     }
                     if (!binding.microphone && (cleanPrompt.isBlank() || profile.forceLiveMic)) {
-                        throw SkydiveFailure("Android did not allow microphone access. Open Freefall and check the microphone permission.")
+                        throw SkydiveFailure("安卓未授予麦克风权限，请打开 Freefall 检查麦克风权限。")
                     }
                     if (!owns(attempt)) return@launch
                     attempt.releaseHeadset = profile.headset?.select(app)
@@ -423,7 +423,7 @@ class FreefallController(
                     Log.w(TAG, "Startup failed during ${budget.stage}: ${error.javaClass.simpleName}")
                     if (owns(attempt)) {
                         mutableSession.value =
-                            SessionUiState(errorBanner = (error as? SkydiveFailure)?.message ?: "Freefall could not start. Try again.")
+                            SessionUiState(errorBanner = (error as? SkydiveFailure)?.message ?: "Freefall 启动失败，请重试。")
                     }
                 } finally {
                     watchdog.cancel()
@@ -495,17 +495,17 @@ class FreefallController(
         if (locked && !settings.current.allowLockedAssistant) return AssistantLaunchResult.NeedsSetup(LOCKED_SETUP)
         if (mutableSession.value.active) return AssistantLaunchResult.AlreadyActive
         if (!accountStore.signedIn) {
-            return AssistantLaunchResult.NeedsSetup("Open Freefall to sign in to ChatGPT.")
+            return AssistantLaunchResult.NeedsSetup("请打开 Freefall 登录 ChatGPT。")
         }
         val handsFree = settings.current.assistantHandsFree
         if (handsFree && !virtualDisplaySupported) {
-            return AssistantLaunchResult.NeedsSetup("Voice assistant requires Android 13 or later with Shizuku.")
+            return AssistantLaunchResult.NeedsSetup("语音助手需要 Android 13 及以上并安装 Shizuku。")
         }
         if (!handsFree && !settings.current.liveMic) {
-            return AssistantLaunchResult.NeedsSetup("Turn on Live microphone in Freefall to use voice assistant.")
+            return AssistantLaunchResult.NeedsSetup("在 Freefall 中开启实时麦克风以使用语音助手。")
         }
         if (!hasMicPermission()) {
-            return AssistantLaunchResult.NeedsSetup("Open Freefall to allow microphone access.")
+            return AssistantLaunchResult.NeedsSetup("请打开 Freefall 授予麦克风权限。")
         }
         val useVirtual =
             if (handsFree) {
@@ -516,9 +516,9 @@ class FreefallController(
         if (locked && !useVirtual) {
             val detail =
                 if (!virtualDisplaySupported) {
-                    "Locked assistant mode requires Android 13 or later with Shizuku."
+                    "锁屏助手模式需要 Android 13 及以上并安装 Shizuku。"
                 } else {
-                    "Enable Voice assistant mode or Virtual display in Freefall settings to use Freefall while locked."
+                    "在 Freefall 设置中开启语音助手模式或虚拟显示，才能在锁屏下使用 Freefall。"
                 }
             return AssistantLaunchResult.NeedsSetup(detail)
         }
@@ -578,7 +578,7 @@ class FreefallController(
             } catch (error: Exception) {
                 if (owns(attempt)) {
                     Log.w(TAG, "Preview input failed: ${error.javaClass.simpleName}")
-                    Toast.makeText(app, "Could not control the virtual display.", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(app, "无法控制虚拟显示。", Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -603,20 +603,20 @@ class FreefallController(
         val paused = !virtual && backgroundSince.value == null
         val suffix =
             when {
-                state.assistantMode -> "Voice assistant"
-                virtual -> "Virtual display"
+                state.assistantMode -> "语音助手"
+                virtual -> "虚拟显示"
                 else -> "Freefall"
             }
         val title =
             when {
-                paused -> "Paused · open in Freefall"
-                state.phase == SessionPhase.CONNECTING -> "Connecting · $suffix"
-                state.speaking -> "Speaking · $suffix"
-                state.phase == SessionPhase.ACTING -> "Acting · $suffix"
-                state.micIssue != null -> "Microphone unavailable · $suffix"
-                state.phase == SessionPhase.THINKING -> "Thinking · $suffix"
-                state.micMuted -> "Mic off · $suffix"
-                else -> "Listening · $suffix"
+                paused -> "已暂停 · 在 Freefall 中打开"
+                state.phase == SessionPhase.CONNECTING -> "连接中 · $suffix"
+                state.speaking -> "说话中 · $suffix"
+                state.phase == SessionPhase.ACTING -> "操作中 · $suffix"
+                state.micIssue != null -> "麦克风不可用 · $suffix"
+                state.phase == SessionPhase.THINKING -> "思考中 · $suffix"
+                state.micMuted -> "麦克风关闭 · $suffix"
+                else -> "聆听中 · $suffix"
             }
         val details =
             when {
@@ -629,20 +629,20 @@ class FreefallController(
                 }
 
                 paused -> {
-                    state.latestReply ?: "Sharing paused while Freefall is open."
+                    state.latestReply ?: "Freefall 打开期间已暂停共享。"
                 }
 
                 state.assistantMode -> {
                     state.latestReply
-                        ?: state.statusLine.ifBlank { "Listening with virtual display and spoken replies." }
+                        ?: state.statusLine.ifBlank { "正在虚拟显示上聆听并语音播报回复。" }
                 }
 
                 virtual -> {
-                    state.latestReply ?: state.statusLine.ifBlank { "Operating apps on a virtual display." }
+                    state.latestReply ?: state.statusLine.ifBlank { "正在虚拟显示上操作应用。" }
                 }
 
                 else -> {
-                    state.latestReply ?: state.statusLine.ifBlank { "Sharing your screen with Skydive." }
+                    state.latestReply ?: state.statusLine.ifBlank { "正在向 Skydive 共享你的屏幕。" }
                 }
             }
         val micWanted = activeProfile?.forceLiveMic == true || settings.current.liveMic
@@ -662,9 +662,9 @@ class FreefallController(
 
     private fun microphoneProblem(attempt: SessionAttempt): String? =
         when {
-            !attempt.profile.forceLiveMic && !settings.current.liveMic -> "The microphone is off in Freefall."
-            !hasMicPermission() -> "Allow Freefall to use the microphone."
-            !FreefallService.coversMicrophone(attempt.id) -> "Android did not allow background microphone access."
+            !attempt.profile.forceLiveMic && !settings.current.liveMic -> "Freefall 中麦克风已关闭。"
+            !hasMicPermission() -> "请允许 Freefall 使用麦克风。"
+            !FreefallService.coversMicrophone(attempt.id) -> "安卓未授予后台麦克风访问权限。"
             else -> null
         }
 
@@ -682,7 +682,7 @@ class FreefallController(
                 if (lastAttemptId == attempt.id) {
                     routeTracker.report(name, error)
                     if (name == "shizuku-virtual") {
-                        virtualDisplayStatus = error ?: "Last connection succeeded."
+                        virtualDisplayStatus = error ?: "上次连接成功。"
                         mutableScreenControl.value = mutableScreenControl.value.copy(virtualDisplayStatus = virtualDisplayStatus)
                     }
                     if (this@FreefallController.current == null) refreshScreenControl()
@@ -754,9 +754,9 @@ class FreefallController(
             microphone = { microphoneProblem(attempt) },
             unavailable = {
                 when {
-                    !owns(attempt) -> "This session has ended."
+                    !owns(attempt) -> "本次会话已结束。"
                     virtual && !lockedOperationAllowed() -> LOCKED_SETUP
-                    !accountStore.signedIn -> "Freefall stopped because you signed out of ChatGPT."
+                    !accountStore.signedIn -> "你已退出 ChatGPT 登录，Freefall 已停止。"
                     else -> null
                 }
             },
@@ -790,7 +790,7 @@ class FreefallController(
     private fun portalClient() =
         PortalClient(
             port = settings.current.portalPort,
-            token = { settings.portalToken() ?: error("Save Portal's token in Freefall settings.") },
+            token = { settings.portalToken() ?: error("请在 Freefall 设置中保存 Portal 的令牌。") },
             client = portalHttp,
         )
 
@@ -801,10 +801,10 @@ class FreefallController(
 
     private suspend fun portalProblem(): String? =
         when (portalHealth()) {
-            null -> "Save Portal's token in settings to use Portal."
+            null -> "请在设置中保存 Portal 的令牌以使用 Portal。"
             PortalHealth.READY -> null
-            PortalHealth.UNAUTHORIZED -> "Portal rejected the saved token."
-            PortalHealth.UNREACHABLE -> "Portal is not responding on 127.0.0.1:${settings.current.portalPort}."
+            PortalHealth.UNAUTHORIZED -> "Portal 拒绝了已保存的令牌。"
+            PortalHealth.UNREACHABLE -> "Portal 在 127.0.0.1:${settings.current.portalPort} 无响应。"
         }
 
     private fun probeShizukuRoute(status: String?): ScreenRouteStatus =
@@ -821,7 +821,7 @@ class FreefallController(
                     "portal",
                     "Portal",
                     ScreenRouteStatus.Health.READY,
-                    "Connected on port ${settings.current.portalPort}.",
+                    "已在端口 ${settings.current.portalPort} 连接。",
                 )
             }
 
@@ -837,6 +837,6 @@ class FreefallController(
 
     private companion object {
         const val TAG = "FreefallController"
-        const val LOCKED_SETUP = "Unlock your phone and enable Allow use while locked in Freefall’s Voice assistant settings."
+        const val LOCKED_SETUP = "请解锁手机，并在 Freefall 的语音助手设置中开启“锁屏下允许使用”。"
     }
 }

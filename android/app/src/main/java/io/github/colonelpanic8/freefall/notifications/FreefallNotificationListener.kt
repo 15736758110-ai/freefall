@@ -264,10 +264,10 @@ class FreefallNotificationListener : NotificationListenerService() {
         ): String {
             val deltaSeconds = ((nowMillis - postTimeMillis) / 1_000L).coerceAtLeast(0L)
             return when {
-                deltaSeconds < 60L -> "just now"
-                deltaSeconds < 3_600L -> "${deltaSeconds / 60L}m ago"
-                deltaSeconds < 86_400L -> "${deltaSeconds / 3_600L}h ago"
-                else -> "${deltaSeconds / 86_400L}d ago"
+                deltaSeconds < 60L -> "刚刚"
+                deltaSeconds < 3_600L -> "${deltaSeconds / 60L} 分钟前"
+                deltaSeconds < 86_400L -> "${deltaSeconds / 3_600L} 小时前"
+                else -> "${deltaSeconds / 86_400L} 天前"
             }
         }
 

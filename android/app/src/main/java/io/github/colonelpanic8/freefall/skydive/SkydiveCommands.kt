@@ -109,7 +109,7 @@ internal class SkydiveCommands(
                             require(count == 1)
                             ScreenCommand.Input(
                                 ScreenPrimitives.swipe(point, point, ScreenPrimitives.LONG_PRESS_MS),
-                                "Long press",
+                                "长按",
                                 visual = InputVisual.Tap(point, longPress = true),
                             )
                         }
@@ -241,14 +241,14 @@ internal class SkydiveCommands(
         if (body == "apps") {
             return ScreenCommand.Input(
                 command = ScreenPrimitives.global(ScreenPrimitives.GLOBAL_HOME),
-                detail = "Open apps",
+                detail = "打开应用",
                 kind = "apps",
             )
         }
         if (body == "notifications" || body == "notifs" || body == "notification" || body == "shade") {
             return ScreenCommand.Input(
                 command = ScreenPrimitives.global(ScreenPrimitives.GLOBAL_NOTIFICATIONS),
-                detail = "Open notifications",
+                detail = "打开通知",
                 kind = "notifications",
             )
         }
@@ -399,7 +399,7 @@ internal class SkydiveCommands(
         val endA = if (zoomIn) outerA else innerA
         val startB = if (zoomIn) innerB else outerB
         val endB = if (zoomIn) outerB else innerB
-        val label = if (zoomIn) "Zoom in" else "Zoom out"
+        val label = if (zoomIn) "放大" else "缩小"
         return ScreenCommand.Input(
             command = ScreenPrimitives.pinch(startA, endA, startB, endB, scale.durationMs),
             detail = "$label ($cx, $cy)",
@@ -410,7 +410,7 @@ internal class SkydiveCommands(
 
     private fun text(value: String): ScreenCommand.Input {
         require(value.isNotEmpty())
-        return ScreenCommand.Input(ScreenPrimitives.inputCommand(value, clear = false), "Type text")
+        return ScreenCommand.Input(ScreenPrimitives.inputCommand(value, clear = false), "输入文字")
     }
 
     fun clearInk() = ScreenCommand.Draw(ink.clear())
@@ -423,22 +423,22 @@ internal class SkydiveCommands(
         val endScreen = screen(end)
         val swipe = ScreenPrimitives.swipe(startScreen, endScreen, 350)
         cursor = end
-        return ScreenCommand.Input(swipe, "Drag", visual = InputVisual.Swipe(startScreen, endScreen, 350))
+        return ScreenCommand.Input(swipe, "拖动", visual = InputVisual.Swipe(startScreen, endScreen, 350))
     }
 
     private fun key(name: String): ScreenCommand.Input {
         val (action, detail) =
             when (name.lowercase()) {
-                "return", "enter" -> ScreenPrimitives.key(ScreenPrimitives.KEYCODE_ENTER) to "Enter"
-                "escape", "esc", "back" -> ScreenPrimitives.global(ScreenPrimitives.GLOBAL_BACK) to "Back"
-                "show_desktop", "home", "spotlight", "spotlight_window" -> ScreenPrimitives.global(ScreenPrimitives.GLOBAL_HOME) to "Home"
+                "return", "enter" -> ScreenPrimitives.key(ScreenPrimitives.KEYCODE_ENTER) to "回车"
+                "escape", "esc", "back" -> ScreenPrimitives.global(ScreenPrimitives.GLOBAL_BACK) to "返回"
+                "show_desktop", "home", "spotlight", "spotlight_window" -> ScreenPrimitives.global(ScreenPrimitives.GLOBAL_HOME) to "主页"
                 "space" -> return text(" ")
-                "delete", "backspace" -> ScreenPrimitives.key(67) to "Backspace"
+                "delete", "backspace" -> ScreenPrimitives.key(67) to "退格"
                 "tab" -> ScreenPrimitives.key(61) to "Tab"
-                "up", "arrowup" -> ScreenPrimitives.key(19) to "Up"
-                "down", "arrowdown" -> ScreenPrimitives.key(20) to "Down"
-                "left", "arrowleft" -> ScreenPrimitives.key(21) to "Left"
-                "right", "arrowright" -> ScreenPrimitives.key(22) to "Right"
+                "up", "arrowup" -> ScreenPrimitives.key(19) to "上"
+                "down", "arrowdown" -> ScreenPrimitives.key(20) to "下"
+                "left", "arrowleft" -> ScreenPrimitives.key(21) to "左"
+                "right", "arrowright" -> ScreenPrimitives.key(22) to "右"
                 else -> if (name.length == 1) return text(name) else invalid()
             }
         return ScreenCommand.Input(action, detail)

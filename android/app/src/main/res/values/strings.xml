@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Freefall</string>
-    <string name="hud_reasoning_effort">REASONING EFFORT</string>
-    <string name="hud_next_session">from the next session</string>
-    <string name="hud_rest_as">Rest as</string>
-    <string name="hud_all_settings">All settings in Freefall</string>
+    <string name="hud_reasoning_effort">推理强度</string>
+    <string name="hud_next_session">从下一次会话起</string>
+    <string name="hud_rest_as">空闲时显示为</string>
+    <string name="hud_all_settings">Freefall 全部设置</string>
 </resources>

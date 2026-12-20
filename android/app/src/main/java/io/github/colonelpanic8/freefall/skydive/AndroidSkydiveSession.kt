@@ -84,7 +84,7 @@ internal class AndroidSkydiveSession(
     private val backgroundSince: StateFlow<Long?> = MutableStateFlow(0L),
     private val forceTts: Boolean = false,
     private val headset: HeadsetRequest? = null,
-    private val microphone: () -> String? = { "This session has no microphone." },
+    private val microphone: () -> String? = { "本次会话没有麦克风。" },
     private val unavailable: () -> String?,
     private val onOpenApp: (openSettings: Boolean) -> Unit = {},
     private val onEndRequested: () -> Unit = {},
@@ -137,8 +137,8 @@ internal class AndroidSkydiveSession(
     override val microphoneProblem
         get() =
             when {
-                userMuted -> "Microphone muted"
-                else -> silent ?: microphone() ?: "The microphone could not start.".takeIf { screenLevel.failed }
+                userMuted -> "麦克风已静音"
+                else -> silent ?: microphone() ?: "麦克风无法启动。".takeIf { screenLevel.failed }
             }
     override val events get() = peer.events
 
@@ -261,7 +261,7 @@ internal class AndroidSkydiveSession(
         withContext(Dispatchers.Default) {
             val anyVirtual = routes.any { it.virtualDisplay }
             checkScreen(allowLocked = anyVirtual)
-            budget.run("Starting screen control", 10_000L) { prepareScreen(anyVirtual) }
+            budget.run("正在启动屏幕控制", 10_000L) { prepareScreen(anyVirtual) }
             checkScreen()
             silent = microphone()
             if (goal.isBlank() || forceTts) silent?.let { throw SkydiveFailure(it) }
@@ -282,7 +282,7 @@ internal class AndroidSkydiveSession(
         lastActionLabel = null
         activeTone = HudTone.LISTENING
         return withContext(Dispatchers.Default) {
-            budget.run("Closing the previous connection", 4_000L) {
+            budget.run("正在关闭上一条连接", 4_000L) {
                 peer.close()
             }
             checkScreen()
@@ -296,7 +296,7 @@ internal class AndroidSkydiveSession(
         try {
             StartupNetwork(app).use { network ->
                 retryUnsentOffer {
-                    val ready = budget.run("Waiting for the network", 6_000L) { network.awaitReady() }
+                    val ready = budget.run("正在等待网络", 6_000L) { network.awaitReady() }
                     checkScreen()
                     val candidate = SkydivePeer(rtcFactory)
                     peer = candidate
@@ -316,13 +316,13 @@ internal class AndroidSkydiveSession(
                 }
             }
         } catch (_: IOException) {
-            throw SkydiveFailure("Could not reach Skydive. Check your network or VPN and try again.")
+            throw SkydiveFailure("无法连接 Skydive，请检查网络或 VPN 后重试。")
         }
         checkScreen()
         if (!peer.connected) throw SkydiveDisconnected()
         connecting = false
         if (silent == null && (goal.isBlank() || forceTts)) {
-            budget.run("Starting the microphone", 3_000L) { awaitMicrophone() }
+            budget.run("正在启动麦克风", 3_000L) { awaitMicrophone() }
         }
         announceListening = goal.isBlank()
         return display
@@ -351,10 +351,10 @@ internal class AndroidSkydiveSession(
             } catch (error: CancellationException) {
                 throw error
             } catch (error: CaptureRejected) {
-                if (error.secure) throw SkydiveFailure("The current app protects its screen from capture.")
+                if (error.secure) throw SkydiveFailure("当前应用禁止截取其屏幕。")
                 problems += "${candidate.name} refused screen capture."
             } catch (error: Exception) {
-                val detail = error.message?.takeIf { it.isNotBlank() } ?: "Screen capture failed."
+                val detail = error.message?.takeIf { it.isNotBlank() } ?: "屏幕截取失败。"
                 candidate.report(detail)
                 problems += "${candidate.name}: $detail"
             } finally {
@@ -437,7 +437,7 @@ internal class AndroidSkydiveSession(
                             route.report(detail)
                             throw SkydiveFailure(detail)
                         } catch (error: Exception) {
-                            val detail = error.message?.takeIf { it.isNotBlank() } ?: "Screen capture failed."
+                            val detail = error.message?.takeIf { it.isNotBlank() } ?: "屏幕截取失败。"
                             route.report(detail)
                             throw SkydiveFailure("${route.name} stopped providing screen frames.")
                         }
@@ -560,7 +560,7 @@ internal class AndroidSkydiveSession(
             statusOverride
                 ?: streamProblem
                 ?: serviceLabel
-                ?: if (listening) "Listening" else "Mic off"
+                ?: if (listening) "聆听中" else "麦克风关闭"
         return hud.show(
             status = status,
             tone = tone,

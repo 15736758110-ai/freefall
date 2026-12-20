@@ -193,7 +193,7 @@ internal class SkydivePeer(
 
     private val connection =
         factory.createPeerConnection(PeerConnection.RTCConfiguration(emptyList()), observer)
-            ?: throw SkydiveFailure("Android could not create the Skydive WebRTC connection.")
+            ?: throw SkydiveFailure("安卓无法创建 Skydive WebRTC 连接。")
     private val source = factory.createVideoSource(true)
     private val track = factory.createVideoTrack("freefall-screen", source)
     private val audioSource = factory.createAudioSource(MediaConstraints())
@@ -220,7 +220,7 @@ internal class SkydivePeer(
                 it.name.equals("rtx", true) || (it.name.equals("H264", true) && it.parameters["packetization-mode"] == "1")
             }
         if (codecs.none { it.name.equals("H264", true) } || video.setCodecPreferences(codecs).isError) {
-            throw SkydiveFailure("Freefall needs an H.264 screen encoder. WebRTC found none on this phone.")
+            throw SkydiveFailure("Freefall 需要 H.264 屏幕编码器，本机未找到。")
         }
         val dc =
             connection.createDataChannel(
@@ -262,7 +262,7 @@ internal class SkydivePeer(
                         val event = runCatching { Json.parseToJsonElement(message) as? JsonObject }.getOrNull()
                         when ((event?.get("type") as? JsonPrimitive)?.content) {
                             "session.created" -> created.complete(Unit)
-                            "error" -> disconnected(SkydiveFailure("Skydive rejected the session during startup."))
+                            "error" -> disconnected(SkydiveFailure("Skydive 在启动阶段拒绝了会话。"))
                             "session.closed" -> disconnected(SkydiveFailure("Skydive closed the session during startup."))
                         }
                     }
@@ -271,22 +271,22 @@ internal class SkydivePeer(
             },
         )
         val sdp =
-            budget.run("Preparing WebRTC", 5_000L) {
+            budget.run("正在准备 WebRTC", 5_000L) {
                 val offer = createDescription { connection.createOffer(it, MediaConstraints()) }
                 applyDescription { connection.setLocalDescription(it, offer) }
                 val complete = gathering.await()
                 if (opened.isCancelled) throw SkydiveDisconnected()
-                val description = connection.localDescription?.description ?: throw SkydiveFailure("WebRTC did not produce a screen offer.")
+                val description = connection.localDescription?.description ?: throw SkydiveFailure("WebRTC 未生成屏幕连接请求。")
                 val count = description.lineSequence().count { it.startsWith("a=candidate:") }
                 Log.i(TAG, "ICE gathering complete=$complete candidates=$count")
                 if (count == 0) throw OfferNotSent()
                 description
             }
         val answer =
-            budget.run("Connecting to Skydive", 12_000L) {
+            budget.run("正在连接 Skydive", 12_000L) {
                 signaler.answer(sdp, goal, display, supportsPinch)
             }
-        budget.run("Opening the secure connection", 9_000L) {
+        budget.run("正在打开安全连接", 9_000L) {
             applyDescription { connection.setRemoteDescription(it, SessionDescription(SessionDescription.Type.ANSWER, answer)) }
             opened.await()
             created.await()
@@ -341,7 +341,7 @@ private suspend fun createDescription(start: (SdpObserver) -> Unit): SessionDesc
                 override fun onSetSuccess() = Unit
 
                 override fun onCreateFailure(error: String?) {
-                    continuation.resumeWithException(IllegalStateException(error ?: "Offer creation failed."))
+                    continuation.resumeWithException(IllegalStateException(error ?: "连接请求创建失败。"))
                 }
 
                 override fun onSetFailure(error: String?) = Unit
@@ -362,7 +362,7 @@ private suspend fun applyDescription(start: (SdpObserver) -> Unit) {
                 override fun onCreateFailure(error: String?) = Unit
 
                 override fun onSetFailure(error: String?) {
-                    continuation.resumeWithException(IllegalStateException(error ?: "Session description was rejected."))
+                    continuation.resumeWithException(IllegalStateException(error ?: "会话描述被拒绝。"))
                 }
             },
         )
